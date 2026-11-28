@@ -251,10 +251,25 @@ func (s *Server) execWhoami(c Caller) string {
 			sb.WriteString("Privilege: root (narrowed by mount table; global administration verbs are refused)\n")
 			sb.WriteString(fmt.Sprintf("Mount: %s\n", c.Mount.Describe()))
 		}
-	} else if s.cfgIndex() != nil {
-		groups := s.cfgIndex().GroupsOf(c.User)
-		if len(groups) > 0 {
-			sb.WriteString(fmt.Sprintf("Groups: %s\n", strings.Join(groups, ", ")))
+	} else {
+		// 非 root 凭证的挂载表也要报。
+		//
+		// 早先只有「root 且被收窄」才打印 Mount，普通用户拿到的 whoami 只有
+		// 一行 `User: xxx`。后果是**任何非 root 凭证都无法自查能看见哪些树**：
+		// 插件体检（doctor）要拿挂载表和配置里的 scope 交叉校验，取不到就只能
+		// 报「解析不出挂载项 / 跳过此项」——一次本该指出配置错误的体检变成空白，
+		// 而检索失败是静默的，人根本不知道自己配错了。实测（3060 上简的 weft 凭证）
+		// 就是这个形状。
+		//
+		// 挂载表是「这张凭证自己能看见什么」，报给自己的持有者不泄露任何东西。
+		if !c.Mount.Empty() {
+			sb.WriteString(fmt.Sprintf("Mount: %s\n", c.Mount.Describe()))
+		}
+		if s.cfgIndex() != nil {
+			groups := s.cfgIndex().GroupsOf(c.User)
+			if len(groups) > 0 {
+				sb.WriteString(fmt.Sprintf("Groups: %s\n", strings.Join(groups, ", ")))
+			}
 		}
 	}
 	return strings.TrimSpace(sb.String())

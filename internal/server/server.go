@@ -3082,12 +3082,19 @@ func (s *Server) snippet(addr, query string, limit int) string {
 	text := string(data)
 
 	// 剥掉 frontmatter：模型要看的是内容，不是元数据。
-	if strings.HasPrefix(text, "---") {
-		if i := strings.Index(text[3:], "\n---"); i >= 0 {
-			text = text[3+i+4:]
-		}
-	}
-	text = strings.TrimSpace(text)
+	//
+	// 这里曾经自己写了一份剥法（找第一个 "\n---" 就切），只剥得掉**一层**。
+	// 而真实记忆常有两层——外层是服务端信封，内层是内容自己声明的
+	// layer/session/at/part。后者于是原样留在摘要窗口最前面：
+	//
+	//	log    → 预览第一屏是 "layer: thought / session: … / part: 3/6"
+	//	recall → 命中片段同样以这四行开头
+	//
+	// 主人问的正是这个：「搜索的时候为啥这一段还在前面」。
+	// read 那边已经改成连续剥（renderNote），这里必须走**同一个**函数——
+	// 两份剥法必然漂移，而漂移只会在真实数据上暴露。
+	_, body, _ := splitFrontmatter(text)
+	text = strings.TrimSpace(body)
 	if text == "" {
 		return ""
 	}

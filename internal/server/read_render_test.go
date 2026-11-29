@@ -6,6 +6,7 @@ import (
 
 	"github.com/open-mcp-ai/zero-memcp/internal/auth"
 	"github.com/open-mcp-ai/zero-memcp/internal/gitstore"
+	"github.com/open-mcp-ai/zero-memcp/internal/memory"
 )
 
 // read 的三种形态各钉一条。
@@ -254,5 +255,55 @@ func TestReadRawKeepsBothFrontmatterLayers(t *testing.T) {
 	// 现在按实测值钉住，并把它当「样本形状没被改动」的哨兵。
 	if n := strings.Count(string(stored), "\n---\n"); n != 3 {
 		t.Fatalf("样本应是双层 frontmatter（含层间空行，共 3 个分隔符），实际 %d 个：\n%s", n, string(stored))
+	}
+}
+
+// 搜索（recall）与 log 的摘要也不能以那四行开头。
+//
+// 主人问的原话是「搜索的时候为啥这一段还在前面」——而 read 和「搜索」
+// 走的是两条完全不同的剥法：read 走 renderNote，摘要走 snippet()。
+// snippet 里自己写了一份「找第一个 \n--- 就切」的实现，只剥得掉外层信封，
+// 内层的 layer/session/at/part 原样成为摘要的第一屏。
+//
+// 这条测试钉的是「两条路用同一个剥法」：真实形状的样本（含层间空行）
+// 经 log 与 recall 出来，都不许再出现 frontmatter 字段。
+func TestSummaryPathsStripEveryFrontmatterLayer(t *testing.T) {
+	srv, tok := seedDoubleFmNote(t)
+
+	// 直接测 snippet()：改动就在它里面，而 log/recall 都只是它的消费者。
+	// 走动词会被「这一轮索引里有没有这篇」干扰，测到的就不是剥层。
+	//
+	// 索引是启动时的快照，setupMountServer 之后写进去的文件不在里面，
+	// 所以先把这一条刷进树里——否则 snippet 取不到，测试会以
+	// 「没有测到剥层」的方式失败（那是对的：假绿比红更坏）。
+	if err := srv.refreshPath("blackegg/me", "zero", "b.md", true); err != nil {
+		t.Fatalf("refreshPath: %v", err)
+	}
+	snip := srv.snippet(memory.MakeID("blackegg/me", "zero", "b.md"), "", 200)
+	if snip == "" {
+		t.Fatalf("snippet 取不到 b.md，这条测试没有测到剥层")
+	}
+	if !strings.Contains(snip, "真正的正文") {
+		t.Fatalf("snippet 必须给出正文（实际：%q）", snip)
+	}
+	for _, bad := range []string{"layer:", "part:", "at:", "source:", "created:"} {
+		if strings.Contains(snip, bad) {
+			t.Fatalf("snippet 里不该出现 frontmatter 字段 %q：%q", bad, snip)
+		}
+	}
+
+	for _, verb := range []string{"recall 真正的正文"} {
+		text, err := callMCP(t, srv, tok, verb)
+		if err != nil {
+			t.Fatalf("%s: %v", verb, err)
+		}
+		for _, bad := range []string{"layer:", "session:", "at:", "part:", "source:", "created:"} {
+			if strings.Contains(text, bad) {
+				t.Fatalf("%s 的摘要里不该出现 frontmatter 字段 %q：\n%s", verb, bad, text)
+			}
+		}
+		if !strings.Contains(text, "真正的正文") {
+			t.Fatalf("%s 必须给出正文（实际返回：%q）", verb, text)
+		}
 	}
 }

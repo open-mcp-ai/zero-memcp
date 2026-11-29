@@ -32,8 +32,23 @@ func TestUITreeIsLazyAndCollapsed(t *testing.T) {
 	if strings.Contains(page, "!collapsed.has(") {
 		t.Fatal("前端又回到「默认全部展开」：collapsed 空集合 = 整棵树都建成 DOM")
 	}
-	if !strings.Contains(page, "depth === 0 || expanded.has(") {
-		t.Fatal("展开判断必须写成「根层或用户点开过」，否则又变成默认全展开")
+	// 展开与否只能看 expanded——**不许给根节点特权**。
+	//
+	// 上一版写的是 `depth === 0 || expanded.has(...)`，根节点永远展开，
+	// 于是主人点它想折叠时，下一次渲染又强制展开：「点开后合不上」。
+	// 默认展开是「首次出现时做一次」的事（rootsSeen），不是一个恒真条件。
+	if strings.Contains(page, "depth === 0 || expanded.has(") {
+		t.Fatal("根节点又被写死成永远展开：点它合不上（主人实际撞到过）")
+	}
+	if !strings.Contains(page, "const isOpen = expanded.has(treePath)") {
+		t.Fatal("展开判断必须是 expanded.has(treePath)，不许有别的特权条件")
+	}
+	if !strings.Contains(page, "rootsSeen") {
+		t.Fatal("默认展开要由 rootsSeen 做一次性处理，否则根层要么全折叠要么合不上")
+	}
+	// 首次展开必须同时取回这一层（懒加载不会自动填子项）。
+	if !strings.Contains(page, "await loadLayer(rt)") {
+		t.Fatal("首次展开分支根时必须 loadLayer，否则展开了也是空的")
 	}
 	if !strings.Contains(page, "const expanded = new Set()") {
 		t.Fatal("展开状态应记在 expanded 集合里")

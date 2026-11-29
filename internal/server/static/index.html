@@ -350,6 +350,13 @@ function indexNodes(nodes, prefix){
   }
 }
 
+// rootsSeen 记住哪些分支根已经「默认展开过」一次。
+//
+// 根层要默认展开（否则打开面板只看到几个折起来的名字），但又不能
+// 强制展开——用户点了折叠就该折。所以初次见到时展开一次，之后只认
+// expanded。展开意味着**同时**要把它这一层取回来（懒加载）。
+const rootsSeen = new Set();
+
 function renderRoots(){
   const el = $("tree");
   const roots = treeData;
@@ -370,6 +377,14 @@ async function loadTree(){
     const r = await fetch("/api?action=tree");
     if(r.status === 401){ showGate("login"); return; }
     treeData = await r.json();
+    // 首次见到的分支根：展开它，并取回这一层。
+    // 只做一次——之后用户点折叠就不再自动展开。
+    for(const rt of (treeData || [])){
+      if(rootsSeen.has(rt.name)) continue;
+      rootsSeen.add(rt.name);
+      expanded.add(rt.name);
+      await loadLayer(rt);
+    }
     renderRoots();
   }catch(e){ $("tree").innerHTML='<div class="empty">load failed</div>'; }
 }
@@ -401,8 +416,12 @@ function renderNode(n, pathPrefix, depth, isRoot){
   const treePath = pathPrefix ? pathPrefix + "/" + n.name : n.name;
   const pad = "padding-left:" + (8 + depth*14) + "px";
   if(n.type === "dir"){
-    // depth 0 是分支根，永远展开；其下一律先折叠，点开才算。
-    const isOpen = depth === 0 || expanded.has(treePath);
+    // 展开与否**只看 expanded**，不再给根节点特权。
+    //
+    // 上一版给根节点开了短路特权（深度为零就恒展开）：于是点它想折叠时，
+    // 下一次渲染又强制展开——「点开后合不上」。
+    // 默认展开由 rootsSeen 在首次出现时做一次，之后完全听用户的。
+    const isOpen = expanded.has(treePath);
     let html = `<div class="node dir" style="${pad}" onclick="toggleDir('${treePath}', this)" data-tp="${treePath}">
       <span class="caret">${isOpen ? "&#9660;" : "&#9654;"}</span>
       <span class="icon">&#128193;</span><span class="nm">${n.name}</span></div>`;

@@ -33,79 +33,88 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-// buildTreeFromBlocks 把一个项目的所有块组织成树形 JSON。
+// buildTreeLayer 只返回 parent 这一层的**直接子项**，不递归。
 //
-// 不需要碰磁盘：块的 Path 已经表达了整个目录结构（例如 "2026-10-30/xxx.md"）。
-// 之前用 os.ReadDir 递归扫描目录，在裸仓库下是无效的（因为工作区根本没有平铺文件）。
+// # 为什么要有它
 //
-// addrPrefix 是叶子节点 addr 的前缀，形如 "weft@main.record"。
-// 叶子节点的 addr = addrPrefix + ":" + 树内路径，正是
-// /api?action=read 与 read 动词都接受的完整地址。
-func buildTreeFromBlocks(projectName, addrPrefix string, blocks []memory.Block) map[string]any {
-	type node struct {
-		isDir    bool
-		size     int64
-		children map[string]*node
+// 2026-11-29 实测：/api?action=tree 全量返回 11,499,072 字节
+// （26,000+ 条）。浏览器把它整个建成 DOM，页面直接卡死。目录树该是
+// 「看得见的才取」——只答一层，子目录带 lazy 标记，点开时再取。
+//
+// # 每个节点都自带 branch 与 path
+//
+// 前端点开目录时要发 `action=tree&branch=…&path=…`。让每个节点自己
+// 带这两个字段，前端就不用从祖先继承——继承要在渲染时把上下文往下传，
+// 漏一层就是取错分支的错，而那种错看上去树的形状是对的。
+//
+// # addr 仍然是完整地址
+//
+// 文件节点的 addr 必须是 <project>@<branch>:<path>：前端 openFile 直接用它，
+// 缺项目或分支时 read 只能靠「全仓库唯一同名」兜底，多项目同名就报歧义。
+func buildTreeLayer(branchLabel string, blocks []memory.Block, parent string) []map[string]any {
+	type entry struct {
+		isDir bool
+		size  int64
 	}
-	root := &node{isDir: true, children: map[string]*node{}}
+	seen := map[string]*entry{}
+	var order []string
 
+	prefix := ""
+	if parent != "" {
+		prefix = parent + "/"
+	}
 	for _, b := range blocks {
-		segs := strings.Split(b.Path, "/")
-		cur := root
-		for i, seg := range segs {
-			isLast := i == len(segs)-1
-			if cur.children[seg] == nil {
-				cur.children[seg] = &node{isDir: !isLast, children: map[string]*node{}}
-			}
-			cur = cur.children[seg]
-			if isLast {
-				cur.size = b.Size
-			}
+		if !strings.HasPrefix(b.Path, prefix) {
+			continue
+		}
+		rest := b.Path[len(prefix):]
+		if rest == "" {
+			continue
+		}
+		seg, _, hasTail := strings.Cut(rest, "/")
+		e := seen[seg]
+		if e == nil {
+			e = &entry{}
+			seen[seg] = e
+			order = append(order, seg)
+		}
+		if hasTail {
+			e.isDir = true
+		} else {
+			e.size = b.Size
 		}
 	}
 
-	// walk 把节点转成 JSON。filePath 从空串起算，文件节点带着
-	// addrPrefix:path 的完整地址——前端 openFile 直接用它。
-	// 之前只返回 name/size，前端拼 openFile('${n.addr}')
-	// 时 n.addr 是 undefined，点树里任何文件都报
-	// "got undefined"；搜索结果能读纯粹因为那条路径自带 addr。
-	var walk func(name, filePath string, n *node) map[string]any
-	walk = func(name, filePath string, n *node) map[string]any {
-		if !n.isDir {
-			addr := filePath
-			if addrPrefix != "" {
-				addr = addrPrefix + ":" + filePath
-			}
-			return map[string]any{
-				"name": name,
-				"type": "file",
-				"size": n.size,
-				"addr": addr,
-			}
+	out := make([]map[string]any, 0, len(order))
+	for _, seg := range order {
+		e := seen[seg]
+		full := seg
+		if parent != "" {
+			full = parent + "/" + seg
 		}
-		var children []map[string]any
-		var keys []string
-		for k := range n.children {
-			keys = append(keys, k)
+		if e.isDir {
+			out = append(out, map[string]any{
+				"name":   seg,
+				"type":   "dir",
+				"branch": branchLabel,
+				"path":   full,
+				"lazy":   true,
+			})
+			continue
 		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			childPath := k
-			if filePath != "" {
-				childPath = filePath + "/" + k
-			}
-			children = append(children, walk(k, childPath, n.children[k]))
-		}
-		return map[string]any{
-			"name":     name,
-			"type":     "dir",
-			"children": children,
-		}
+		out = append(out, map[string]any{
+			"name":   seg,
+			"type":   "file",
+			"branch": branchLabel,
+			"path":   full,
+			"size":   e.size,
+			"addr":   branchLabel + ":" + full,
+		})
 	}
-
-	res := walk(projectName, "", root)
-	res["path"] = projectName
-	return res
+	sort.Slice(out, func(i, j int) bool {
+		return out[i]["name"].(string) < out[j]["name"].(string)
+	})
+	return out
 }
 
 // handleAPI 是 Agent 通道上的数据接口（Bearer 鉴权）。
@@ -178,6 +187,16 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request, caller Caller)
 		_ = json.NewEncoder(w).Encode(list)
 
 	case "tree":
+		// 分层返回，一次只有一层。
+		//
+		//	branch 缺省 → 只回分支根（不带子项），前端点开时再取
+		//	branch=X   → 回 X 的第一层（path 缺省时）
+		//	branch=X&path=thought → 回 thought 下的直接子项
+		//
+		// 旧行为是一次把整棵树全量序列化：实测 11,499,072 字节
+		// （26,000+ 条），浏览器建成 DOM 后直接卡死。
+		wantBranch := r.URL.Query().Get("branch")
+		parent := r.URL.Query().Get("path")
 
 		var roots []map[string]any
 		for _, tr := range s.treeList() {
@@ -193,12 +212,31 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request, caller Caller)
 			// 哪棵是哪条分支。旧模型里 main.record 和 main 同时存在时，
 			// 用户会看到两个 "weft"，一个装着 me/，另一个装着 record/。
 			//
-			// 根节点的名字带上分支，并把 addrPrefix 一并交给
-			// buildTreeFromBlocks，让叶子节点的 addr 就是完整的
-			// project@branch:path——这是 /api?action=read 能直接接受的
-			// 唯一形式，也是用户从树上点开文件时唯一正确的地址。
+			// 根节点的名字带上分支。叶子节点的 addr 由 buildTreeLayer
+			// 拼成完整的 project@branch:path——这是 /api?action=read 能直接
+			// 接受的唯一形式，也是用户从树上点开文件时唯一正确的地址。
 			label := name + "@" + tr.Branch
-			roots = append(roots, buildTreeFromBlocks(label, name+"@"+tr.Branch, tr.Blocks))
+			if wantBranch != "" && wantBranch != label {
+				continue
+			}
+			if wantBranch == "" {
+				// 只要根：附上 branch/path，让前端知道点开时该请求谁。
+				roots = append(roots, map[string]any{
+					"name":   label,
+					"type":   "dir",
+					"branch": label,
+					"path":   "",
+					"lazy":   true,
+				})
+				continue
+			}
+			roots = append(roots, map[string]any{
+				"name":     label,
+				"type":     "dir",
+				"branch":   label,
+				"path":     parent,
+				"children": buildTreeLayer(label, tr.Blocks, parent),
+			})
 		}
 		_ = json.NewEncoder(w).Encode(roots)
 

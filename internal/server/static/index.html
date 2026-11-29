@@ -327,14 +327,41 @@ function clearSearch(){
   loadTree();
 }
 
-// treeData 保留最近一次拿到的树，展开/折叠只重渲染，不再走网络。
+// 目录树是**懒加载**的：一次只取一层。
+//
+// 首屏只拿分支根（几个节点），点开某个目录才去取它的子项。
+// 旧实现一次要 /api?action=tree 全量 11 MB（26,000+ 条），
+// 浏览器把每个叶子都建成 DOM，页面直接卡死。
+//
+// 每个节点自带 branch 与 path（服务端给的），所以这里不用从祖先
+// 继承上下文——少一层传参就少一处「树看着对、请求取错分支」的错。
 let treeData = null;
+
+// 渲染出来的 DOM 里只有 treePath，拿不到节点对象本身。
+// 索引一层，点开目录时用它找回节点（节点身上带着 branch/path，
+// 也就是请求这一层所需的全部信息）。
+const nodeIndex = new Map();
+
+function indexNodes(nodes, prefix){
+  for(const n of nodes){
+    const p = prefix ? prefix + "/" + n.name : n.name;
+    nodeIndex.set(p, n);
+    if(n.children && n.children.length) indexNodes(n.children, p);
+  }
+}
 
 function renderRoots(){
   const el = $("tree");
   const roots = treeData;
   if(!roots || !roots.length){ el.innerHTML='<div class="empty">empty</div>'; return; }
+  nodeIndex.clear();
+  indexNodes(roots, "");
   el.innerHTML = roots.map(x => renderNode(x, "", 0, true)).join("");
+}
+
+function toggleDir(treePath, el){
+  const node = nodeIndex.get(treePath);
+  return toggle(treePath, node);
 }
 
 async function loadTree(){
@@ -347,13 +374,36 @@ async function loadTree(){
   }catch(e){ $("tree").innerHTML='<div class="empty">load failed</div>'; }
 }
 
+// loadLayer 取一个目录的直接子项，填进节点本身。
+//
+// 只在第一次点开时请求一次；之后展开/折叠都只重渲染内存里的数据。
+async function loadLayer(node){
+  if(!node || !node.lazy || node.loaded) return;
+  const q = "/api?action=tree&branch=" + encodeURIComponent(node.branch || "")
+          + "&path=" + encodeURIComponent(node.path || "");
+  try{
+    const r = await fetch(q);
+    if(r.status === 401){ showGate("login"); return; }
+    if(!r.ok){ node.loaded = true; node.children = []; return; }
+    const roots = await r.json();
+    const hit = (roots || []).find(x => (x.branch || "") === (node.branch || ""));
+    node.children = (hit && hit.children) ? hit.children : [];
+    node.loaded = true;
+    // 服务端也可能告诉我们这里其实没有直接子项（空目录），
+    // 那就当已经加载过，不要每次点开都再请求一遍。
+  }catch(e){
+    node.loaded = true;
+    node.children = [];
+  }
+}
+
 function renderNode(n, pathPrefix, depth, isRoot){
   const treePath = pathPrefix ? pathPrefix + "/" + n.name : n.name;
   const pad = "padding-left:" + (8 + depth*14) + "px";
   if(n.type === "dir"){
     // depth 0 是分支根，永远展开；其下一律先折叠，点开才算。
     const isOpen = depth === 0 || expanded.has(treePath);
-    let html = `<div class="node dir" style="${pad}" onclick="toggle('${treePath}')">
+    let html = `<div class="node dir" style="${pad}" onclick="toggleDir('${treePath}', this)" data-tp="${treePath}">
       <span class="caret">${isOpen ? "&#9660;" : "&#9654;"}</span>
       <span class="icon">&#128193;</span><span class="nm">${n.name}</span></div>`;
     if(isOpen && n.children){ html += n.children.map(c => renderNode(c, treePath, depth+1, false)).join(""); }
@@ -370,13 +420,15 @@ function renderNode(n, pathPrefix, depth, isRoot){
     <span class="nm">${n.name}</span>${tagHtml}<span class="sz">${size}</span></div>`;
 }
 
-function toggle(path){
-  if(expanded.has(path)) expanded.delete(path); else expanded.add(path);
-  // 只重渲染，不重新请求。
-  //
-  // 原来这里会重新加载整棵树，也就是每点一下目录都重新 fetch 11 MB
-  // 再全量重建 DOM：点开、点关一次，就是两次 11 MB 的传输加两轮
-  // 几万个节点的渲染。数据早在内存里，重渲染就够了。
+async function toggle(treePath, node){
+  if(expanded.has(treePath)){
+    expanded.delete(treePath);
+    renderRoots();
+    return;
+  }
+  expanded.add(treePath);
+  // 第一次点开：取这一层。之后只重渲染。
+  await loadLayer(node);
   renderRoots();
 }
 

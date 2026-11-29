@@ -66,8 +66,13 @@ func TestReadRawReturnsWholeFile(t *testing.T) {
 	if !strings.HasPrefix(text, "---\nsource: weft") {
 		t.Fatalf("--raw 必须原样给整份文件：\n%s", text)
 	}
-	// 返回文本末尾多一个换行（read 每篇后补一个），比较时忽略末尾空白。
-	if strings.TrimRight(text, "\n") != strings.TrimRight(sampleNote, "\n") {
+	// 严格相等，不再忽略末尾空白。
+	//
+	// 这条断言曾经是 TrimRight 两边的——因为 read 给每篇补了一个换行，
+	// 于是「字节精确」这四个字其实是假的：文件末尾本来就有 \n，补完变两个，
+	// 用 --raw 做 sha256 比对或写回时对不上。放松断言去迁就实现，等于
+	// 让契约名存实亡。现在实现改成「已有结尾就不补」，断言也跟着收紧。
+	if text != sampleNote {
 		t.Fatalf("--raw 必须字节精确。\n得到：%q\n期望：%q", text, sampleNote)
 	}
 }
@@ -122,4 +127,120 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return string(r[:n])
+}
+
+// 双层 frontmatter：内层那几行不许出现在正文开头。
+//
+// 起因（2026-11-29，主人问「搜索的时候为啥这一段还在前面」）：记忆文件常有
+// 两层 frontmatter——外层是服务端套的信封（source/endpoint/created/session），
+// 内层是内容自己声明的元数据（layer/session/at/part）。上了一次改动只剥外层，
+// 于是内层 `layer: thought / session: … / at: … / part: 3/6` 原样留在正文最前面：
+// 打开一份记忆，第一屏是四行元数据，正文一个字都没露。
+//
+// layer 不能因此丢掉——但也不能留在这儿：DeclaredLayer 读的是**原始 blob**
+// （gittree.go 的 data），不是渲染结果，所以挪到末尾一行的 layer= 不影响分层索引。
+const doubleFmNote = "---\nsource: weft\nendpoint: laptop\ncreated: 2026-11-29T12:00:32+08:00\nsession: 01a22574-aef7\n---\n" +
+	"---\nlayer: thought\nsession: 01a22574-aef7\nat: 2026-11-29T04:00:32.807Z\npart: 3/6\n---\n" +
+	"# Reasoning\n\n真正的正文从这里开始。\n"
+
+func seedDoubleFmNote(t *testing.T) (*Server, string) {
+	t.Helper()
+	srv, dataDir := setupMountServer(t)
+	tok := mintRestricted(t, dataDir, auth.Claims{Sub: "zero", Name: "boss", Cap: "rwx"})
+	repo, err := srv.projects.Ensure("blackegg/me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Write("zero", "b.md", []byte(doubleFmNote), gitstore.ModeContent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.Commit("zero", "seed double"); err != nil {
+		t.Fatal(err)
+	}
+	return srv, tok
+}
+
+func TestReadStripsEveryFrontmatterLayer(t *testing.T) {
+	srv, tok := seedDoubleFmNote(t)
+
+	text, err := callMCP(t, srv, tok, "read blackegg/me@zero/b.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 摘要窗口里必须是正文——这才是「那一段还在前面」的直接判据。
+	if head := truncate(text, 120); !strings.Contains(head, "Reasoning") {
+		t.Fatalf("前 120 个字符里必须是正文，实际：%q", head)
+	}
+	if strings.HasPrefix(text, "---") {
+		t.Fatalf("内层 frontmatter 也不许留在开头：\n%s", text)
+	}
+	// 内层字段一个都不能丢，只是挪到末尾那一行。
+	for _, want := range []string{"layer=thought", "part=3/6", "at=2026-11-29T04:00:32.807Z"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("内层字段 %q 必须保留在溯源行里：\n%s", want, text)
+		}
+	}
+	// 外层字段照旧。
+	if !strings.Contains(text, "source=weft") || !strings.Contains(text, "created=2026-11-29T12:00:32+08:00") {
+		t.Fatalf("外层溯源不能丢：\n%s", text)
+	}
+	if !strings.Contains(text, "真正的正文从这里开始") {
+		t.Fatalf("正文必须完整：\n%s", text)
+	}
+}
+
+func TestReadBareStripsEveryFrontmatterLayer(t *testing.T) {
+	srv, tok := seedDoubleFmNote(t)
+
+	text, err := callMCP(t, srv, tok, "read blackegg/me@zero/b.md --bare")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// --bare 承诺「只有正文」，所以两层都得剥干净，且不给溯源行。
+	if strings.Contains(text, "layer:") || strings.Contains(text, "part:") {
+		t.Fatalf("--bare 不该留下任何 frontmatter 字段：\n%s", text)
+	}
+	if strings.Contains(text, "-- ") || strings.Contains(text, "source=") {
+		t.Fatalf("--bare 不该给溯源行：\n%s", text)
+	}
+	if !strings.HasPrefix(text, "# Reasoning") {
+		t.Fatalf("--bare 应直接以正文开头，实际开头：%q", truncate(text, 40))
+	}
+}
+
+// --raw 是字节精确契约，剥层逻辑不许碰它。
+//
+// 判据是「和仓库里的字节一致」，而不是「和我塞进去的字符串一致」：
+// 服务端写入时会在内容外面**再套一层信封**（source/endpoint/created），
+// 所以文件里其实是三层 frontmatter。拿 doubleFmNote 比会红，那不是 bug，
+// 是我把契约写错了。
+func TestReadRawKeepsBothFrontmatterLayers(t *testing.T) {
+	srv, tok := seedDoubleFmNote(t)
+
+	repo, err := srv.projects.Ensure("blackegg/me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := repo.Read("zero", "b.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	text, err := callMCP(t, srv, tok, "read blackegg/me@zero/b.md --raw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text != string(stored) {
+		t.Fatalf("--raw 必须与仓库字节一致。\n仓库 %q\n读出 %q", string(stored), text)
+	}
+	// 顺带确认这份数据真的是**双层**，否则这条测试对「连续剥层」没有意义。
+	//
+	// 数的是 "\n---\n"：一个 frontmatter 块贡献一个（它的结束标记），
+	// 文件开头那个 "---\n" 不匹配这个模式。所以两层 = 2 个，不是 3 个。
+	// 第一版这里写了 3（我以为还会多一层服务端信封），而 seed 走的是
+	// repo.Write 直写，没有信封——断言数字是自己数错了。
+	if n := strings.Count(string(stored), "\n---\n"); n != 2 {
+		t.Fatalf("样本应是双层 frontmatter，实际分隔符 %d 个：\n%s", n, string(stored))
+	}
 }

@@ -2528,12 +2528,26 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			}
 			if wantBare {
 				// 只要正文：frontmatter 与溯源行都不给。
+				//
+				// splitFrontmatter 会连续剥掉所有前导 frontmatter 层
+				// （外层信封 + 内层 layer/session/at/part），所以这里拿到的
+				// 是真的正文。早先它只剥一层，--bare 的输出开头还留着
+				// `layer: thought / session: … / at: … / part: 3/6` 四行。
 				_, body, _ := splitFrontmatter(string(d))
 				out.WriteString(strings.TrimSpace(body))
+				out.WriteString("\n")
 			} else {
 				out.WriteString(renderNote(string(d), wantRaw))
+				// --raw 是「字节精确」契约，而给每篇补的这一个换行会破坏它：
+				// 文件末尾本来就带 \n，再补一个就成了两个，用 --raw 做
+				// sha256 比对或写回时对不上。已有的测试为此写了
+				// 「比较时忽略末尾空白」——那是把契约放松了去迁就实现。
+				//
+				// 所以这里按内容自己的结尾决定：已经有了就不再补。
+				if !wantRaw || !strings.HasSuffix(string(d), "\n") {
+					out.WriteString("\n")
+				}
 			}
-			out.WriteString("\n")
 		}
 		if out.Len() == 0 {
 			// 全部没取到 = **未命中**，不是失败。

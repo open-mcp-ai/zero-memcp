@@ -139,7 +139,15 @@ func truncate(s string, n int) string {
 //
 // layer 不能因此丢掉——但也不能留在这儿：DeclaredLayer 读的是**原始 blob**
 // （gittree.go 的 data），不是渲染结果，所以挪到末尾一行的 layer= 不影响分层索引。
+// 注意外层 `---` 与内层 `---` 之间那**一个空行**。
+//
+// 这不是随手写的格式：它是服务端 put 真实产出的字节（2026-11-29 在
+// /tmp/zm-verify 实例上用 put 写入后 --raw 读出来抄的）。第一版样本
+// 我凭印象写成了「---\n---\n」紧挨着，而真实是「---\n\n---\n」，
+// 于是剥层循环在真实数据上当场 break、内层原样留在正文前，测试却全绿。
+// 样本必须复刻真实写入路径的字节，不能凭印象手写。
 const doubleFmNote = "---\nsource: weft\nendpoint: laptop\ncreated: 2026-11-29T12:00:32+08:00\nsession: 01a22574-aef7\n---\n" +
+	"\n" +
 	"---\nlayer: thought\nsession: 01a22574-aef7\nat: 2026-11-29T04:00:32.807Z\npart: 3/6\n---\n" +
 	"# Reasoning\n\n真正的正文从这里开始。\n"
 
@@ -236,11 +244,15 @@ func TestReadRawKeepsBothFrontmatterLayers(t *testing.T) {
 	}
 	// 顺带确认这份数据真的是**双层**，否则这条测试对「连续剥层」没有意义。
 	//
-	// 数的是 "\n---\n"：一个 frontmatter 块贡献一个（它的结束标记），
-	// 文件开头那个 "---\n" 不匹配这个模式。所以两层 = 2 个，不是 3 个。
-	// 第一版这里写了 3（我以为还会多一层服务端信封），而 seed 走的是
-	// repo.Write 直写，没有信封——断言数字是自己数错了。
-	if n := strings.Count(string(stored), "\n---\n"); n != 2 {
-		t.Fatalf("样本应是双层 frontmatter，实际分隔符 %d 个：\n%s", n, string(stored))
+	// 数的是 "\n---\n"。两层 frontmatter 贡献 3 个匹配：
+	//   ① 外层的结束标记
+	//   ② 空行之后的那个 "\n---\n" —— 空行的换行 + 内层开头的 "---" + 换行，
+	//      恰好又凑成一个匹配（这就是层间空行容易被忽略的原因）
+	//   ③ 内层的结束标记
+	// 文件最开头那个 "---\n" 不匹配（前面没有换行）。
+	// 这个数字是我第一次写错、第二次又写错的地方：先以为 2，实测 3。
+	// 现在按实测值钉住，并把它当「样本形状没被改动」的哨兵。
+	if n := strings.Count(string(stored), "\n---\n"); n != 3 {
+		t.Fatalf("样本应是双层 frontmatter（含层间空行，共 3 个分隔符），实际 %d 个：\n%s", n, string(stored))
 	}
 }

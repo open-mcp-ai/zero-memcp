@@ -73,6 +73,27 @@ type noteFrontmatter struct {
 func splitFrontmatter(content string) (fm noteFrontmatter, body string, ok bool) {
 	body = content
 	for depth := 0; depth < 4; depth++ {
+		// 层与层之间常有**一个空行**——真实数据就是这样：
+		//
+		//	---                    ← 服务端信封
+		//	source: root
+		//	created: …
+		//	---
+		//	                       ← 这个空行
+		//	---                    ← 内容自己的 frontmatter
+		//	layer: thought
+		//	---
+		//
+		// 第一版只看 "---\n" 前缀，于是剥掉信封后 body 以 "\n" 开头，
+		// 循环当场 break，内层原样留在正文前——而单元测试用的样本是我
+		// 手写的，恰好没有那个空行，测试全绿。真实数据一验就露。
+		// 教训：样本必须复刻真实写入路径产出的字节，不能凭印象手写。
+		//
+		// 只在后面真的跟着 frontmatter 时才吃掉空行；不吃就是正文自己的
+		// 开头空行，那属于内容。
+		if trimmed := strings.TrimLeft(body, "\n"); strings.HasPrefix(trimmed, "---\n") {
+			body = trimmed
+		}
 		if !strings.HasPrefix(body, "---\n") {
 			break
 		}

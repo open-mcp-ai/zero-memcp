@@ -207,7 +207,15 @@
 // The front end only renders and forwards. Every permission decision is
 // server-side: /api and /ui/api/* require a session cookie and reject Bearer.
 let currentAddr = "";
-const collapsed = new Set();
+// 展开状态用「展开集合」而不是「折叠集合」。
+//
+// 原来是 collapsed: 默认空的 Set 意味着**所有目录都是展开的**——
+// 于是 renderNode 递归把整棵树的每一个叶子都建成 DOM。3060 上
+// /api?action=tree 返回 11 MB（26,000+ 条），几万个节点一次性塞进
+// innerHTML，浏览器当场卡死。实测：tree=11,499,072 字节，recent=3,241。
+//
+// 反过来记：只有用户点开过的目录才展开，根层永远展开（否则什么都看不到）。
+const expanded = new Set();
 let searching = false;
 let authed = false;
 
@@ -319,15 +327,23 @@ function clearSearch(){
   loadTree();
 }
 
+// treeData 保留最近一次拿到的树，展开/折叠只重渲染，不再走网络。
+let treeData = null;
+
+function renderRoots(){
+  const el = $("tree");
+  const roots = treeData;
+  if(!roots || !roots.length){ el.innerHTML='<div class="empty">empty</div>'; return; }
+  el.innerHTML = roots.map(x => renderNode(x, "", 0, true)).join("");
+}
+
 async function loadTree(){
   if(searching) return;
   try{
     const r = await fetch("/api?action=tree");
     if(r.status === 401){ showGate("login"); return; }
-    const roots = await r.json();
-    const el = $("tree");
-    if(!roots || !roots.length){ el.innerHTML='<div class="empty">empty</div>'; return; }
-    el.innerHTML = roots.map(x => renderNode(x, "", 0, true)).join("");
+    treeData = await r.json();
+    renderRoots();
   }catch(e){ $("tree").innerHTML='<div class="empty">load failed</div>'; }
 }
 
@@ -335,7 +351,8 @@ function renderNode(n, pathPrefix, depth, isRoot){
   const treePath = pathPrefix ? pathPrefix + "/" + n.name : n.name;
   const pad = "padding-left:" + (8 + depth*14) + "px";
   if(n.type === "dir"){
-    const isOpen = !collapsed.has(treePath);
+    // depth 0 是分支根，永远展开；其下一律先折叠，点开才算。
+    const isOpen = depth === 0 || expanded.has(treePath);
     let html = `<div class="node dir" style="${pad}" onclick="toggle('${treePath}')">
       <span class="caret">${isOpen ? "&#9660;" : "&#9654;"}</span>
       <span class="icon">&#128193;</span><span class="nm">${n.name}</span></div>`;
@@ -354,8 +371,13 @@ function renderNode(n, pathPrefix, depth, isRoot){
 }
 
 function toggle(path){
-  if(collapsed.has(path)) collapsed.delete(path); else collapsed.add(path);
-  loadTree();
+  if(expanded.has(path)) expanded.delete(path); else expanded.add(path);
+  // 只重渲染，不重新请求。
+  //
+  // 原来这里会重新加载整棵树，也就是每点一下目录都重新 fetch 11 MB
+  // 再全量重建 DOM：点开、点关一次，就是两次 11 MB 的传输加两轮
+  // 几万个节点的渲染。数据早在内存里，重渲染就够了。
+  renderRoots();
 }
 
 async function openFile(path, shown){

@@ -116,7 +116,18 @@ func (s *Server) readSecret(name string) (string, error) {
 		return "", errors.New("token must be a regular file")
 	}
 	if permsVerifiable() && st.Mode().Perm() != 0o600 {
-		return "", fmt.Errorf("token permissions are not 0600: %04o", st.Mode().Perm())
+		// 权限位不是 0600 时，先看这个文件所在的文件系统是否真的执行权限位。
+		//
+		// Linux 容器读 Windows 宿主的 bind mount（9p / virtiofs / cifs）时，
+		// mode 恒为 0777 且 chmod 返回 EPERM——权限由宿主 ACL 决定，
+		// 容器里无论怎么做都凑不出 0600。照搬 Unix 判断的结果是
+		// 「容器 + Windows 宿主」这个组合下 remote 推送永远用不了，
+		// 而报错叫人去 chmod 一个改不动的文件。
+		if fsEnforcesPerms(path) {
+			return "", fmt.Errorf("token permissions are not 0600: %04o", st.Mode().Perm())
+		}
+		s.logf("remote-secret: %s 的权限是 %04o，但所在文件系统（bind mount）不执行 POSIX 权限位；"+
+			"按宿主 ACL 为准，跳过 0600 检查", name, st.Mode().Perm())
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {

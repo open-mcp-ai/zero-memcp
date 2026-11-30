@@ -27,3 +27,7 @@ func permTooOpen(m os.FileMode) bool { return false }
 func permHint() string {
 	return "restrict via NTFS ACL (icacls) — Unix mode bits are not meaningful on Windows"
 }
+
+// fsEnforcesPerms 在 Windows 上恒为 true：调用方已经先看 permsVerifiable()，
+// 这里返回什么都不影响决策。保留函数是为了让两个平台的构建标签对称。
+func fsEnforcesPerms(path string) bool { return true }

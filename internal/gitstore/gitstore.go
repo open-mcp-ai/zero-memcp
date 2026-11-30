@@ -1067,6 +1067,9 @@ func (r *Repo) applyDirtyWrite(ref, path string, data []byte, mode Mode) error {
 			return cerr
 		}
 		n = startDirtyNode(items)
+	} else {
+		// 已发布的节点不可变：复制一份再改，见 dirtyNode.clone 的注释。
+		n = n.clone()
 	}
 	n.set[name] = dirtyEntry{Mode: mode, SHA: sha}
 	delete(n.del, name)
@@ -1100,6 +1103,8 @@ func (r *Repo) applyDirtyDelete(ref, path string) error {
 			return cerr
 		}
 		n = startDirtyNode(items)
+	} else {
+		n = n.clone() // 同上：改副本
 	}
 	delete(n.set, name)
 	n.del[name] = true

@@ -90,6 +90,40 @@ func newDirtyNode() *dirtyNode {
 	}
 }
 
+// clone 复制一份可写的节点。
+//
+// 为什么要复制：节点一旦进了 dirtyCache 就是**共享**的——读路径
+// （ReadPathSHA / List / DirtyChanges / 折叠）会直接遍历 n.set 和
+// n.del，而它们只持有全局读闸门。写路径虽然还拿了「按目录令牌」，
+// 但那个令牌只在写者之间互斥，挡不住读者。
+//
+// 于是「读者一边 range、写者一边 insert」就成了必然：Go 的 map
+// 对这种并发是运行时直接杀进程（concurrent map iteration and map
+// write），不是返回错误。实测 -race 稳定复现两处。
+//
+// 修法沿用本仓库别处（vecindex / semantic）的同一形状：
+// **已发布的节点不可变**。写者复制 → 改副本 → 落盘 → 把副本发布出去。
+//
+// 只复制会被改的两张表。base 和 disk 在发布之后不再变动
+// （base 只在 startDirtyNode / decode 里写，disk 每次都是新快照），
+// 所以可以共享——省掉一次几千条的拷贝。
+func (n *dirtyNode) clone() *dirtyNode {
+	c := &dirtyNode{
+		set:       make(map[string]dirtyEntry, len(n.set)+1),
+		del:       make(map[string]bool, len(n.del)+1),
+		base:      n.base,
+		disk:      n.disk,
+		diskLines: n.diskLines,
+	}
+	for k, v := range n.set {
+		c.set[k] = v
+	}
+	for k := range n.del {
+		c.del[k] = true
+	}
+	return c
+}
+
 // markPersisted 记下「磁盘上现在等价于当前状态」。
 func (n *dirtyNode) markPersisted(lines int) {
 	snap := &dirtySnapshot{
@@ -306,8 +340,11 @@ func (r *Repo) loadDirtyNode(ref, dir string) (*dirtyNode, error) {
 		lines = 1
 	}
 	n.markPersisted(lines)
-	r.dirtyCache.Store(key, n)
-	return n, nil
+	// LoadOrStore 而不是 Store：并发下可能有人已经发布了更新的版本
+	// （写者复制-改-发布的窗口里）。用旧值盖上去等于把刚写的改动丢掉，
+	// 而磁盘上已经有了——内存与磁盘从此不一致，直到重启。
+	actual, _ := r.dirtyCache.LoadOrStore(key, n)
+	return actual.(*dirtyNode), nil
 }
 
 // saveDirtyNode 写一个目录的脏覆盖。
@@ -327,6 +364,19 @@ func (r *Repo) loadDirtyNode(ref, dir string) (*dirtyNode, error) {
 // 整体重写是 O(条目数)，累计就是 O(n²)——实测同目录 3000 条，
 // 单条写入成本从 0.46ms 涨到 1.99ms。
 func (r *Repo) saveDirtyNode(ref, dir string, n *dirtyNode) error {
+	err := r.saveDirtyNodeLocked(ref, dir, n)
+	// 发布：把这份不可变节点换进缓存。
+	//
+	// 无论写盘成功与否都要发布——在内存里，这条改动**已经发生**了
+	// （blob 已写、调用方会看到它）。写盘失败由调用方重试，
+	// 而不是让缓存倒退回去，那会让「刚写完就能读到」变成时有时无。
+	if n.count() > 0 {
+		r.putDirtyNode(ref, dir, n)
+	}
+	return err
+}
+
+func (r *Repo) saveDirtyNodeLocked(ref, dir string, n *dirtyNode) error {
 	if n.count() == 0 {
 		return r.deleteDirtyNode(ref, dir)
 	}

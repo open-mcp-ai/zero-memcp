@@ -67,6 +67,8 @@ func (r *Repo) ApplyChange(ref string, path string, mode Mode, sha string, delet
 			return cerr
 		}
 		n = startDirtyNode(items)
+	} else {
+		n = n.clone() // 已发布的节点不可变：改副本
 	}
 	if deleted {
 		delete(n.set, name)

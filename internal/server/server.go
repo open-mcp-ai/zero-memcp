@@ -905,15 +905,24 @@ func (s *Server) Reload() error {
 	// 留着它的代价是整库正文常驻内存——24,000 块 × 平均几 KB，
 	// 而真正需要正文的时候走 Read() 就行，那是按需的。
 	//
-	// 丢掉之后 Block 仍是值类型、仍可安全读取；readBlock 见 Body 为空
-	// 会退回 Read()，行为完全一致。
-	for _, t := range trees {
-		for i := range t.Blocks {
-			t.Blocks[i].Body = nil
+	// **必须造副本，不能原地清**：树早就 publishTrees 发布出去了
+	// （为了让进程第一秒就能 ls/read），读者此刻正拿着同一批 *Tree
+	// 在遍历 Blocks。原地写 Body 就是 data race —— -race 实测抓到
+	// 读端在 Tree.Find 里读到正在被写的 Block。
+	//
+	// 造副本的代价是复制一批 struct（不含正文，正文刚被丢掉），
+	// 换来的是「已发布的东西不再变动」这条不变式。
+	slim := make([]*memory.Tree, len(trees))
+	for i, t := range trees {
+		nt := &memory.Tree{Project: t.Project, Branch: t.Branch, Blocks: make([]memory.Block, len(t.Blocks))}
+		copy(nt.Blocks, t.Blocks)
+		for j := range nt.Blocks {
+			nt.Blocks[j].Body = nil
 		}
+		slim[i] = nt
 	}
 
-	s.publishTrees(trees, idx)
+	s.publishTrees(slim, idx)
 	s.setIndexProgress(indexProgress{
 		Phase: "ready", Done: indexed, Total: totalBlocks,
 		StartedAt: buildStart, FinishedAt: time.Now(),

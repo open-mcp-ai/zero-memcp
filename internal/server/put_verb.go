@@ -254,6 +254,12 @@ func (s *Server) putBody(target, body, session string, c Caller) (TermResult, er
 	commitSHA, _ := repo.Resolve(branch)
 	virtPath := s.virtualPath(c, proj, branch, rel)
 
+	// 流式索引：这条已经落盘且回读成功，立刻投给索引 worker。
+	//
+	// 投递是非阻塞的：队列满就丢，put 的成败不取决于推理后端的忙闲。
+	// 丢了的那条会由下一次启动的增量比对补上（prints 里没有它）。
+	s.enqueueLive(proj + "@" + branch + ":" + rel)
+
 	// 登记命令流与广播已经由 writeNoteGit 做完，这里不再重复。
 
 	// 落点必须看得见（issue #10）。

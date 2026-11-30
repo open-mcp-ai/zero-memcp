@@ -1,12 +1,15 @@
 package vecindex
 
 import (
+	"fmt"
 	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // testDim 与实现常量一致；测试里单列出来，改维度时只需改一处。
@@ -153,20 +156,55 @@ func TestLoadMissing(t *testing.T) {
 	}
 }
 
-func TestCorruptBinRejected(t *testing.T) {
+// 损坏的分片只丢那一个目录，不该让整个索引失效。
+//
+// 这是分片相对单文件的直接好处：旧格式下 vectors.bin 截断 = 全部重算，
+// 而分片把损失限制在一个目录里。真正的「全部重算」只在 manifest 损坏，
+// 或身份（模型/修订号）对不上时发生。
+func TestCorruptShardIsolated(t *testing.T) {
 	dir := t.TempDir()
 	ix := New(testDim)
-	ix.Add("a", unitVec(1))
+	if err := ix.Add("p@b:a/1.md", unitVec(1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := ix.Add("p@b:c/2.md", unitVec(2)); err != nil {
+		t.Fatal(err)
+	}
 	if err := ix.Save(dir, "m", nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	// 截断 bin 文件，模拟写到一半断电
-	p := filepath.Join(dir, "vectors.bin")
-	if err := os.Truncate(p, 100); err != nil {
+
+	// 截断 a 目录下与 1.md 同桶的那个分片，模拟写到一半断电。
+	bad := shardFile(dir, mustShardKey(t, "p@b:a/1.md"))
+	if err := os.Truncate(bad, 20); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _, err := Load(dir, "m")
+	if err != nil {
+		t.Fatalf("坏一个分片不该导致 ErrStale：%v", err)
+	}
+	if got.Has("p@b:a/1.md") {
+		t.Fatal("损坏分片里的条目不该被载入")
+	}
+	if !got.Has("p@b:c/2.md") {
+		t.Fatal("健康分片里的条目必须仍然可读")
+	}
+}
+
+// manifest 损坏/缺失才是整体失效。
+func TestCorruptManifestIsStale(t *testing.T) {
+	dir := t.TempDir()
+	ix := New(testDim)
+	ix.Add("p@b:a/1.md", unitVec(1))
+	if err := ix.Save(dir, "m", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), []byte("{not json"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := Load(dir, "m"); err != ErrStale {
-		t.Fatalf("expected ErrStale on truncated bin, got %v", err)
+		t.Fatalf("expected ErrStale on corrupt manifest, got %v", err)
 	}
 }
 
@@ -226,5 +264,83 @@ func TestResolveDirKeepsModelsApart(t *testing.T) {
 	// 目录名要可读，且不含斜杠（在 base 下一级）
 	if strings.Contains(strings.TrimPrefix(a, base+"/"), "/") {
 		t.Fatalf("模型目录名不应再含子路径：%s", a)
+	}
+}
+
+// mustShardKey 是测试辅助：拿到 id 的分片键，拿不到就失败。
+func mustShardKey(t *testing.T, id string) string {
+	t.Helper()
+	key, ok := shardKeyFor(id)
+	if !ok {
+		t.Fatalf("%q 解析不出分片键", id)
+	}
+	return key
+}
+
+// Add 与 Search/VectorOf 必须能并发（这是索引的日常用法：流式写入 +
+// 查询同时发生）。用 -race 跑，任何对已发布 slice header 的就地改写
+// 都会被抓到。
+func TestConcurrentAddAndSearch(t *testing.T) {
+	ix := New(testDim)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+
+	// 单写者：Add 的设计前提就是「一个写者」。生产上流式 worker 是单
+	// goroutine、构建写的是另一个 Index，所以这里如实只开一个。
+	// 开多个 writer 测出来的冲突是用法错误，不是实现缺陷——那种情况
+	// 需要的是写锁，而索引本身没打算支持。
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 600; i++ {
+			id := fmt.Sprintf("p@b:x/%d.md", i)
+			_ = ix.Add(id, unitVec(int64(i)))
+			if i%7 == 0 {
+				_ = ix.Delete(id)
+			}
+		}
+	}()
+	// 读者：持续 Search + VectorOf + RangeIDs
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				_ = ix.Search(unitVec(3), 5, -1)
+				_ = ix.Len()
+				_ = ix.VectorOf("p@b:x/0-0.md")
+			}
+		}
+	}()
+
+	time.Sleep(300 * time.Millisecond)
+	close(done)
+	wg.Wait()
+}
+
+// 新建索引的第一次 Save 必须写全量。
+//
+// 这不是「顺手加个测试」：fullWrite 从结构体字面量改成原子量时漏过一次，
+// 症状是「建索引 → 保存 → 重启 → 向量全没了」，而每一步都不报错。
+func TestNewIndexFirstSaveWritesEverything(t *testing.T) {
+	dir := t.TempDir()
+	ix := New(testDim)
+	for i := 0; i < 5; i++ {
+		if err := ix.Add(fmt.Sprintf("p@b:d/%d.md", i), unitVec(int64(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ix.SaveRev(dir, "m", "r1", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	back, _, err := LoadRev(dir, "m", "r1")
+	if err != nil {
+		t.Fatalf("首次保存后加载失败: %v", err)
+	}
+	if got := back.Len(); got != 5 {
+		t.Fatalf("首次保存应写入全部 5 条，实际读回 %d 条", got)
 	}
 }

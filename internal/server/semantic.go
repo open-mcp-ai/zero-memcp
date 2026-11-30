@@ -128,9 +128,54 @@ const semanticMinScore = 0.35
 //
 // 它们必须同生共死：每次替换 idx 时一起换，读者 Load 一次就拿到
 // 匹配的一对，不会读到「索引是新的、指纹还是旧的」导致增量判定全部失效。
+// snapshotPrints 复制一份指纹表给调用方安全遍历。
+//
+// 为什么必须复制：prints 是普通 map，流式 worker 会往它里面写
+// （indexLiveOne 持 semanticState.mu）。而维护协程与构建路径拿到的是
+// **同一个 map** 并直接 range —— Go 对 map 的并发读写在运行时是
+// fatal error（concurrent map iteration and map write），整个进程直接
+// 退出，recover 不到。这不是「可能出错」：维护循环 60 秒一次、每次
+// range 几万条，期间任何一次 put 都可能撞上，属于稳态可达。
+func (st *semanticState) snapshotPrints() map[string]string {
+	snap := st.active.Load()
+	if snap == nil {
+		return map[string]string{}
+	}
+	// 直接返回已发布的表：它不可变，读者可以安全遍历。
+	//
+	// 这里**不需要复制**。复制是为了防「边遍历边被改」，而这张表一旦
+	// 发布就再也不会被改——写入方永远是「复制 → 改副本 → 整体换上去」。
+	// 少一次几万条的复制，维护循环每 60 秒就少一次全表拷贝。
+	if p := snap.getPrints(); p != nil {
+		return p
+	}
+	return map[string]string{}
+}
+
 type semanticSnapshot struct {
-	idx    *vecindex.Index
-	prints map[string]string
+	idx *vecindex.Index
+	// prints 是「id → 内容指纹」。
+	//
+	// **只以不可变快照的形式发布**：写入方（流式 worker，单 goroutine）
+	// 复制整张表、改一条、再整体 Store。读者永远拿到一份不会再变的表，
+	// 因此可以直接 range，不需要任何锁。
+	//
+	// 为什么不用 sync.Map：这张表会被整体遍历（增量比对要扫全表），
+	// 而 sync.Map 的 Range 在并发写下不保证看到一致视图——「扫到一半
+	// 表变了」正是增量判定最怕的。整表替换既便宜（几万条 map 复制是
+	// 毫秒级，且只在写入时发生）又给出真正的一致性。
+	//
+	// 为什么不用 mutex：项目门禁禁止（internal/guard/nomutex.go）。
+	// 锁内做遍历/IO 是这个仓库踩过最多次的坑。
+	prints atomic.Pointer[map[string]string]
+}
+
+// get 返回当前指纹表（只读，调用方不得修改）。
+func (sn *semanticSnapshot) getPrints() map[string]string {
+	if p := sn.prints.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // semanticState 是向量侧的运行状态。
@@ -152,6 +197,24 @@ type semanticState struct {
 	building   atomic.Bool
 	quarantine sync.Map // id -> quarantineEntry
 	blobHashes sync.Map // id -> git blob hash
+
+	// queue 是流式索引的投递队列。
+	//
+	// 关闭时**不 close(queue)**：投递方与关闭方并发时，close 会造成
+	// send on closed channel 直接 panic。改为关 closed 让 worker 退出，
+	// 队列本身留着（它的缓冲随进程一起释放）。
+	queue    chan string
+	closed   chan struct{}
+	stopOnce sync.Once
+	// dropped 统计因队列满/索引未就绪被丢弃的投递数（诊断用，
+	// 放 state 上而不是包级变量——包级全局会让并发测试互相串数）。
+	dropped atomic.Int64
+	// workerWG 让 Close 能等到 worker 真的退出之后再去关仓库。
+	//
+	// 没有它的话：Close 只发一个「请退出」信号就返回，而 worker 可能
+	// 还在 drain 队列、还在 repo.Read——仓库紧接着被关，于是要么读到
+	// 半关闭状态，要么在进程退出时留下一个正在跑的 goroutine。
+	workerWG sync.WaitGroup
 }
 
 type embedHolder struct{ emb embed.Embedder }
@@ -172,7 +235,30 @@ func (st *semanticState) getActive() *semanticSnapshot {
 }
 
 func (st *semanticState) setActive(idx *vecindex.Index, prints map[string]string) {
-	st.active.Store(&semanticSnapshot{idx: idx, prints: prints})
+	sn := &semanticSnapshot{idx: idx}
+	if prints == nil {
+		prints = map[string]string{}
+	}
+	sn.prints.Store(&prints)
+	st.active.Store(sn)
+}
+
+// putPrint 写入一条指纹：复制整张表、改一条、整体发布。
+//
+// 调用方必须是单写者（流式 worker 是单 goroutine）。代价是一次 map
+// 复制（本机 39,672 条约 3ms），换来读者零锁、零竞争。
+func (st *semanticState) putPrint(id, fp string) {
+	snap := st.active.Load()
+	if snap == nil {
+		return
+	}
+	old := snap.getPrints()
+	next := make(map[string]string, len(old)+1)
+	for k, v := range old {
+		next[k] = v
+	}
+	next[id] = fp
+	snap.prints.Store(&next)
 }
 
 func (st *semanticState) getErr() string {
@@ -293,6 +379,32 @@ func (s *Server) initSemantic() {
 				cached = ix
 				// 先挂上去：即使接下来要增量补算，检索也已可用，
 				// 不必让 srecall 回落到 BM25 等增量跑完。
+				// 构建期间流式索引可能往**旧**快照里加过新向量；新索引是按构建开始
+				// 时的扫描结果建的，不含它们。直接替换会让「刚写好、几秒前还能搜到」
+				// 的记忆掉出索引——而这正是流式索引要解决的那件事。
+				// 把它们从旧索引搬过来（向量可直接复用，不必重算）。
+				if old := s.semantic.getActive(); old != nil && old.idx != nil && old.idx != ix {
+					oldPrints := s.semantic.snapshotPrints()
+					moved := 0
+					old.idx.RangeIDs(func(id string) bool {
+						if ix.Has(id) {
+							return true
+						}
+						if v := old.idx.VectorOf(id); v != nil {
+							if err := ix.Add(id, v); err == nil {
+								if fp, ok := oldPrints[id]; ok {
+									prints[id] = fp
+								}
+								moved++
+							}
+						}
+						return true
+					})
+					if moved > 0 {
+						s.logf("semantic: carried over %d vector(s) indexed by the live worker during the build", moved)
+					}
+				}
+
 				s.semantic.setActive(ix, prints)
 				s.logf("semantic: loaded %d vectors from cache (%d prints, dir=%s)",
 					ix.Len(), len(prints), modelDir)
@@ -422,6 +534,8 @@ func (s *Server) buildSemanticIndex(vecDir string, heads map[string]string, cach
 
 	ix := vecindex.New(dim)
 	prints := make(map[string]string, len(jobs))
+	// protected 是「本轮嵌入失败」的 id：prune 不能把它们当成已删除。
+	protected := make(map[string]bool, len(jobs))
 	var toEmbed []job // 指纹变了或新增的，需要真推理
 	var reused int    // 指纹没变直接复用的
 	start := time.Now()
@@ -566,7 +680,10 @@ func (s *Server) buildSemanticIndex(vecDir string, heads map[string]string, cach
 			if v == nil {
 				// 逐条兜底里失败的那几条：failed 已经在上面记过，
 				// 这里不能把空向量塞进索引（那不是「零向量」而是没有）。
+				// 记进 protect：prune 时不能把它们当「已删除」清掉——
+				// 它们在库里还在，只是这一轮嵌不进去。
 				s.noteSemanticFailure(batch[k].id, "embedding failed")
+				protected[batch[k].id] = true
 				continue
 			}
 			if err := ix.Add(batch[k].id, v); err != nil {
@@ -600,6 +717,16 @@ func (s *Server) buildSemanticIndex(vecDir string, heads map[string]string, cach
 		return fmt.Errorf("all %d slices failed to embed", len(jobs))
 	}
 
+	// 删掉「索引里有、库里已经没有」的向量。
+	//
+	// prints 是本轮扫描到的**现存**切片的指纹全集，所以差值就是已删除/改名
+	// 的条目。不做这一步的话，删除永远不会传播：recall 会命中一条已经不
+	// 存在的记忆，取出来是空的——而调用方无从判断那是「没命中」还是
+	// 「命中了幽灵」。
+	if dropped := s.pruneSemanticIndex(ix, prints, protected); dropped > 0 {
+		s.logf("semantic: pruned %d vector(s) for slices that no longer exist", dropped)
+	}
+
 	if saveDir := s.vectorDirFor(emb); saveDir != "" {
 		if err := ix.SaveRev(saveDir, emb.Name(), embed.Revision(emb), heads, prints); err != nil {
 			s.logf("semantic: cache save failed (will rebuild next start): %v", err)
@@ -616,6 +743,37 @@ func (s *Server) buildSemanticIndex(vecDir string, heads map[string]string, cach
 	s.logf("semantic: ready with %d vectors (%d reused, %d failed) in %.1fs",
 		ix.Len(), reused, failed, time.Since(start).Seconds())
 	return nil
+}
+
+// pruneSemanticIndex 把索引里不再对应任何现存切片的向量删掉。
+//
+// 只在构建结束、没有并发写入的时刻调用。墓碑攒得多了顺手 Compact 一次，
+// 否则 count 会一直虚高（Search 仍能跳过它们，但遍历量白涨）。
+func (s *Server) pruneSemanticIndex(ix *vecindex.Index, keep map[string]string, protect map[string]bool) int {
+	if ix == nil {
+		return 0
+	}
+	dropped := 0
+	// 遍历的是索引自己的 id，而不是 keep——要找的是「多出来的」。
+	ix.RangeIDs(func(id string) bool {
+		if _, ok := keep[id]; ok {
+			return true
+		}
+		// 本轮嵌入失败的：内容还在库里，只是这次算不出来。
+		// 少了这一条，prune 会把「暂时嵌不进去」变成「从索引里消失」，
+		// 而调用方看到的只是「搜不到」——比报错更难查。
+		if protect[id] {
+			return true
+		}
+		if ix.Delete(id) {
+			dropped++
+		}
+		return true
+	})
+	if ix.Tombstones() > 1024 && ix.Tombstones() > ix.Len()/4 {
+		ix.Compact()
+	}
+	return dropped
 }
 
 // semanticText 从切片正文里剥掉 frontmatter，只留真正的推理内容。

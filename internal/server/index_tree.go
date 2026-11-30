@@ -24,17 +24,46 @@ import (
 //	   异步收到通知：「某模型的索引刚刚追平」。
 const indexTreeBranch = "meta.index"
 
-// indexTreeSnapshot 是写进 <project>@meta.index:<modelKey>.json 的结构。
-type indexTreeSnapshot struct {
+// indexTreeManifest 是 <modelKey>/manifest.json：只描述「这是谁的索引 + 总量」。
+//
+// 早先这里是**一个** `<modelKey>.json`，装着全项目所有切片的指纹
+// （本机实测 9.0 MB）。每次构建全量重写，Git 里于是积累了一串 9 MB 的
+// 相邻版本——而实际变化的往往只有几条。
+//
+// 原话：「我是说你弄一个大 json 那个……整了吗？」
+type indexTreeManifest struct {
 	Model   string    `json:"model"`
 	Rev     string    `json:"model_rev,omitempty"`
 	Dim     int       `json:"dim"`
 	Count   int       `json:"count"`
+	Shards  int       `json:"shards"`
 	BuiltAt time.Time `json:"built_at"`
-	// Slices 是「树内块地址 -> 喂给嵌入器的内容指纹」。
+}
+
+// indexTreeShard 是 `/<modelKey>/<branch>/<dir>.json`：一个目录的切片指纹。
+//
+// 与记忆树同构——「新增一条」只改它所在目录的那一个文件，其余目录的
+// blob 内容不变，Git 的对象寻址自动去重，diff 里也只看得到那一个目录。
+type indexTreeShard struct {
+	// Slices 是「目录内路径 -> 喂给嵌入器的内容指纹」。
 	// 不放 float32 矩阵本身：几十 MB 浮点进 Git 会让 repack 爆炸，
 	// 而「哪个模型在什么时候覆盖了哪些切片」靠指纹就足够排错。
 	Slices map[string]string `json:"slices"`
+}
+
+// treeShardPath 是某目录分片在索引树里的路径。
+//
+// 分支名直接当目录层级（main.record 不含斜杠）；目录为空时用 _root，
+// 保证「就在分支根下的切片」也有确定的落点。
+func treeShardPath(modelKey, branch, dir string) string {
+	if dir == "" {
+		dir = "_root"
+	}
+	// 分支名里的 / 必须转义：(branch="main/record", dir="thought") 与
+	// (branch="main", dir="record/thought") 否则会落到同一个文件上，
+	// 后写覆盖前写、manifest 的 Count 还会重复计数。分支可以带层级。
+	branch = strings.ReplaceAll(branch, "/", "%2F")
+	return modelKey + "/" + branch + "/" + dir + ".json"
 }
 
 // publishIndexTree 把本轮建好的向量索引摘要，按项目写入各自的 meta.index 分支，
@@ -46,23 +75,31 @@ func (s *Server) publishIndexTree(model, rev string, dim int, prints map[string]
 	if len(prints) == 0 {
 		return
 	}
-	byProj := map[string]map[string]string{}
+	// 按 项目 → 分支+目录 分组，与记忆树同构。
+	type shardKey struct{ branch, dir string }
+	byProj := map[string]map[shardKey]map[string]string{}
 	for id, fp := range prints {
 		proj, br, path, ok := memory.SplitID(id)
 		if !ok || proj == "" {
 			continue
 		}
-		if byProj[proj] == nil {
-			byProj[proj] = map[string]string{}
+		dir := ""
+		if i := strings.LastIndex(path, "/"); i >= 0 {
+			dir = path[:i]
 		}
-		byProj[proj][br+":"+path] = fp
+		if byProj[proj] == nil {
+			byProj[proj] = map[shardKey]map[string]string{}
+		}
+		sk := shardKey{branch: br, dir: dir}
+		if byProj[proj][sk] == nil {
+			byProj[proj][sk] = map[string]string{}
+		}
+		byProj[proj][sk][path] = fp
 	}
 
 	key := vecindex.ModelKeyFor(model, rev)
-	file := key + ".json"
 	now := time.Now().UTC()
 
-	// 按项目稳定遍历，避免并发测试日志乱序。
 	projs := make([]string, 0, len(byProj))
 	for p := range byProj {
 		projs = append(projs, p)
@@ -74,26 +111,76 @@ func (s *Server) publishIndexTree(model, rev string, dim int, prints map[string]
 		if err != nil {
 			continue
 		}
-		slices := byProj[proj]
-		snap := indexTreeSnapshot{
-			Model:   model,
-			Rev:     rev,
-			Dim:     dim,
-			Count:   len(slices),
-			BuiltAt: now,
-			Slices:  slices,
+		groups := byProj[proj]
+		// 分片路径排序，保证每次写入顺序稳定（日志、测试都可复现）。
+		keys := make([]shardKey, 0, len(groups))
+		for sk := range groups {
+			keys = append(keys, sk)
 		}
-		raw, err := json.MarshalIndent(snap, "", "  ")
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].branch != keys[j].branch {
+				return keys[i].branch < keys[j].branch
+			}
+			return keys[i].dir < keys[j].dir
+		})
+
+		total := 0
+		written := 0
+		for _, sk := range keys {
+			slices := groups[sk]
+			raw, err := json.MarshalIndent(indexTreeShard{Slices: slices}, "", "  ")
+			if err != nil {
+				continue
+			}
+			raw = append(raw, '\n')
+			file := treeShardPath(key, sk.branch, sk.dir)
+			if err := repo.Write(indexTreeBranch, file, raw, gitstore.ModeContent); err != nil {
+				s.logf("semantic: write index shard %s@%s:%s failed: %v", proj, indexTreeBranch, file, err)
+				continue
+			}
+			total += len(slices)
+			written++
+		}
+
+		man, err := json.MarshalIndent(indexTreeManifest{
+			Model: model, Rev: rev, Dim: dim,
+			Count: total, Shards: written, BuiltAt: now,
+		}, "", "  ")
 		if err != nil {
 			continue
 		}
-		raw = append(raw, '\n')
-		if err := repo.Write(indexTreeBranch, file, raw, gitstore.ModeContent); err != nil {
-			s.logf("semantic: write index tree %s@%s:%s failed: %v", proj, indexTreeBranch, file, err)
+		man = append(man, '\n')
+		manifestPath := key + "/manifest.json"
+		if err := repo.Write(indexTreeBranch, manifestPath, man, gitstore.ModeContent); err != nil {
+			s.logf("semantic: write index manifest %s@%s:%s failed: %v", proj, indexTreeBranch, manifestPath, err)
 			continue
 		}
-		// 异步投递给订阅了这棵树的上下文：索引结果已就绪。
-		s.publishTreeChange(proj, indexTreeBranch, file, "", "",
+
+		// 旧的单文件整份清单：迁到分片之后删掉，否则每台机器上
+		// 那 9 MB 会一直摆着，而且读的人会以为它还是权威。
+		_ = repo.Delete(indexTreeBranch, key+".json")
+
+		// 已消失目录的分片也要删。
+		//
+		// 不删的话，某个目录的切片被删光之后，树上还留着它上一次的
+		// JSON——读的人（和 agent）会以为那些切片仍被索引覆盖。
+		// 只在全量扫描时做：一次 List 换来「树与索引一致」。
+		if existing, lerr := repo.List(indexTreeBranch); lerr == nil {
+			live := make(map[string]bool, written+1)
+			for _, sk := range keys {
+				live[treeShardPath(key, sk.branch, sk.dir)] = true
+			}
+			live[manifestPath] = true
+			for _, e := range existing {
+				if !strings.HasPrefix(e.Path, key+"/") || live[e.Path] {
+					continue
+				}
+				_ = repo.Delete(indexTreeBranch, e.Path)
+			}
+		}
+
+		// 每个项目通知一次（而不是每个分片一次）。
+		s.publishTreeChange(proj, indexTreeBranch, manifestPath, "", "",
 			EventOrigin{Identity: "semantic:" + strings.TrimSpace(model), Endpoint: s.instanceID()})
 	}
 }

@@ -710,6 +710,14 @@ func New(cfg Config) (*Server, error) {
 		}
 	}
 
+	// 流式索引的队列与 worker：blob 落盘即可被索引，不必等下一轮全库扫描。
+	//
+	// 队列有界（投不进去就丢，绝不阻塞 put），worker 单 goroutine 串行消费。
+	s.semantic.queue = make(chan string, liveQueueCap)
+	s.semantic.closed = make(chan struct{})
+	s.semantic.workerWG.Add(1)
+	go s.runLiveIndexer()
+
 	startupOK = true
 	return s, nil
 }
@@ -1119,6 +1127,8 @@ func (s *Server) Close() error {
 	if !first {
 		return nil
 	}
+	// 先停流式索引 worker：它还会读仓库，必须赶在仓库关闭之前收尾。
+	s.stopLiveIndexer()
 	// 同步水位先落盘：后面会停同步循环与仓库，那时位点已经不再变化。
 	if err := s.saveOpSyncState(); err != nil {
 		s.logf("opsync state save on shutdown failed: %v", err)

@@ -78,7 +78,9 @@ func TestSemanticCatchUpSkippedWhileInitialIndexBuilds(t *testing.T) {
 	// 清掉缓存并摘掉内存索引：这样"下一轮追平"必然要重新嵌入全部 n 片。
 	// 不清的话增量比对会因为指纹命中而 0 次嵌入，看不出拦截有没有生效。
 	dir := srv.vectorDirFor(srv.semantic.getEmb())
-	if err := os.Remove(filepath.Join(dir, "vectors.bin")); err != nil && !os.IsNotExist(err) {
+	// 缓存现在是分片目录（<model>/<project>/<branch>/<dir>.vec），
+	// 不再有 vectors.bin 这一个文件——清缓存要清整个模型目录。
+	if err := os.RemoveAll(dir); err != nil {
 		t.Fatal(err)
 	}
 	srv.semantic.setActive(nil, nil)

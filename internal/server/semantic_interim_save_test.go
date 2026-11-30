@@ -100,7 +100,8 @@ func TestSemanticInterimSaveSurvivesAbort(t *testing.T) {
 	semanticSaveEvery = 0 // 每批之后都落盘，测试才能确定地观察到
 	defer func() { semanticSaveEvery = orig }()
 
-	if err := os.Remove(filepath.Join(dir, "vectors.bin")); err != nil {
+	// 分片格式：整个模型目录就是缓存。
+	if err := os.RemoveAll(dir); err != nil {
 		t.Fatalf("删缓存: %v", err)
 	}
 	srv.semantic.setActive(nil, nil)

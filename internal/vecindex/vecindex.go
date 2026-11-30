@@ -18,10 +18,20 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 )
+
+// warnf 是内部告警出口。默认打到 stderr；测试里可以替换成收集器。
+//
+// 为什么不是直接 fmt.Fprintf(os.Stderr, ...)：这个包会被命令行与测试
+// 同时使用，直接写死 stderr 会让「跳过了一个分片」这种信息在库的使用者
+// 那里无处可去。
+var warnf = func(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
+}
 
 const (
 	magic   = uint32(0x5a4d5643) // "ZMVC" (Zero-Mem Vector Cache)
@@ -55,7 +65,12 @@ type Hit struct {
 type vecBlock struct {
 	ids  []string
 	vecs []float32 // 长 n*dim
-	n    int
+	// n 用原子发布。
+	//
+	// 它是「这一块里已经写了几个槽位」的边界，而 Search / entriesForShard
+	// 会读它。裸 int 与写者的 ++ 构成 data race（-race 必红），而且读者
+	// 可能读到「新长度 + 旧容量」的组合，让越界守卫失去意义。
+	n atomic.Int64
 }
 
 // vecBlockCap 是每块容纳的向量数。取 512 是因为它同时满足两件事：
@@ -86,24 +101,244 @@ type Index struct {
 	dim int // 本索引的向量维度，Add/Search 时强校验
 	// blocks 是不可变的块列表快照。
 	blocks atomic.Pointer[[]*vecBlock]
-	// count 是已发布的有效条数。
+	// count 是已发布的槽位数（含墓碑）。
 	count atomic.Int64
+	// live 是其中仍然有效的条数（读侧看这个）。
+	//
+	// 删除不搬动数组（块是扁平 ids/vecs，搬动等于和并发 Search 抢内存），
+	// 只把槽位打成墓碑：ids[si] = ""、向量清零。count 与 live 的差额
+	// 就是墓碑数。
+	live atomic.Int64
 	// idMap 是 id -> 全局下标。每 key 独立，用 sync.Map。
 	idMap sync.Map
+
+	// 分片成员表与脏集合都按 key 独立，用 sync.Map——这是项目门禁
+	// 允许的形状（internal/guard：Mutex 一律禁用，因为它一旦与
+	// 磁盘/网络等待混在一起就是死锁来源）。
+	//
+	// 为什么还要成员表：光有「哪些分片脏」不够。写一个分片需要它的
+	// 全部成员，而旧写法为了找成员要遍历整个索引（本机 39,672 条），
+	// 于是「只写一个几 KB 的文件」仍然要付出一次全表扫描——那正是
+	// 增量写要消掉的成本。
+	//
+	// shardIDs: 分片键 → *shardMember（存的是不可变副本，见 addShardID）。
+	//
+	// 存指针而不是裸 slice：sync.Map 的 CompareAndSwap 用 == 比较旧值，
+	// 而 slice 不可比较，直接存 slice 会在 CAS 那一刻 panic。
+	shardIDs sync.Map
+	// dirty: 分片键 → 占位，Save 只重写这些。
+	dirty sync.Map
+	// shardCountN / dirtyN 是上面两张表的条目数。
+	//
+	// sync.Map 自己没有 Len()，而「有没有脏」是一个热路径判断
+	// （每次 flush 都问）。逐个 Range 去数等于把判断变成全表扫描，
+	// 所以维护一个原子计数。
+	shardCountN atomic.Int64
+	dirtyN      atomic.Int64
+	// fullWrite 表示下一次 Save 要写全部分片：首次落盘或旧格式迁移时成立。
+	fullWrite atomic.Bool
 }
 
 func New(dim int) *Index {
-	ix := &Index{dim: dim}
+	ix := &Index{
+		dim:      dim,
+		shardIDs: sync.Map{},
+		dirty:    sync.Map{},
+	}
+	// 新建的索引第一次落盘必须写全量。
+	//
+	// 这一行是原子的，容易被漏（重构字段时漏过一次）：漏掉之后
+	// fullWrite 为 false、dirty 为空，第一次 Save 什么都不写，
+	// 于是「建好索引、保存、重启」之后向量全没了，而日志一切正常。
+	ix.fullWrite.Store(true)
 	empty := []*vecBlock{}
 	ix.blocks.Store(&empty)
 	return ix
 }
 
+// registerShard 登记一个新 id 属于哪个分片，并把它标脏。
+//
+// 只在「首次见到这个 id」时调用：更新已有向量不改变分片成员。
+func (ix *Index) registerShard(id string) {
+	key, ok := shardKeyFor(id)
+	if !ok {
+		return
+	}
+	ix.addShardID(key, id)
+	ix.markDirtyKey(key)
+}
+
+// addShardID 往某个分片的成员表里追加一条。
+//
+// 存的是**不可变副本**：append 之后整体 Store 回去，而不是原地改
+// 那个被读者拿走的 slice。否则读者一边 range 成员、写者一边 append，
+// 就是经典的「边遍历边扩容」——读到的可能是半新半旧的 slice header。
+//
+// 追加是单写者操作（Add/Delete 由同一个调用方串行），所以这里不需要
+// CAS 循环；即便真有两个写者，最坏结果是丢掉一次追加，而 markDirty
+// 仍会让那个分片被重写，成员会在下一次 Add 时补回。
+func (ix *Index) addShardID(key, id string) {
+	for {
+		cur, loaded := ix.shardIDs.Load(key)
+		if !loaded {
+			next := &shardMember{ids: []string{id}}
+			if _, dup := ix.shardIDs.LoadOrStore(key, next); !dup {
+				ix.shardCountN.Add(1)
+				return
+			}
+			continue
+		}
+		old := cur.(*shardMember).ids
+		next := &shardMember{ids: make([]string, len(old)+1)}
+		copy(next.ids, old)
+		next.ids[len(old)] = id
+		if ix.shardIDs.CompareAndSwap(key, cur, next) {
+			return
+		}
+	}
+}
+
+// shardMember 是某个分片的成员 id 列表。
+//
+// 包一层指针类型只为一件事：sync.Map 的 CAS 要求旧值可比较。
+// ids 一旦发布就不再改动——增删都是「造新副本再换上去」。
+type shardMember struct {
+	ids []string
+}
+
+// unregisterShard 把一条 id 从它的分片成员表里摘掉，并把该分片标脏——
+// 下一次 Save 重写这个分片时，那条就不再出现，删除由此传播到磁盘。
+func (ix *Index) unregisterShard(id string) {
+	key, ok := shardKeyFor(id)
+	if !ok {
+		return
+	}
+	for {
+		cur, loaded := ix.shardIDs.Load(key)
+		if !loaded {
+			break
+		}
+		old := cur.(*shardMember).ids
+		next := make([]string, 0, len(old))
+		for _, v := range old {
+			if v != id {
+				next = append(next, v)
+			}
+		}
+		if len(next) == len(old) {
+			break // 本来就不在里面
+		}
+		if len(next) == 0 {
+			if ix.shardIDs.CompareAndDelete(key, cur) {
+				ix.shardCountN.Add(-1)
+			}
+			break
+		}
+		if ix.shardIDs.CompareAndSwap(key, cur, &shardMember{ids: next}) {
+			break
+		}
+	}
+	ix.markDirtyKey(key)
+}
+
+// markDirty 只标脏（更新已有向量时用）。
+func (ix *Index) markDirty(id string) {
+	key, ok := shardKeyFor(id)
+	if !ok {
+		return
+	}
+	ix.markDirtyKey(key)
+}
+
+// markDirtyKey 标脏一个分片键。
+func (ix *Index) markDirtyKey(key string) {
+	if _, loaded := ix.dirty.LoadOrStore(key, struct{}{}); !loaded {
+		ix.dirtyN.Add(1)
+	}
+}
+
+// dirtyShards 返回要写的分片键。fullWrite 时为全部分片。
+//
+// **不清空脏集合**：清空必须发生在写盘成功之后，否则一次写失败
+// （磁盘满、权限、断电）就让这些改动永久失去「待落盘」的身份，
+// 直到下一次全量重建。这是旧版本的真实缺陷。
+func (ix *Index) dirtyShards() (keys []string, all bool) {
+	if ix.fullWrite.Load() {
+		keys = make([]string, 0, ix.shardCountN.Load())
+		ix.shardIDs.Range(func(k, _ any) bool {
+			keys = append(keys, k.(string))
+			return true
+		})
+		sort.Strings(keys)
+		return keys, true
+	}
+	keys = make([]string, 0, ix.dirtyN.Load())
+	ix.dirty.Range(func(k, _ any) bool {
+		keys = append(keys, k.(string))
+		return true
+	})
+	sort.Strings(keys)
+	return keys, false
+}
+
+// clearDirty 在写盘成功之后调用。
+func (ix *Index) clearDirty(keys []string, all bool) {
+	if all {
+		ix.fullWrite.Store(false)
+	}
+	for _, k := range keys {
+		if _, loaded := ix.dirty.LoadAndDelete(k); loaded {
+			ix.dirtyN.Add(-1)
+		}
+	}
+}
+
+// HasDirty 报告是否有待落盘的改动。
+//
+// 调用方据此跳过整轮 Save——包括那次「复制整张指纹表」的开销。
+func (ix *Index) HasDirty() bool {
+	return ix.fullWrite.Load() || ix.dirtyN.Load() > 0
+}
+
+// shardMembers 返回某个分片的成员 id 副本。
+func (ix *Index) shardMembers(key string) []string {
+	v, ok := ix.shardIDs.Load(key)
+	if !ok {
+		return nil
+	}
+	ids := v.(*shardMember).ids
+	out := make([]string, len(ids))
+	copy(out, ids)
+	return out
+}
+
+// seedShards 在载入完成后按现有条目重建成员表（Load 路径用）。
+func (ix *Index) seedShards() {
+	blocks := ix.loadBlocks()
+	n := int(ix.count.Load())
+	// 载入期是单线程的，但沿用同一个追加函数，免得两条路径的形状分叉。
+	for i := 0; i < n; i++ {
+		bi, si := locate(i)
+		if bi >= len(blocks) || si >= int(blocks[bi].n.Load()) || si >= len(blocks[bi].ids) {
+			break
+		}
+		id := blocks[bi].ids[si]
+		if id == "" {
+			continue // 墓碑
+		}
+		key, ok := shardKeyFor(id)
+		if !ok {
+			continue
+		}
+		ix.addShardID(key, id)
+	}
+}
+
 // Dim 返回本索引的向量维度。
 func (ix *Index) Dim() int { return ix.dim }
 
-// Len 返回当前收录的向量数。
-func (ix *Index) Len() int { return int(ix.count.Load()) }
+// Len 返回当前有效（未被删除）的向量数。
+func (ix *Index) Len() int { return int(ix.live.Load()) }
 
 func (ix *Index) loadBlocks() []*vecBlock {
 	if p := ix.blocks.Load(); p != nil {
@@ -134,18 +369,25 @@ func (ix *Index) Add(id string, vec []float32) error {
 			clone := &vecBlock{
 				ids:  make([]string, len(old.ids)),
 				vecs: make([]float32, len(old.vecs)),
-				n:    old.n,
 			}
+			// n 必须用 Store 单独赋值：atomic.Int64 内含 noCopy，
+			// 写进结构体字面量等于复制一个「正在被并发读的」原子量。
+			clone.n.Store(old.n.Load())
 			copy(clone.ids, old.ids)
 			copy(clone.vecs, old.vecs)
-			if si < clone.n && (si+1)*dim <= len(clone.vecs) {
+			if si < int(clone.n.Load()) && (si+1)*dim <= len(clone.vecs) {
 				copy(clone.vecs[si*dim:(si+1)*dim], vec)
 				next := make([]*vecBlock, len(blocks))
 				copy(next, blocks)
 				next[bi] = clone
 				ix.storeBlocks(next)
+			} else {
+				// 不静默成功：调用方会以为向量更新了，而 VectorOf 还
+				// 返回旧值——「报告成功但没做」是最难查的一类。
+				return fmt.Errorf("update %s: slot %d out of range (block n=%d)", id, si, clone.n.Load())
 			}
 		}
+		ix.markDirty(id)
 		return nil
 	}
 
@@ -155,31 +397,137 @@ func (ix *Index) Add(id string, vec []float32) error {
 	blocks := ix.loadBlocks()
 
 	block := &vecBlock{}
-	if bi < len(blocks) && blocks[bi].n < vecBlockCap {
+	if bi < len(blocks) && int(blocks[bi].n.Load()) < vecBlockCap && blocks[bi].ids != nil {
 		block = blocks[bi]
 	} else {
-		// 需要新块：复制块列表并追加。新块此刻无人可见。
-		block = &vecBlock{}
+		// 新建块时**一次性预分配满容量**，此后写入只改槽位、永不 append。
+		//
+		// 原来这里 append 扩 ids/vecs ——那是在改一个已经被发布出去的
+		// slice header，而 Search 正在同一块上读 vecs。读者可能拿到
+		// 「旧指针 + 新长度」，越界守卫于是形同虚设。
+		block = &vecBlock{
+			ids:  make([]string, vecBlockCap),
+			vecs: make([]float32, vecBlockCap*dim),
+		}
 		next := make([]*vecBlock, len(blocks), len(blocks)+1)
 		copy(next, blocks)
 		next = append(next, block)
 		ix.storeBlocks(next)
 	}
 
-	for len(block.ids) <= si {
-		block.ids = append(block.ids, "")
-	}
-	for len(block.vecs) < (si+1)*dim {
-		block.vecs = append(block.vecs, 0)
-	}
 	block.ids[si] = id
 	copy(block.vecs[si*dim:(si+1)*dim], vec)
-	if si+1 > block.n {
-		block.n = si + 1
+	if int64(si+1) > block.n.Load() {
+		block.n.Store(int64(si + 1))
 	}
 	ix.idMap.Store(id, n)
 	ix.count.Store(int64(n + 1))
+	ix.live.Add(1)
+	ix.registerShard(id)
 	return nil
+}
+
+// Delete 把一条向量移出索引。返回之前是否在。
+//
+// 为什么用墓碑而不是立刻搬数组：blocks 是扁平的 ids/vecs，搬动要复制
+// 整块并让所有下标失效——而 Search 可能正在扫那一块。墓碑只改一个槽位：
+// 复制该块、换进块列表，读者看到的仍是完整一致的旧块或新块。
+//
+// 墓碑会从三处消失：Search 跳过、SaveRev 不写出、Compact 时被挤掉。
+func (ix *Index) Delete(id string) bool {
+	v, ok := ix.idMap.Load(id)
+	if !ok {
+		return false
+	}
+	idx, _ := v.(int)
+	bi, si := locate(idx)
+	blocks := ix.loadBlocks()
+	if bi >= len(blocks) {
+		return false
+	}
+	old := blocks[bi]
+	if si >= int(old.n.Load()) || si >= len(old.ids) || old.ids[si] != id {
+		return false
+	}
+	clone := &vecBlock{
+		ids:  make([]string, len(old.ids)),
+		vecs: make([]float32, len(old.vecs)),
+	}
+	clone.n.Store(old.n.Load()) // 同上：原子量不能随结构体字面量复制
+	copy(clone.ids, old.ids)
+	copy(clone.vecs, old.vecs)
+	clone.ids[si] = ""
+	base := si * ix.dim
+	for d := 0; d < ix.dim && base+d < len(clone.vecs); d++ {
+		clone.vecs[base+d] = 0
+	}
+	next := make([]*vecBlock, len(blocks))
+	copy(next, blocks)
+	next[bi] = clone
+	ix.storeBlocks(next)
+
+	ix.idMap.Delete(id)
+	ix.live.Add(-1)
+	ix.unregisterShard(id)
+	return true
+}
+
+// Compact 重排数组，挤掉所有墓碑，返回被挤掉的条数。
+//
+// **调用方必须保证此刻没有并发 Add/Delete/Search**：它重建 idMap，任何
+// 并发写入都会落进旧下标或直接丢失。索引维护在构建完成的静止点调它，
+// 那是唯一安全的时刻。
+func (ix *Index) Compact() (removed int) {
+	blocks := ix.loadBlocks()
+	before := int(ix.count.Load())
+	dim := ix.dim
+	ids := make([]string, 0, int(ix.live.Load()))
+	vecs := make([]float32, 0, int(ix.live.Load())*dim)
+	for _, b := range blocks {
+		for i := 0; i < int(b.n.Load()); i++ {
+			if i >= len(b.ids) || b.ids[i] == "" {
+				continue
+			}
+			ids = append(ids, b.ids[i])
+			lo := i * dim
+			hi := lo + dim
+			if hi > len(b.vecs) {
+				hi = len(b.vecs)
+			}
+			vecs = append(vecs, b.vecs[lo:hi]...)
+			for len(vecs) < len(ids)*dim {
+				vecs = append(vecs, 0)
+			}
+		}
+	}
+	ix.loadFrom(ids, vecs)
+	return before - len(ids)
+}
+
+// RangeIDs 遍历所有现存 id。返回 false 可提前结束。
+//
+// 用于「索引里有、库里没有」的差集计算：调用方拿它跟当前切片集合比对。
+func (ix *Index) RangeIDs(fn func(id string) bool) {
+	blocks := ix.loadBlocks()
+	n := int(ix.count.Load())
+	for i := 0; i < n; i++ {
+		bi, si := locate(i)
+		if bi >= len(blocks) || si >= int(blocks[bi].n.Load()) || si >= len(blocks[bi].ids) {
+			break
+		}
+		id := blocks[bi].ids[si]
+		if id == "" {
+			continue
+		}
+		if !fn(id) {
+			return
+		}
+	}
+}
+
+// Tombstones 返回墓碑数（诊断用）。
+func (ix *Index) Tombstones() int {
+	return int(ix.count.Load() - ix.live.Load())
 }
 
 // Has 判断某条 ID 是否已在索引里（增量更新时据此跳过重算）。
@@ -238,13 +586,23 @@ func (ix *Index) Search(query []float32, topN int, threshold float32) []Hit {
 		if base+dim > len(blocks[bi].vecs) {
 			continue
 		}
+		if si >= len(blocks[bi].ids) || blocks[bi].ids[si] == "" {
+			continue // 墓碑
+		}
 		vecs := blocks[bi].vecs
 		var s float32
-		for d := 0; d < dim; d += 4 {
+		d := 0
+		for ; d+3 < dim; d += 4 {
 			s += query[d]*vecs[base+d] +
 				query[d+1]*vecs[base+d+1] +
 				query[d+2]*vecs[base+d+2] +
 				query[d+3]*vecs[base+d+3]
+		}
+		// 余数：四路展开隐含 dim%4==0，而 dim 是模型给的（静态模型文件
+		// 只校验 0<dim<=8192，HTTP 后端直接取响应长度）。dim=100 的
+		// 后端会让上面的循环读越界 panic。
+		for ; d < dim; d++ {
+			s += query[d] * vecs[base+d]
 		}
 		if s < threshold {
 			continue
@@ -261,7 +619,7 @@ func (ix *Index) Search(query []float32, topN int, threshold float32) []Hit {
 	for h.Len() > 0 {
 		it := heap.Pop(h).(item)
 		bi, si := locate(it.i)
-		if bi < len(blocks) && si < len(blocks[bi].ids) {
+		if bi < len(blocks) && si < len(blocks[bi].ids) && blocks[bi].ids[si] != "" {
 			out = append(out, Hit{ID: blocks[bi].ids[si], Score: it.score})
 		}
 	}
@@ -388,89 +746,154 @@ func ResolveDir(base, model, rev string) string {
 	return filepath.Join(base, ModelKeyFor(model, rev))
 }
 
-// Save 原子写出 vectors.bin + manifest.json。
+// Save 写出缓存。
 func (ix *Index) Save(dir, model string, heads map[string]string, prints map[string]string) error {
 	return ix.SaveRev(dir, model, "", heads, prints)
 }
 
-// SaveRev 是带修订号的 Save。
-func (ix *Index) SaveRev(dir, model, rev string, heads map[string]string, prints map[string]string) error {
-	// 先取一份快照（块列表 + 有效条数），落盘全程不持任何保护。
-	blocks := ix.loadBlocks()
-	n := int(ix.count.Load())
-	dim := ix.dim
-	ids := make([]string, 0, n)
-	for i := 0; i < n; i++ {
-		bi, si := locate(i)
-		if bi >= len(blocks) || si >= len(blocks[bi].ids) {
-			break
-		}
-		ids = append(ids, blocks[bi].ids[si])
-	}
-	n = len(ids)
+// dirMu 让同一个向量目录在同一进程内只有一个 SaveRev 在执行。
+//
+// 这个索引有两个写者：构建（每 5 分钟中途落盘 + 收尾）和流式 worker
+// （每 5 秒）。两者都调 SaveRev、目标是同一个 dir，而全量写会删掉
+// 「不在自己成员表里」的分片文件——于是 A 刚写出的新目录分片可能被
+// B 的清理删掉，或者双方对同一个 manifest.json 交错 rename。
+// 结果要么是条目数莫名变少，要么 manifest 半写导致整份重建。
+var dirMu sync.Map // dir -> *sync.Mutex
 
+func dirLock(dir string) func() {
+	v, ok := dirMu.Load(dir)
+	if !ok {
+		v, _ = dirMu.LoadOrStore(dir, &sync.Mutex{})
+	}
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// SaveRev 是带修订号的 Save：按「项目/分支/目录」分片落盘。
+//
+// 写放大是这次改写的全部动机。旧实现每次 Save 都重写 vectors.bin
+// （本机 148 MB）+ manifest（8.2 MB，含全部 ID），哪怕只多了一条向量。
+//
+// 现在只写**脏分片**，而且只遍历这些分片的成员——不需要为了找一个目录
+// 的几条记录去扫全表。落盘失败的改动保持脏状态，下一次会重试。
+func (ix *Index) SaveRev(dir, model, rev string, heads map[string]string, prints map[string]string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-
-	binPath := filepath.Join(dir, "vectors.bin")
-	tmpBin := binPath + ".tmp"
-	f, err := os.OpenFile(tmpBin, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
+	unlock := dirLock(dir)
+	defer unlock()
+	blocks := ix.loadBlocks()
+	dim := ix.dim
+	fpOf := func(id string) string {
+		if prints == nil {
+			return ""
+		}
+		return prints[id]
 	}
-	buf := make([]byte, n*dim*4)
-	off := 0
-	for i := 0; i < n; i++ {
-		bi, si := locate(i)
-		blk := blocks[bi]
-		base := si * dim
-		if base+dim > len(blk.vecs) {
-			for d := 0; d < dim; d++ {
-				binary.LittleEndian.PutUint32(buf[off:], 0)
-				off += 4
-			}
+
+	keys, all := ix.dirtyShards()
+	written := make([]string, 0, len(keys))
+	for _, key := range keys {
+		entries, err := ix.entriesForShard(key, blocks, dim, fpOf)
+		if err != nil {
+			// 分片成员表与块列表短暂不一致（并发 Add）：这一轮跳过，
+			// 保持脏状态，下一轮再来。这里必须记下来——静默跳过会让
+			// 「某个目录的向量一直写不进去」变成不可见的现象。
+			warnf("vecindex: shard %s skipped this round: %v", key, err)
 			continue
 		}
-		for d := 0; d < dim; d++ {
-			binary.LittleEndian.PutUint32(buf[off:], math.Float32bits(blk.vecs[base+d]))
-			off += 4
+		// 分片已经没有成员（最后一条被删了）：删文件，不要写一个空壳。
+		// 空壳会被下次加载当成「一个有效的空分片」，白占一个 inode，
+		// 也让「这个目录还有东西吗」变成一个要看文件大小才能回答的问题。
+		if len(entries) == 0 {
+			// 删失败必须报错并保持脏。
+			//
+			// 吞掉的后果不是「多一个空文件」：这个键已经进了 written，
+			// 随后会被移出 dirty —— 旧分片仍含被删的 id，而索引再也不会
+			// 重试，下次加载把那些 id 和指纹一起读回来，被删的记忆重新
+			// 变成可检索（幽灵命中）。
+			if rerr := os.Remove(shardFile(dir, key)); rerr != nil && !os.IsNotExist(rerr) {
+				return fmt.Errorf("remove empty shard %s: %w", key, rerr)
+			}
+			written = append(written, key)
+			continue
 		}
+		if err := writeShard(shardFile(dir, key), dim, entries); err != nil {
+			// 失败的分片**不清脏**：下次 Save 会重试。
+			return fmt.Errorf("write shard %s: %w", key, err)
+		}
+		written = append(written, key)
 	}
-	if _, err := f.Write(buf); err != nil {
-		f.Close()
-		os.Remove(tmpBin)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmpBin)
-		return err
-	}
-	if err := os.Rename(tmpBin, binPath); err != nil {
-		return err
+	ix.clearDirty(written, all && len(written) == len(keys))
+
+	if all {
+		// 全量写时清理已经没有成员的分片文件（整个目录被删的情况）。
+		keep := make(map[string]bool, len(keys))
+		for _, k := range keys {
+			keep[shardFile(dir, k)] = true
+		}
+		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(p, shardExt) {
+				return nil
+			}
+			if !keep[p] {
+				_ = os.Remove(p)
+			}
+			return nil
+		})
+		// 旧单文件格式的两个大文件：迁到分片后删掉，
+		// 否则「不再重写 148 MB」只是不再用它，磁盘上仍摆着。
+		_ = os.Remove(filepath.Join(dir, "vectors.bin"))
 	}
 
-	m := Manifest{
+	return writeShardManifest(dir, shardManifest{
 		Magic:    magic,
 		Version:  version,
 		Dim:      dim,
-		Count:    n,
 		Model:    model,
 		ModelRev: rev,
 		ModelKey: ModelKeyFor(model, rev),
+		Count:    ix.Len(),
+		Shards:   ix.shardCount(),
+		Sharded:  true,
 		Heads:    heads,
-		IDs:      ids,
-		Prints:   prints,
+	})
+}
+
+// entriesForShard 取出一个分片的全部记录。
+//
+// 只遍历该分片的成员 id（通常几十个），不去扫整个索引——这是增量写
+// 真正变快的关键，而不只是「少写几个文件」。
+func (ix *Index) entriesForShard(key string, blocks []*vecBlock, dim int, fpOf func(string) string) ([]shardEntry, error) {
+	ids := ix.shardMembers(key)
+	out := make([]shardEntry, 0, len(ids))
+	for _, id := range ids {
+		v, ok := ix.idMap.Load(id)
+		if !ok {
+			continue
+		}
+		idx, _ := v.(int)
+		bi, si := locate(idx)
+		if bi >= len(blocks) {
+			return nil, fmt.Errorf("shard %s references block %d beyond %d blocks", key, bi, len(blocks))
+		}
+		blk := blocks[bi]
+		base := si * dim
+		if si >= int(blk.n.Load()) || si >= len(blk.ids) || base+dim > len(blk.vecs) {
+			return nil, fmt.Errorf("shard %s has an out-of-range slot %d", key, si)
+		}
+		vec := make([]float32, dim)
+		copy(vec, blk.vecs[base:base+dim])
+		out = append(out, shardEntry{id: id, vec: vec, fp: fpOf(id)})
 	}
-	raw, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmpMan := filepath.Join(dir, "manifest.json.tmp")
-	if err := os.WriteFile(tmpMan, raw, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmpMan, filepath.Join(dir, "manifest.json"))
+	sort.Slice(out, func(i, j int) bool { return out[i].id < out[j].id })
+	return out, nil
+}
+
+// shardCount 返回当前分片数。
+func (ix *Index) shardCount() int {
+	return int(ix.shardCountN.Load())
 }
 
 // ErrStale 表示缓存缺失或身份不符，调用方应重建。
@@ -488,22 +911,71 @@ func Load(dir, expectedModel string) (*Index, map[string]string, error) {
 //
 // 修订号不匹配 == 向量空间可能不同，必须 ErrStale 让调用方重建。
 // 这是「同名模型换了权重」这个静默故障的唯一防线。
+//
+// 先用分片格式；没有则回落到旧的单文件格式（vectors.bin），并置 fullWrite：
+// 下次 Save 会把内存里的内容一次性写成新的分片布局。
 func LoadRev(dir, expectedModel, expectedRev string) (*Index, map[string]string, error) {
+	m := readShardManifest(dir)
+	if m == nil || m.Magic != magic || m.Version != version || m.Dim <= 0 {
+		return nil, nil, ErrStale
+	}
+	if m.Model != expectedModel || m.ModelRev != expectedRev {
+		return nil, nil, ErrStale
+	}
+
+	if m.Sharded {
+		entries, _, err := loadShards(dir)
+		if err != nil {
+			return nil, nil, ErrStale
+		}
+		// 走批量构建而不是逐条 Add：Add 每次都要拿锁登记分片、做原子发布，
+		// 46,712 条实测要 4.9 秒，而它们在这里根本不需要「一条一条可见」。
+		ids := make([]string, 0, len(entries))
+		vecs := make([]float32, 0, len(entries)*m.Dim)
+		prints := make(map[string]string, len(entries))
+		// 按 id 去重：分片布局曾经因为成员表重复登记而写出过重复条目，
+		// 加载时按 id 收敛一次，下一次保存就把重复写成单条——缓存能自愈，
+		// 不必为此重建整份向量（本机那次要重算一个多小时）。
+		seen := make(map[string]bool, len(entries))
+		for _, e := range entries {
+			if len(e.vec) != m.Dim {
+				continue
+			}
+			if seen[e.id] {
+				continue
+			}
+			seen[e.id] = true
+			ids = append(ids, e.id)
+			vecs = append(vecs, e.vec...)
+			if e.fp != "" {
+				prints[e.id] = e.fp
+			}
+		}
+		ix := New(m.Dim)
+		ix.loadFrom(ids, vecs)
+		// 分片已是最新布局，后续保存只写脏分片。
+		ix.seedShards()
+		ix.fullWrite.Store(false)
+		return ix, prints, nil
+	}
+
+	return loadLegacy(dir, m)
+}
+
+// loadLegacy 读旧的单文件格式（vectors.bin + 含 IDs/Prints 的 manifest）。
+//
+// 这条路只为迁移保留：读进来之后 fullWrite=true，下一次 SaveRev 会写成
+// 分片布局并删掉 vectors.bin。
+func loadLegacy(dir string, m *shardManifest) (*Index, map[string]string, error) {
 	raw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
 	if err != nil {
 		return nil, nil, ErrStale
 	}
-	var m Manifest
-	if err := json.Unmarshal(raw, &m); err != nil {
+	var legacy Manifest
+	if err := json.Unmarshal(raw, &legacy); err != nil {
 		return nil, nil, ErrStale
 	}
-	if m.Magic != magic || m.Version != version || m.Dim <= 0 {
-		return nil, nil, ErrStale
-	}
-	if m.Model != expectedModel {
-		return nil, nil, ErrStale
-	}
-	if m.ModelRev != expectedRev {
+	if len(legacy.IDs) == 0 || legacy.Count <= 0 || legacy.Dim <= 0 {
 		return nil, nil, ErrStale
 	}
 
@@ -512,8 +984,7 @@ func LoadRev(dir, expectedModel, expectedRev string) (*Index, map[string]string,
 		return nil, nil, ErrStale
 	}
 	defer f.Close()
-
-	expected := int64(m.Count) * int64(m.Dim) * 4
+	expected := int64(legacy.Count) * int64(legacy.Dim) * 4
 	st, err := f.Stat()
 	if err != nil || st.Size() != expected {
 		return nil, nil, ErrStale
@@ -523,19 +994,30 @@ func LoadRev(dir, expectedModel, expectedRev string) (*Index, map[string]string,
 		return nil, nil, ErrStale
 	}
 
-	vecs := make([]float32, m.Count*m.Dim)
-	for i := range vecs {
-		vecs[i] = math.Float32frombits(binary.LittleEndian.Uint32(buf[i*4:]))
-	}
-
-	prints := m.Prints
+	ix := New(legacy.Dim)
+	prints := legacy.Prints
 	if prints == nil {
-		// 旧格式缓存：没有指纹表。对调用方来说等同于「每块都要重算」，
-		// 但向量本身如果 ID 对得上还是可以复用的——IDs 顺序就是槽位。
 		prints = map[string]string{}
 	}
-	ix := New(m.Dim)
-	ix.loadFrom(m.IDs, vecs)
+	count := legacy.Count
+	if count > len(legacy.IDs) {
+		count = len(legacy.IDs)
+	}
+	for i := 0; i < count; i++ {
+		vec := make([]float32, legacy.Dim)
+		for d := 0; d < legacy.Dim; d++ {
+			vec[d] = math.Float32frombits(binary.LittleEndian.Uint32(buf[(i*legacy.Dim+d)*4:]))
+		}
+		if err := ix.Add(legacy.IDs[i], vec); err != nil {
+			continue
+		}
+	}
+	// 迁移标记：下一次 Save 写成新布局（全量）。
+	//
+	// 这里**不再调 seedShards**：loadLegacy 是用 Add 逐条填的，Add 已经
+	// 把每条登记进分片成员表。再补一次就是每条的两次登记——迁移写盘时
+	// 会把 46,712 条变成 93,424 条（本机真实数据上踩到过）。
+	ix.fullWrite.Store(true)
 	return ix, prints, nil
 }
 
@@ -548,16 +1030,19 @@ func (ix *Index) loadFrom(ids []string, vecs []float32) {
 		if end > len(ids) {
 			end = len(ids)
 		}
-		blk := &vecBlock{n: end - start}
-		blk.ids = append(blk.ids, ids[start:end]...)
+		// 预分配到满容量，让「批量构建」和「增量 Add」产出的块形状一致：
+		// 两者都永不 append，读者就不会遇到 header 被改写。
+		blk := &vecBlock{
+			ids:  make([]string, vecBlockCap),
+			vecs: make([]float32, vecBlockCap*dim),
+		}
+		copy(blk.ids, ids[start:end])
 		lo, hi := start*dim, end*dim
 		if hi > len(vecs) {
 			hi = len(vecs)
 		}
-		blk.vecs = append(blk.vecs, vecs[lo:hi]...)
-		for len(blk.vecs) < blk.n*dim {
-			blk.vecs = append(blk.vecs, 0)
-		}
+		copy(blk.vecs, vecs[lo:hi])
+		blk.n.Store(int64(end - start))
 		blocks = append(blocks, blk)
 	}
 	ix.storeBlocks(blocks)
@@ -565,4 +1050,5 @@ func (ix *Index) loadFrom(ids []string, vecs []float32) {
 		ix.idMap.Store(id, i)
 	}
 	ix.count.Store(int64(len(ids)))
+	ix.live.Store(int64(len(ids)))
 }

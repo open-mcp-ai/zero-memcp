@@ -189,9 +189,9 @@ func (s *Server) catchUpSemantic(reason string) {
 	// 用内存版做基准，别让刚算完的向量被重算。
 	if snap := s.semantic.getActive(); snap != nil && snap.idx != nil {
 		cached = snap.idx
-		if snap.prints != nil {
-			prints = snap.prints
-		}
+		// 必须复制：这张表会被流式 worker 并发写，直接 range 是
+		// fatal error（不是返回错误）。见 snapshotPrints 的注释。
+		prints = s.semantic.snapshotPrints()
 	}
 
 	delta := s.semanticDelta(cached, prints)

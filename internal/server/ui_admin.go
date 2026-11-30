@@ -45,9 +45,8 @@ func (s *Server) uiOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	uiJSON(w, map[string]any{
+	overview := map[string]any{
 		"ok":             true,
-		"version":        Version,
 		"listen":         s.Addr(),
 		"default_branch": s.defaultBranch,
 		"docs":           docs,
@@ -60,7 +59,13 @@ func (s *Server) uiOverview(w http.ResponseWriter, r *http.Request) {
 		"sessions":       s.sessions.Count(),
 		"enforce_auth":   s.cfg.EnforceAuth,
 		"clock":          s.Clock(),
-	})
+	}
+	// 版本只有说得清时才写（见 EffectiveVersion）：面板上写一个假版本号，
+	// 比不写更糟——人会拿它去比对发布记录。
+	if v := EffectiveVersion(); v != "" {
+		overview["version"] = v
+	}
+	uiJSON(w, overview)
 }
 
 // uiTokenView 是给界面看的凭证条目。

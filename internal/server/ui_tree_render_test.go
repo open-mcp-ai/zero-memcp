@@ -46,9 +46,54 @@ func TestUITreeIsLazyAndCollapsed(t *testing.T) {
 	if !strings.Contains(page, "rootsSeen") {
 		t.Fatal("默认展开要由 rootsSeen 做一次性处理，否则根层要么全折叠要么合不上")
 	}
+	// 展开判据必须容纳「正在加载」。
+	//
+	// 踩过两次：先是加载中不对（点了没反应），改成「先展开再加载」之后
+	// isOpen 仍要求 children 存在，于是渲染出来还是 ▶——同一处状态机
+	// 的两个条件必须一起改。
+	if !strings.Contains(page, "n.children !== undefined || n.loading === true") {
+		t.Fatal("isOpen 必须在 loading 时也算展开，否则加载期间看着像没反应")
+	}
+
+	// 打开文档不许重载树。
+	//
+	// 实测（2026-11-29）：「我点开一个 tree node，然后点开文档，
+	// 结果 tree 全收起来了」。原因是 openFile 末尾调了 loadTree()，
+	// treeData 被换成一批没有 children 的新对象，isOpen 要求
+	// 「children 存在」于是全部判为折叠。
+	if i := strings.Index(page, "async function openFile("); i >= 0 {
+		if j := strings.Index(page[i:], "\n}"); j > 0 {
+			body := page[i : i+j]
+			if strings.Contains(body, "loadTree()") {
+				t.Fatal("openFile 里又调 loadTree() 了：每打开一篇文档都会把树收起来")
+			}
+			if !strings.Contains(body, "markActiveNode()") {
+				t.Fatal("openFile 应该只更新高亮（markActiveNode），不重载树")
+			}
+		}
+	}
+
+	// 事件委托必须真的装上。
+	//
+	// 教训（2026-11-29）：这一版把节点的 inline onclick 删掉、改成委托，
+	// 却忘了调用 initTreeClicks()——函数定义了但没人执行，整棵树点不动。
+	// 只检查「函数存在」会漏掉这种断头，所以要数调用点。
+	if strings.Count(page, "initTreeClicks") < 2 {
+		t.Fatal("initTreeClicks 只定义了没调用：树会完全点不动")
+	}
+	if !strings.Contains(page, "\ninitTreeClicks();") {
+		t.Fatal("initTreeClicks() 必须在启动时被调用一次")
+	}
+	// 节点渲染里不许再有 inline onclick（用户内容会截断属性）。
+	if strings.Contains(page, `onclick="toggleDir(`) || strings.Contains(page, `onclick="openFile(`) {
+		t.Fatal("节点里又用 inline onclick 拼字符串了：文件名带引号就会错位")
+	}
+
 	// 首次展开必须同时取回这一层（懒加载不会自动填子项）。
-	if !strings.Contains(page, "await loadLayer(rt)") {
-		t.Fatal("首次展开分支根时必须 loadLayer，否则展开了也是空的")
+	// 根层现在是「项目 → 分支」两层，所以由 primeNodes 递归处理，
+	// 对每个带 branch 的节点各取一次。
+	if !strings.Contains(page, "await loadLayer(n)") {
+		t.Fatal("首次展开分支节点时必须 loadLayer，否则展开了也是空的")
 	}
 	if !strings.Contains(page, "const expanded = new Set()") {
 		t.Fatal("展开状态应记在 expanded 集合里")

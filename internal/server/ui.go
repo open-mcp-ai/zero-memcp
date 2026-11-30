@@ -1,11 +1,14 @@
 package server
 
 import (
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,6 +17,46 @@ import (
 
 //go:embed static/index.html
 var uiFS embed.FS
+
+// validDayKey 只接受 YYYY-MM-DD。
+//
+// 它会被拼进路径匹配，所以必须先证明形状正确——不接受任意字符串。
+func validDayKey(s string) bool {
+	if len(s) != 10 || s[4] != '-' || s[7] != '-' {
+		return false
+	}
+	for i, c := range s {
+		if i == 4 || i == 7 {
+			continue
+		}
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// daySegment 报告某条路径是否落在这一天的目录下。
+//
+// 匹配「/YYYY-MM-DD/」或路径本身以它开头：记忆的日期总是一个完整目录段，
+// 用子串匹配会把 2026-11-28foo/ 这类误收进来。
+func daySegment(path, date string) bool {
+	return strings.HasPrefix(path, date+"/") ||
+		strings.Contains(path, "/"+date+"/")
+}
+
+// dayLayer 返回这条记录属于哪一层（thought / record / fact / root…）。
+func dayLayer(path, date string) string {
+	i := strings.Index(path, date)
+	if i <= 0 {
+		return "root"
+	}
+	prefix := strings.TrimSuffix(path[:i], "/")
+	if j := strings.LastIndex(prefix, "/"); j >= 0 {
+		return prefix[j+1:]
+	}
+	return prefix
+}
 
 // handleIndex 提供极简、零外部依赖的记忆监控与检索面板。
 //
@@ -30,6 +73,30 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// 面板是入口文档，必须每次校验，不能进启发式缓存。
+	//
+	// 实测（2026-11-29）：这里原先什么缓存头都不发，浏览器于是按启发式
+	// 规则缓了整页。结果是「改了前端、服务端也重启了，用户看到的还是旧页面」——
+	// 用户连续报了几次「还是巨慢/还是不对」，而服务端每次都在 1ms 内返回新内容。
+	// 面板的 CSS/JS 全内联在这一个文档里，所以入口本身不能缓存。
+	//
+	// no-cache 不等于不缓存：允许存，但每次使用前必须回源校验。
+	// 对本地面板这是正确取舍——多一次 304 的成本远小于「改了看不见」。
+	w.Header().Set("Cache-Control", "no-cache, must-revalidate")
+
+	// ETag 让「每次回源校验」变成一次 304：内容没变就不重传 38 KB。
+	//
+	// no-cache 解决的是「改了看不见」，但如果每次刷新都重传整页，
+	// 那就把缓存的意义也一起丢了。两者要一起用：允许存、必须校验、
+	// 没变就 304。
+	sum := sha256.Sum256(data)
+	etag := `"` + hex.EncodeToString(sum[:12]) + `"`
+	w.Header().Set("ETag", etag)
+	if match := r.Header.Get("If-None-Match"); match == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	_, _ = w.Write(data)
 }
 
@@ -164,13 +231,15 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request, caller Caller)
 			if !s.allowed(caller, tr.Project, tr.Branch, configBitRead) {
 				continue
 			}
+			name := caller.Mount.ToVirtual(tr.Project, tr.Branch, "")
+			if name == "" {
+				name = tr.Project
+			}
+			label := name + "@" + tr.Branch
 			for _, b := range tr.Blocks {
-				virt := caller.Mount.ToVirtual(b.Project, b.Branch, b.Path)
-				if virt == "" {
-					continue
-				}
+				// 搜索结果也要能被点开：addr 用 read 唯一接受的形式。
 				list = append(list, map[string]any{
-					"addr":    virt,
+					"addr":    label + ":" + b.Path,
 					"size":    b.Size,
 					"time":    time.Unix(b.Time, 0).Format("2006-01-02 15:04"),
 					"modTime": b.Time,
@@ -199,6 +268,8 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request, caller Caller)
 		parent := r.URL.Query().Get("path")
 
 		var roots []map[string]any
+		groupNodes := map[string]map[string]any{}
+		var groupOrder []string
 		for _, tr := range s.treeList() {
 			if !s.allowed(caller, tr.Project, tr.Branch, configBitRead) {
 				continue
@@ -220,14 +291,42 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request, caller Caller)
 				continue
 			}
 			if wantBranch == "" {
-				// 只要根：附上 branch/path，让前端知道点开时该请求谁。
-				roots = append(roots, map[string]any{
-					"name":   label,
+				// 根层也要**是树**，不是一行拼好的标签。
+				//
+				// label 形如 "BlackEggAI/weft@main.record"：它内部带 /，
+				// 但直接当一个名字渲染就是平的——最外层看着不像树的一部分。
+				// 这里按最后一个 / 拆成「项目 → 分支」两层，分支节点才带
+				// branch/path（点开时用它请求）。
+				group, shortName := "", label
+				if i := strings.LastIndex(label, "/"); i >= 0 {
+					group, shortName = label[:i], label[i+1:]
+				}
+				node := map[string]any{
+					"name":   shortName,
 					"type":   "dir",
 					"branch": label,
 					"path":   "",
 					"lazy":   true,
-				})
+				}
+				if group == "" {
+					roots = append(roots, node)
+					continue
+				}
+				// 同一个项目下的分支归到一个组节点里。组节点本身不加载
+				// （它的 children 就在这一次响应里），所以不带 lazy。
+				if g, ok := groupNodes[group]; ok {
+					g["children"] = append(g["children"].([]map[string]any), node)
+				} else {
+					gn := map[string]any{
+						"name":     group,
+						"type":     "dir",
+						"path":     "",
+						"group":    true,
+						"children": []map[string]any{node},
+					}
+					groupNodes[group] = gn
+					groupOrder = append(groupOrder, group)
+				}
 				continue
 			}
 			roots = append(roots, map[string]any{
@@ -238,7 +337,68 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request, caller Caller)
 				"children": buildTreeLayer(label, tr.Blocks, parent),
 			})
 		}
+		// 组节点接在直接根之后；组内与组间都按名字排序，
+		// 让同一份数据每次渲染的顺序一致（否则面板刷新一次换一个顺序）。
+		sort.Slice(groupOrder, func(i, j int) bool { return groupOrder[i] < groupOrder[j] })
+		for _, g := range groupOrder {
+			gn := groupNodes[g]
+			kids := gn["children"].([]map[string]any)
+			sort.Slice(kids, func(i, j int) bool {
+				return kids[i]["name"].(string) < kids[j]["name"].(string)
+			})
+			gn["children"] = kids
+			roots = append(roots, gn)
+		}
 		_ = json.NewEncoder(w).Encode(roots)
+
+	case "day":
+		// 某一天的全部记录，跨目录聚合。
+		//
+		// 为什么需要它：记忆按层存放（thought / record / fact / 根目录…），
+		// 而「这一天干了什么」是一个跨层的问题。面板只反映磁盘结构时，
+		// 人点开根目录的 2026-11-28/ 看到 1 个文件，就以为数据没同步过来——
+		// 实际当天有 1423 条，散在四个父目录下。
+		//
+		// 这是只读视图，不改存储结构：路径仍然是真路径。
+		wantBranch := r.URL.Query().Get("branch")
+		date := strings.TrimSpace(r.URL.Query().Get("date"))
+		if !validDayKey(date) {
+			http.Error(w, "date must be YYYY-MM-DD", http.StatusBadRequest)
+			return
+		}
+		var out []map[string]any
+		for _, tr := range s.treeList() {
+			name := caller.Mount.ToVirtual(tr.Project, tr.Branch, "")
+			if name == "" {
+				name = tr.Project
+			}
+			label := name + "@" + tr.Branch
+			if wantBranch != "" && label != wantBranch {
+				continue
+			}
+			if !s.allowed(caller, tr.Project, tr.Branch, configBitRead) {
+				continue
+			}
+			for _, b := range tr.Blocks {
+				if !daySegment(b.Path, date) {
+					continue
+				}
+				// addr 必须是 project@branch:path ——/api?action=read 只认这一种。
+				// 用虚拟路径（/ 分隔）点开就是 404，界面上表现为「读了没反应」。
+				out = append(out, map[string]any{
+					"addr":   label + ":" + b.Path,
+					"branch": label,
+					"path":   b.Path,
+					"layer":  dayLayer(b.Path, date),
+					"size":   b.Size,
+					"name":   strings.TrimPrefix(b.Path[strings.Index(b.Path, date):], date+"/"),
+				})
+			}
+		}
+		sort.Slice(out, func(i, j int) bool {
+			return out[i]["path"].(string) < out[j]["path"].(string)
+		})
+		_ = json.NewEncoder(w).Encode(out)
 
 	case "read":
 		addr := r.URL.Query().Get("addr")

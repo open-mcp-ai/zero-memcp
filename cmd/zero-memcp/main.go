@@ -15,7 +15,11 @@ import (
 )
 
 // version 由构建时注入：-ldflags "-X main.version=...".
-var version = "dev"
+//
+// 默认空字符串，不写 "dev"：源码构建时它和 server.Version 都应该
+// 回落到同一处判断（构建注入 > git revision > 说不清），
+// 而不是一个说 "dev"、另一个说 "0.1.0-dev"，两个都在假装。
+var version = ""
 
 func main() {
 	args := os.Args[1:]
@@ -27,8 +31,24 @@ func main() {
 			// 只注入前者的后果实测过——`version` 显示 v0.2.1，/health 却报
 			// 0.1.0-dev，构建脚本漏了第二个 -X 而没人发现。放在同一行输出，
 			// CI 的版本自检就能一次覆盖两者。
+			//
+			// 两个都可能为空（源码构建且取不到 VCS 信息）：那就说「unknown」，
+			// 不要打一个像版本号的占位符。对这一条的要求是
+			// 「要么不写，要么写对」。
+			show := func(v string) string {
+				if v == "" {
+					return "unknown"
+				}
+				return v
+			}
+			// 本命令的版本没注入时，回落到同一处判断（git revision），
+			// 而不是自己打个 "dev"。
+			self := version
+			if self == "" {
+				self = server.EffectiveVersion()
+			}
 			fmt.Printf("zero-memcp %s\nserver %s\n%s\n",
-				version, server.Version, embed.CapabilityLine())
+				show(self), show(server.EffectiveVersion()), embed.CapabilityLine())
 			return
 		case "help", "-h", "--help":
 			usage(os.Stdout)

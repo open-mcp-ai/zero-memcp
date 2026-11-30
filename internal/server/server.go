@@ -1348,6 +1348,18 @@ func (s *Server) identityTreeFor(c Caller, project string, trees []*memory.Tree)
 	return sorted[0]
 }
 
+// serverInfo 是 MCP 的 serverInfo 块。
+//
+// name 一定有；version 只有说得清时才带——「0.1.0」这种写死的占位符
+// 和「0.1.0-dev」一样有害：客户端把它当事实记下来，而它不对应任何构建。
+func serverInfo() map[string]any {
+	m := map[string]any{"name": "zero-memcp", "local": true}
+	if v := EffectiveVersion(); v != "" {
+		m["version"] = v
+	}
+	return m
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1356,7 +1368,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"ok":      true,
 		"service": "zero-memcp",
-		"version": Version,
 		"listen":  s.Addr(),
 		// 鉴权姿态必须一眼可见，而且不带凭证也要看得见。
 		//
@@ -1364,6 +1375,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		// 排查「为什么本机能免证写」时，人应该在这儿看到答案，
 		// 而不是去翻配置文件猜 enforce_auth 到底是什么。
 		"auth": authPosture(s.Addr(), s.cfg.EnforceAuth),
+	}
+	// 版本只有说得清时才写。
+	//
+	// 早先这里无条件塞 Version，而它的默认值是 "0.1.0-dev"——源码构建
+	// 出来的二进制于是对外自称 0.1.0-dev：既不是版本号，也不是「不知道」，
+	// 排障时只会把人带偏。要求是「要么不写，要么写对」。
+	if v := EffectiveVersion(); v != "" {
+		resp["version"] = v
 	}
 
 	// 健康检查是未鉴权入口（探活要用它），所以它只说「我活着」。
@@ -1606,11 +1625,7 @@ func (s *Server) dispatchMCP(ctx context.Context, method string, params json.Raw
 					"listChanged": false,
 				},
 			},
-			"serverInfo": map[string]any{
-				"name":    "zero-memcp",
-				"version": "0.1.0",
-				"local":   true,
-			},
+			"serverInfo": serverInfo(),
 		}, nil
 
 	case "notifications/initialized":

@@ -15,10 +15,11 @@ type Policy struct {
 	Name string
 	// Target 是写入目标仓库名。空表示用项目自己。
 	Target string
-	// Layout 控制路径组织：date (YYYY-MM-DD[/槽]/HHMMSS.sss) 或 flat (HHMMSS.sss)。
-	// 缺省 date。
-	Layout string
-	// Span 是日期目录下再分一层的**时间跨度**（如 "10m"）。0 表示不分（旧行为）。
+	// Span 是日期目录下再分一层的**槽宽**（如 "10m"）。
+	//
+	// 这不是可选功能：单目录文件数会一直涨到几千，而 Git 的 tree 是
+	// 不可变对象——往一个已有 6514 个文件的目录再写一条，要重写整张表。
+	// 所以路径永远是「日期/槽/文件」，Span 只决定槽有多宽。
 	//
 	// 为什么要分：单目录文件数决定 tree 对象大小，而 tree 是不可变结构——
 	// 往一个已有 3000 文件的目录再写一条，要重写 163 KB 的 tree。
@@ -55,11 +56,25 @@ type Policy struct {
 }
 
 // Default 返回未声明时的兜底策略。
+// DefaultSpan 是日期目录下再分一层的默认跨度。
+//
+// 为什么默认不再是「不分槽」：单目录文件数会一直涨到几千，
+// 而 Git 的 tree 是不可变对象——往一个已有 3000 文件的目录再写一条，
+// 要重写整张 163 KB 的表。实测 thought/2026-11-27 = 6514 个文件，
+// 每条新记录都在重写它。
+//
+// 10 分钟这一档是被数据挑出来的：一天 144 个槽、每槽约 21 篇，
+// 同时落在两条约束内——叶目录「人滚动不难受」（约 100 以内），
+// 以及每次写入只重写 1.1 KB 而不是 161 KB。
+//
+// 想回到老布局（日期目录直下）的项目，在 SKILL.md 里写 span: 0s。
+const DefaultSpan = 10 * time.Minute
+
 func Default(project string) Policy {
 	return Policy{
 		Name:   project,
 		Target: project,
-		Layout: "date",
+		Span:   DefaultSpan,
 		Kinds:  []string{"fact", "episode", "preference", "observation"},
 	}
 }
@@ -133,14 +148,13 @@ func Parse(project string, raw []byte) Policy {
 				if v != "" {
 					p.Target = v
 				}
-			case "layout":
-				if v == "flat" || v == "date" {
-					p.Layout = v
-				}
 			case "span":
 				// 接受 Go duration 写法（"10m"、"600s"、"1h"）。
-				// 非法值不静默忽略——写错就是写错，回退到「不分槽」
-				// 会让调用方以为生效了却一点没变，那是最难查的一种失败。
+				//
+				// 只调宽度，不能关。分槽不是可选功能：不分槽的目录
+				// 实测涨到 6514 个文件，每条新写入都在重写那张 tree。
+				// 早先允许 0（= 关掉）是个错误的开口——默认值当时也是 0，
+				// 于是功能做了却从没被打开过，数据一天天堆进同一个目录。
 				if d, err := time.ParseDuration(v); err == nil && d > 0 {
 					p.Span = d
 				}

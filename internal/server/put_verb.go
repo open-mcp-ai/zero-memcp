@@ -116,10 +116,7 @@ func (s *Server) execPutWhere(target string, c Caller) (TermResult, error) {
 	}
 	// 文件名在写入那一刻才产生（时间戳 + 单调序列号），所以这里只能给出
 	// 布局与目录。说清这一点，比编一个假文件名强。
-	layout := "<YYYY-MM-DD>/<HHMMSS.uuuuuu>-<seq>-<endpoint>.md"
-	if plan.Policy.Layout != "date" {
-		layout = "<HHMMSS.uuuuuu>-<seq>-<endpoint>.md"
-	}
+	layout := "<YYYY-MM-DD>/<slot>/<HHMMSS.uuuuuu>-<seq>-<endpoint>.md"
 	dir := plan.Project + "@" + plan.Branch
 	if plan.TreePrefix != "" {
 		dir += "/" + plan.TreePrefix

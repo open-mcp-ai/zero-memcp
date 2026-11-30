@@ -7,6 +7,7 @@ import (
 
 	"github.com/open-mcp-ai/zero-memcp/internal/auth"
 	"github.com/open-mcp-ai/zero-memcp/internal/gitstore"
+	"github.com/open-mcp-ai/zero-memcp/internal/manifest"
 )
 
 // 当 SKILL.md 声明了 span 时，写入必须落在「日期/数字槽/文件名」三级路径下。
@@ -95,25 +96,18 @@ write:
 	}
 }
 
-// 没有声明 span 的项目必须保持旧行为（直接落在日期目录下，不分槽）。
-// 这是向前兼容的底线：谁也没声明的时候不能擅自改路径。
-func TestDefaultSpanKeepsLegacyLayout(t *testing.T) {
-	srv, dataDir := setupMountServer(t)
-	tok := mintRestricted(t, dataDir, auth.Claims{Sub: "zero", Name: "boss", Cap: "rwx"})
-
-	out, err := callMCP(t, srv, tok, "put blackegg/me -- 默认布局测试")
-	if err != nil {
-		t.Fatal(err)
-	}
-	today := time.Now().Format("2006-01-02")
-	idx := strings.Index(out, today+"/")
-	if idx < 0 {
-		t.Fatalf("路径缺少日期目录：%s", out)
-	}
-	after := out[idx+len(today)+1:]
-	firstToken := strings.Fields(after)[0]
-	firstToken = strings.Trim(firstToken, "(),")
-	if strings.Contains(firstToken, "/") {
-		t.Fatalf("默认布局不该出现二级槽目录（期望文件名，实际 %q）", firstToken)
+// span 只决定槽有多宽，不能关掉分槽。
+//
+// 这条测试原来断言的是「没声明 → 不分槽」，后来改成「span: 0s → 不分槽」。
+// 两次都错在同一个地方：把一件必须成立的事做成了开关。
+// 单目录文件数实测涨到 6514，Git 的 tree 是不可变对象——不分槽就是每次
+// 写 200 字节、重写整张表。所以这里断言的是：无论 span 写什么，
+// 路径都必须是三级。
+func TestSpanCannotDisableBucketing(t *testing.T) {
+	for _, span := range []string{"10m", "1h", "0s", "-5m", "garbage"} {
+		p := manifest.Parse("p", []byte("---\nwrite:\n  span: "+span+"\n---\n"))
+		if p.Span <= 0 {
+			t.Fatalf("span: %s 解析出 %v，槽宽必须为正（不分槽不是可选项）", span, p.Span)
+		}
 	}
 }

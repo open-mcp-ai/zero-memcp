@@ -40,7 +40,6 @@ mode  = "rwx------"
 name: rules
 write:
   target: custom
-  layout: flat
   kinds: [thought, quote]
 ---
 
@@ -90,8 +89,9 @@ write:
 	if br == "" {
 		t.Fatal("分支不应为空")
 	}
-	if strings.Contains(path, "/") {
-		t.Fatalf("layout: flat 路径里不该有斜杠，实际: %s", path)
+	// 路径必须永远是 日期/槽/文件名 三级——分槽不是可选项。
+	if got := strings.Count(path, "/"); got != 2 {
+		t.Fatalf("路径必须是 日期/槽/文件名 三级（两个斜杠），实际 %d 级: %s", got+1, path)
 	}
 
 	// 2. 写未声明的分类 fact → 应该被策略拒绝

@@ -150,30 +150,31 @@ func (s *Server) writeNoteGit(kind, text, session, source string, c Caller, expl
 	seq := s.writeSeq.Add(1)
 	stamp := fmt.Sprintf("%s.%06d-%d-%s.md",
 		now.Format("150405"), now.Nanosecond()/1000, seq, endpoint)
-	path := stamp
-	if pol.Layout == "date" {
-		path = now.Format("2006-01-02") + "/" + stamp
-		// 日期目录下再分一层数字槽。
-		//
-		// 槽号是「当天从 00:00 起的第几个 Span」，纯函数，给定时间就能算，
-		// 不需要查表也不需要状态。日期目录本身是冷目录（一天最多建一次），
-		// 而槽目录是热的——把热的那层压到几十个文件，写一次改的是
-		// 一点几 KB 的 tree，而不是几千条目的 163 KB。
-		if pol.Span > 0 {
-			dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-			slot := int(now.Sub(dayStart) / pol.Span)
-			maxSlot := int(24*time.Hour/pol.Span) - 1
-			if maxSlot < 0 {
-				maxSlot = 0
-			}
-			if slot > maxSlot {
-				// 夏令时把一天拉长到 25 小时时会出现；夹到最后一个槽，
-				// 绝不产生越界槽号（那会让路径随时间倒退）。
-				slot = maxSlot
-			}
-			path = now.Format("2006-01-02") + "/" + fmt.Sprintf("%03d", slot) + "/" + stamp
-		}
+	// 路径永远是「日期/槽/文件名」。
+	//
+	// 槽号是「当天从 00:00 起的第几个 Span」，纯函数：给定时间就能算，
+	// 不需要查表也不需要状态。日期目录是冷目录（一天最多建一次），
+	// 槽目录才是热的——把热的那层压到几十个文件，写一次改的是一点几 KB
+	// 的 tree，而不是几千条目的 163 KB（实测 thought/2026-11-27 有 6514 个）。
+	//
+	// 这里没有「不分槽」的分支。曾经有：默认值 0，于是功能实现了却从没
+	// 打开过，数据一天天堆进同一个目录。分槽不该是可选项。
+	span := pol.Span
+	if span <= 0 {
+		span = manifest.DefaultSpan
 	}
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	slot := int(now.Sub(dayStart) / span)
+	maxSlot := int(24*time.Hour/span) - 1
+	if maxSlot < 0 {
+		maxSlot = 0
+	}
+	if slot > maxSlot {
+		// 夏令时把一天拉长到 25 小时时会出现；夹到最后一个槽，
+		// 绝不产生越界槽号（那会让路径随时间倒退）。
+		slot = maxSlot
+	}
+	path := now.Format("2006-01-02") + "/" + fmt.Sprintf("%03d", slot) + "/" + stamp
 	// 树前缀把切片放进指定子树：树路径即语义，不另设 kind 分类。
 	if treePrefix = strings.Trim(treePrefix, "/"); treePrefix != "" {
 		path = treePrefix + "/" + path
@@ -875,15 +876,47 @@ func parseSliceMeta(content string) (kind, text string) {
 // 切片路径形如 [<tree>/]YYYY-MM-DD/HHMMSS.mmm-endpoint.md（date 布局）
 // 或 [<tree>/]HHMMSS.mmm-endpoint.md（flat 布局）。判重键必须带子树，
 // 否则同一段正文写进两棵不同的树会被判成重复，只留下一条。
+// treePrefixOfPath 从切片路径里剥出树前缀。
+//
+// 路径形态是 <树前缀>/<日期>/<槽>/<文件名>，槽这一层是分槽之后才有的，
+// 而**老数据没有槽**（<树前缀>/<日期>/<文件名>）。两种都要认：
+// 判重表在启动时是按路径重建的，认错一层就等于把整棵树的判重键算歪，
+// 表现为「重启后同一段正文又写了一份」。
 func treePrefixOfPath(path string) string {
 	segs := strings.Split(strings.Trim(path, "/"), "/")
 	if len(segs) == 0 {
 		return ""
 	}
-	if len(segs) >= 2 && isDateDir(segs[len(segs)-2]) {
-		return strings.Join(segs[:len(segs)-2], "/")
+	// 文件名永远在最后一段，先剥掉。
+	segs = segs[:len(segs)-1]
+	if len(segs) == 0 {
+		return ""
 	}
-	return strings.Join(segs[:len(segs)-1], "/")
+	// 末尾是槽（三位数字）就再剥一层。
+	if isSlotDir(segs[len(segs)-1]) {
+		segs = segs[:len(segs)-1]
+	}
+	// 末尾是日期就再剥一层。
+	if len(segs) > 0 && isDateDir(segs[len(segs)-1]) {
+		segs = segs[:len(segs)-1]
+	}
+	return strings.Join(segs, "/")
+}
+
+// isSlotDir 判断一个路径段是不是槽名（三位数字，000~143）。
+//
+// 必须严格限定形状：树前缀里完全可能出现别的东西，
+// 把任意短数字串当槽会误剥一层，把判重键算到别的树上去。
+func isSlotDir(s string) bool {
+	if len(s) != 3 {
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // isDateDir 判断一个路径段是不是 YYYY-MM-DD。

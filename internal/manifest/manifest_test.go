@@ -3,6 +3,7 @@ package manifest
 import (
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestParse(t *testing.T) {
@@ -23,8 +24,8 @@ write:
 	if p.Target != "notes" {
 		t.Errorf("Target = %q, want notes", p.Target)
 	}
-	if p.Layout != "flat" {
-		t.Errorf("Layout = %q, want flat", p.Layout)
+	if p.Span != 10*time.Minute {
+		t.Errorf("Span = %v, want 10m", p.Span)
 	}
 	if !reflect.DeepEqual(p.Kinds, []string{"fact", "thought"}) {
 		t.Errorf("Kinds = %+v, want [fact, thought]", p.Kinds)
@@ -33,7 +34,7 @@ write:
 
 func TestParseFallback(t *testing.T) {
 	p := Parse("fallback", []byte("# 纯正文，无 frontmatter"))
-	if p.Target != "fallback" || p.Layout != "date" || len(p.Kinds) != 4 {
+	if p.Target != "fallback" || len(p.Kinds) != 4 {
 		t.Fatalf("回退默认策略不对: %+v", p)
 	}
 }

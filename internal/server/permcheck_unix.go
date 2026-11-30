@@ -45,10 +45,15 @@ func fsEnforcesPerms(path string) bool {
 		// 这里返回 true 让「无法确认」偏向更严格的那一边。
 		return true
 	}
-	switch uint32(st.Type) {
+	return fsEnforcesPermsMagic(uint32(st.Type))
+}
+
+// fsEnforcesPermsMagic 是 fsEnforcesPerms 的纯函数内核，便于按魔数单测。
+func fsEnforcesPermsMagic(magic uint32) bool {
+	switch magic {
 	case
-		0x9fa0,     // 9p（Docker Desktop / VM 共享目录常用）
-		0x65735546, // virtiofs（Docker Desktop 4.6+ 默认）
+		0x01021997, // 9p（V9FS_MAGIC：Docker Desktop / WSL 把 Windows 盘挂进来）
+		0x65735546, // virtiofs（Docker Desktop 4.6+ 的另一种挂载）
 		0x517b,     // smb
 		0xff534d42, // cifs
 		0xfe534d42, // smb2

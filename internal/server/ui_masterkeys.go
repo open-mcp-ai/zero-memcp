@@ -8,7 +8,7 @@ import (
 	"sort"
 )
 
-// uiMasterKeysList 列出当前生效的主人公钥（仅在 WebUI 管理会话下可读）。
+// uiMasterKeysList 列出当前生效的主控公钥（仅在 WebUI 管理会话下可读）。
 //
 // 返回公钥文本、名字、来源（配置文件还是由谁派生）以及被授予的权限位。
 // 绝不暴露任何私钥——服务端本来就没有私钥。
@@ -44,7 +44,7 @@ func (s *Server) uiMasterKeysList(w http.ResponseWriter, r *http.Request) {
 //
 // 为什么要求根钥签名：
 // 即使 WebUI 管理员密码泄露，只要攻击者没有离线设备上的**根私钥**，
-// 他也无法给自己添加一把带权限的主人公钥——两道门再次形成闭环。
+// 他也无法给自己添加一把带权限的主控公钥——两道门再次形成闭环。
 func (s *Server) uiMasterKeyAdd(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

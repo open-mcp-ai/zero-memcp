@@ -41,7 +41,7 @@ func TestIsLoopbackListen(t *testing.T) {
 	}
 }
 
-// 监听面与鉴权姿态的自洽性（群内评审第 5 条，主人定为安全红线）。
+// 监听面与鉴权姿态的自洽性（群内评审第 5 条，用户定为安全红线）。
 func TestCheckAuthPosture(t *testing.T) {
 	cases := []struct {
 		name    string

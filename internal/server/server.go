@@ -246,7 +246,7 @@ type Server struct {
 	anchorWriter backgroundRunner
 	// liveIdx 持有多套同时加载的向量索引（中文模型 + 英文模型并存时各占一套）。
 	liveIdx *liveIndexes
-	// masterKeys 是主人密钥环：多公钥 + 权限位 + 根钥派生。
+	// masterKeys 是主控密钥环：多公钥 + 权限位 + 根钥派生。
 	masterKeys *masterKeyring
 
 	// syncState 是后台对等同步的进程内状态（冲突队列、上次同步时间）。
@@ -3124,7 +3124,7 @@ func (s *Server) snippet(addr, query string, limit int) string {
 	//	log    → 预览第一屏是 "layer: thought / session: … / part: 3/6"
 	//	recall → 命中片段同样以这四行开头
 	//
-	// 主人问的正是这个：「搜索的时候为啥这一段还在前面」。
+	// 用户问的正是这个：「搜索的时候为啥这一段还在前面」。
 	// read 那边已经改成连续剥（renderNote），这里必须走**同一个**函数——
 	// 两份剥法必然漂移，而漂移只会在真实数据上暴露。
 	_, body, _ := splitFrontmatter(text)

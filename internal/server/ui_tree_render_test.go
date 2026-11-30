@@ -8,7 +8,7 @@ import (
 
 // 管理台的目录树必须是**懒加载 + 默认折叠**的。
 //
-// 起因（2026-11-29，主人报「webui 卡死我了，列表太大渲染卡住」）：
+// 起因（2026-11-29，用户报「webui 卡死我了，列表太大渲染卡住」）：
 //
 //	/api?action=tree 实测 11,499,072 字节（26,000+ 条），前端 collapsed
 //	是默认空的 Set、判断写成 `!collapsed.has(path)` —— 空集合意味着所有
@@ -35,10 +35,10 @@ func TestUITreeIsLazyAndCollapsed(t *testing.T) {
 	// 展开与否只能看 expanded——**不许给根节点特权**。
 	//
 	// 上一版写的是 `depth === 0 || expanded.has(...)`，根节点永远展开，
-	// 于是主人点它想折叠时，下一次渲染又强制展开：「点开后合不上」。
+	// 于是用户点它想折叠时，下一次渲染又强制展开：「点开后合不上」。
 	// 默认展开是「首次出现时做一次」的事（rootsSeen），不是一个恒真条件。
 	if strings.Contains(page, "depth === 0 || expanded.has(") {
-		t.Fatal("根节点又被写死成永远展开：点它合不上（主人实际撞到过）")
+		t.Fatal("根节点又被写死成永远展开：点它合不上（用户实际撞到过）")
 	}
 	if !strings.Contains(page, "const isOpen = expanded.has(treePath)") {
 		t.Fatal("展开判断必须是 expanded.has(treePath)，不许有别的特权条件")

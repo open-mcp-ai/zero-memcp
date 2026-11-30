@@ -14,9 +14,9 @@ import (
 // 端到端演练真实威胁：agent 机器被攻破时会发生什么。
 //
 // 场景：攻击者拿到了 rwx 令牌（等价于完全控制 agent 进程），
-// 他想抹掉一条对自己不利的记忆。他手里没有主人的私钥。
+// 他想抹掉一条对自己不利的记忆。他手里没有持钥方的私钥。
 func TestCompromisedAgentCannotErase(t *testing.T) {
-	// 主人在自己的设备上生成密钥对；服务端只拿到公钥
+	// 持钥方在自己的设备上生成密钥对；服务端只拿到公钥
 	masterPub, masterPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -86,7 +86,7 @@ func TestCompromisedAgentCannotErase(t *testing.T) {
 	}
 	t.Logf("攻破 agent 机器后仍无法抹除：%v", err)
 
-	// 主人第三步：用自己的私钥签服务端给出的 payload —— 成功。
+	// 持钥方第三步：用自己的私钥签服务端给出的 payload —— 成功。
 	// 从挑战里把那一整段提出来（人真实的操作就是这样复制的）。
 	var challengePayload string
 	lines := strings.Split(challenge, "\n")
@@ -107,12 +107,12 @@ func TestCompromisedAgentCannotErase(t *testing.T) {
 	good := base64.StdEncoding.EncodeToString(ed25519.Sign(masterPriv, []byte(challengePayload)))
 	out, err := callMCP(t, srv, tok, "erase blackegg/me@zero:"+path+" --nonce "+nonce+" --sig "+good)
 	if err != nil {
-		t.Fatalf("主人的合法签名应当通过: %v", err)
+		t.Fatalf("持钥方的合法签名应当通过: %v", err)
 	}
 	if !strings.Contains(out, "erased") {
 		t.Fatalf("应当抹除成功，实际:\n%s", out)
 	}
-	t.Logf("主人签名后成功抹除")
+	t.Logf("持钥方签名后成功抹除")
 }
 
 // 票据必须绑定内容哈希：签的是无害地址、却拿去抹别的，必须失败。

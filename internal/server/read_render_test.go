@@ -132,7 +132,7 @@ func truncate(s string, n int) string {
 
 // 双层 frontmatter：内层那几行不许出现在正文开头。
 //
-// 起因（2026-11-29，主人问「搜索的时候为啥这一段还在前面」）：记忆文件常有
+// 起因（2026-11-29，用户问「搜索的时候为啥这一段还在前面」）：记忆文件常有
 // 两层 frontmatter——外层是服务端套的信封（source/endpoint/created/session），
 // 内层是内容自己声明的元数据（layer/session/at/part）。上了一次改动只剥外层，
 // 于是内层 `layer: thought / session: … / at: … / part: 3/6` 原样留在正文最前面：
@@ -260,7 +260,7 @@ func TestReadRawKeepsBothFrontmatterLayers(t *testing.T) {
 
 // 搜索（recall）与 log 的摘要也不能以那四行开头。
 //
-// 主人问的原话是「搜索的时候为啥这一段还在前面」——而 read 和「搜索」
+// 用户问的原话是「搜索的时候为啥这一段还在前面」——而 read 和「搜索」
 // 走的是两条完全不同的剥法：read 走 renderNote，摘要走 snippet()。
 // snippet 里自己写了一份「找第一个 \n--- 就切」的实现，只剥得掉外层信封，
 // 内层的 layer/session/at/part 原样成为摘要的第一屏。

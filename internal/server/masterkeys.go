@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// 主人密钥体系：多公钥 + 权限位 + 根钥派生。
+// 主控密钥体系：多公钥 + 权限位 + 根钥派生。
 //
 // # 为什么公钥只能从配置文件和 WebUI 进来，绝不能走 MCP
 //
@@ -43,14 +43,14 @@ const (
 	capReplace = "replace"
 	capRule    = "rule" // 改 SKILL.md 这类注入系统提示的文件
 	capACL     = "acl"  // 改用户/权限
-	capKeys    = "keys" // 管理主人密钥（仅根钥隐含）
+	capKeys    = "keys" // 管理主控密钥（仅根钥隐含）
 )
 
 var validCaps = map[string]bool{
 	capErase: true, capReplace: true, capRule: true, capACL: true, capKeys: true,
 }
 
-// masterKey 是一把已生效的主人公钥。
+// masterKey 是一把已生效的主控公钥。
 type masterKey struct {
 	Name string
 	Pub  ed25519.PublicKey
@@ -172,13 +172,13 @@ func (s *Server) masterKeysPath() string {
 	return filepath.Join(s.dataDir, "system", "masterkeys.json")
 }
 
-// masterKeysDir 是按文件放主人公钥的目录：<data>/keys/。
+// masterKeysDir 是按文件放主控公钥的目录：<data>/keys/。
 //
 // 为什么从单一大配置拆成「一钥一文件」：
 // 加/换/撤一把设备公钥只需要增删一个文件，不用碰 zero-memcp.toml；
 // 与 system/sshkeys 同理，目录与文件权限必须收紧到属主可写，
 // 若被同机别的用户或 group/world 可写，直接拒载并报警——
-// 否则一个失陷的非特权进程只要丢个文件进来就成了「主人」。
+// 否则一个失陷的非特权进程只要丢个文件进来就成了「持钥方」。
 func (s *Server) masterKeysDir() string {
 	return filepath.Join(s.dataDir, "keys")
 }

@@ -34,7 +34,7 @@ func TestKeysDirectoryHotdrop(t *testing.T) {
 	}
 
 	// 1. 丢入 phone.toml（对等根钥，支持写注释！）
-	phoneTOML := fmt.Sprintf(`# 主人的备用手机，拥有根权限
+	phoneTOML := fmt.Sprintf(`# 持钥方的备用手机，拥有根权限
 [key]
 name = "phone-master"
 public_key = %q

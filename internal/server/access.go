@@ -60,7 +60,7 @@ func (s *Server) allowed(c Caller, project, branch string, perm uint8) bool {
 	if s.aclActive() {
 		// 主体是**凭证身份**（claims.name），不是用户。
 		//
-		// 为什么：zero 和 zero-dev 两张凭证的 sub 都是 zero（同一个主人），
+		// 为什么：zero 和 zero-dev 两张凭证的 sub 都是 zero（同一个持钥方），
 		// 但它们的权限必须不同——按 user 记规则，等于把两个分身的权限
 		// 搅成同一份，「dev 只读、主体可写」这类要求无从表达。
 		if granted, ok := s.acl.Lookup(c.Identity, project, branch); ok {

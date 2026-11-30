@@ -106,7 +106,7 @@ func (s *Server) execErase(rest string, c Caller, defaultBranch string, withRepl
 		return TermResult{}, fmt.Errorf("%s:%s not found on branch %s", project, path, branch)
 	}
 
-	// 第二道门：主人用自己的私钥签出的单次授权票据。
+	// 第二道门：持钥方用自己的私钥签出的单次授权票据。
 	//
 	// 钥的权限位在这里生效：只给了 caps = ["rule"] 的运维钥，
 	// 即使签名合法也**不能**批准 erase——「能用」和「该用」是两件事。

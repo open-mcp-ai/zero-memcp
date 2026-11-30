@@ -490,7 +490,7 @@ mode  = "rwx------"
 	}
 }
 
-// rootCaller 是测试里默认的调用者：主人。
+// rootCaller 是测试里默认的调用者：持钥方。
 func rootCaller() Caller { return Caller{User: "zero", Root: true} }
 
 // 两级编辑权：root 绕过所有 mode；子用户按项目 mode 判定。

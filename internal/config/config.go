@@ -1467,7 +1467,7 @@ func ExpandHome(p string) string {
 	return filepath.Join(home, rest)
 }
 
-// AuthKey 是配置里预置的主人公钥（信任锚）。
+// AuthKey 是配置里预置的主控公钥（信任锚）。
 //
 // 为什么允许配多把：
 //

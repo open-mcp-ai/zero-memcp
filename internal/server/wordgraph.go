@@ -110,7 +110,7 @@ func (s *Server) EnableWordGraph(cfg config.WordGraphConfig) error {
 		return nil
 	}
 	opts := wordgraph.Options{
-		MinDF: cfg.MinDF, MaxDF: cfg.MaxDF, SemanticMinDF: cfg.SemanticMinDF,
+		MinDF: cfg.MinDF, MaxDF: cfg.MaxDF, MinIDF: cfg.MinIDF, SemanticMinDF: cfg.SemanticMinDF,
 		TopK: cfg.TopK, CooccurTopK: cfg.CooccurTopK, SemanticTopK: cfg.SemanticTopK,
 		SemanticDocs: cfg.SemanticDocs, CacheSize: cfg.CacheSize,
 	}
@@ -119,8 +119,8 @@ func (s *Server) EnableWordGraph(cfg config.WordGraphConfig) error {
 		return err
 	}
 	s.wordGraph.Store(g)
-	s.logf("wordgraph: enabled (min_df=%d max_df=%d semantic_min_df=%d top_k=%d warm=%v)",
-		cfg.MinDF, cfg.MaxDF, cfg.SemanticMinDF, cfg.TopK, cfg.Warm)
+	s.logf("wordgraph: enabled (min_df=%d max_df=%d min_idf=%.2f semantic_min_df=%d top_k=%d warm=%v)",
+		cfg.MinDF, cfg.MaxDF, cfg.MinIDF, cfg.SemanticMinDF, cfg.TopK, cfg.Warm)
 	if cfg.Warm {
 		go s.warmWordGraph(g, cfg.WarmWorkers)
 	}

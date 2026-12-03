@@ -131,7 +131,7 @@ func (g *Graph) cooccurNeighbors(tok Token) []Neighbor {
 		return nil
 	}
 	df := g.corp.DocFreq(tok)
-	if !g.eligible(df) {
+	if !g.eligible(df) || !eligibleWord(tok) {
 		return nil
 	}
 	posts := g.corp.PostingsOf(tok)
@@ -164,7 +164,7 @@ func (g *Graph) cooccurNeighbors(tok Token) []Neighbor {
 			return v, v > 0
 		}
 		other := g.corp.DocFreq(tk)
-		if !g.eligible(other) {
+		if !g.neighborEligible(other) {
 			idfMemo[tk] = 0
 			return 0, false
 		}
@@ -185,6 +185,9 @@ func (g *Graph) cooccurNeighbors(tok Token) []Neighbor {
 			}
 			a := tally[tk]
 			if a != nil && a.last == gen {
+				continue
+			}
+			if !eligibleWord(tk) {
 				continue
 			}
 			w2, ok := idfOf(tk)

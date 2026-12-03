@@ -60,12 +60,20 @@ type WordGraphConfig struct {
 	// Enabled 是总开关。关掉时 recall 不带联想词，也不建任何图。
 	Enabled bool
 
-	// MinDF / MaxDF 划定「参与连边」的文档频次区间。
-	//
-	// MaxDF 是必需的而不是可选的：实测线上库任何词的 top 邻居都是
-	// endpoint / source / created / 2026 这些 frontmatter 样板词，
-	// 它们出现在几乎所有篇里。不设上界，联想层等于噪音生成器。
+	// MinDF 是参与连边的最小文档频次：挡长尾（只出现一两次的词，
+	// 连出来的边没有统计意义）。
 	MinDF int
+
+	// MinIDF 是参与连边的最低逆文档频率——**过滤样板词的正解**。
+	//
+	// 它对语料规模不敏感：出现在 90% 文档里的词（endpoint/source/2026）
+	// 无论在 1000 篇还是 100 万篇的库里，idf 都趋近 0。
+	// 而 df 上限是绝对值，换个规模的库就完全失效——
+	// 实测 max_df=3000 在 8.4 万篇的库上误杀 72% 的业务词。
+	MinIDF float64
+
+	// MaxDF 是可选的**成本**上界，不参与质量判断。
+	// 一个 df=24000 的词要扫 24000×294 次，预热时偏贵。
 	MaxDF int
 
 	// SemanticMinDF 是参与语义边的最小文档频次。
@@ -506,7 +514,7 @@ var knownKeys = map[string]map[string]bool{
 	"search": {"body_cache_mb": true},
 	"index":  {"enabled": true, "include": true, "exclude": true, "async": true},
 	"wordgraph": {
-		"enabled": true, "min_df": true, "max_df": true, "semantic_min_df": true,
+		"enabled": true, "min_df": true, "max_df": true, "min_idf": true, "semantic_min_df": true,
 		"top_k": true, "cooccur_top_k": true, "semantic_top_k": true,
 		"semantic_docs": true, "cache_size": true, "warm": true, "warm_workers": true,
 	},
@@ -880,6 +888,9 @@ func ParseFile(raw []byte) (*File, error) {
 			return nil, err
 		}
 		if wg.MaxDF, err = intAt(sec, "[wordgraph]", "max_df"); err != nil {
+			return nil, err
+		}
+		if wg.MinIDF, err = floatAt(sec, "[wordgraph]", "min_idf"); err != nil {
 			return nil, err
 		}
 		if wg.SemanticMinDF, err = intAt(sec, "[wordgraph]", "semantic_min_df"); err != nil {
@@ -1365,6 +1376,21 @@ func intAt(sec map[string]Value, section, key string) (int, error) {
 		return 0, err
 	}
 	return int(v), nil
+}
+
+// floatAt 读一个浮点数。
+func floatAt(sec map[string]Value, section, key string) (float64, error) {
+	v, ok := sec[key]
+	if !ok {
+		return 0, nil
+	}
+	if v.Kind != KindFloat && v.Kind != KindInt {
+		return 0, fmt.Errorf("%s: %s must be a number", section, key)
+	}
+	if v.Kind == KindInt {
+		return float64(v.Int), nil
+	}
+	return v.Float, nil
 }
 
 func integer(sec map[string]Value, section, key string) (int64, error) {

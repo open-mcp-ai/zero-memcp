@@ -1,10 +1,12 @@
 package server
 
 import (
+	"sort"
 	"strings"
 	"unicode"
 
 	"github.com/open-mcp-ai/zero-memcp/internal/index"
+	"github.com/open-mcp-ai/zero-memcp/internal/wordgraph"
 )
 
 // relatedPerWord 是每个查询词最多带出的联想词个数。
@@ -97,4 +99,21 @@ func worthQuerying(s string) bool {
 		return false
 	}
 	return true
+}
+
+// relatedKeys 返回联想结果里查询词的稳定顺序。
+//
+// 为什么不直接 range map：map 遍历顺序随机，同一个查询两次执行
+// 输出顺序不同。对「人看的输出」这不只是不美观——调用方/测试
+// 想比对两段文本时会一直失败，而且看不出为什么。
+//
+// 名字不与 opsync.go 的 sortedKeys 冲突：那个处理 map[string]bool，
+// 语义不同（一个是事件类型集合，一个是查询词），不该合并。
+func relatedKeys(m map[string][]wordgraph.Neighbor) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }

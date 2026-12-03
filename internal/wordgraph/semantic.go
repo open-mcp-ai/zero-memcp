@@ -39,7 +39,7 @@ func (g *Graph) semanticNeighbors(tok Token) []Neighbor {
 		return nil
 	}
 	df := g.corp.DocFreq(tok)
-	if !g.semanticEligible(df) {
+	if !g.semanticEligible(df) || !eligibleWord(tok) {
 		return nil
 	}
 	ctx, self := g.contextVector(tok)
@@ -75,10 +75,10 @@ func (g *Graph) semanticNeighbors(tok Token) []Neighbor {
 			}
 			seen[tk] = true
 			odf := g.corp.DocFreq(tk)
-			if odf < g.opts.MinDF {
+			if !g.neighborEligible(odf) {
 				continue
 			}
-			if g.opts.MaxDF > 0 && odf > g.opts.MaxDF {
+			if !eligibleWord(tk) {
 				continue
 			}
 			w := float64(h.cos) * g.idf(odf)

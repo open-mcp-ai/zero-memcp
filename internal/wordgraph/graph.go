@@ -122,9 +122,53 @@ type Options struct {
 	// 只出现过一两次的词，连出来的边没有统计意义。
 	MinDF int
 
-	// MaxDF 是参与连边的最大文档频次。高于它的词视为样板词
-	// （endpoint / source / created / 日期），不参与连边。
-	// 0 表示不设上界——但实测那样每个词的 top 邻居都是样板词。
+	// MinIDF 是**邻居候选**的最低逆文档频率。
+	//
+	// **这是过滤样板词的正解**，因为它对语料规模不敏感：
+	// 一个词出现在 90% 的文档里（endpoint、source、2026），
+	// 无论在 1000 篇还是 100 万篇的库里，idf 都趋近 0。
+	//
+	// 实测（84023 篇）的分离度很干净：
+	//
+	//	endpoint(81739)  idf=0.71   ← 样板
+	//	2026(84416)      idf=0.68   ← 样板
+	//	the(55320)       idf=0.92   ← 样板
+	//	─────────────── idf=1.5 是分界线 ───────────────
+	//	context(19883)   idf=1.65
+	//	内容(11372)      idf=2.09
+	//	记忆(11864)      idf=2.09
+	//	规则(5451)       idf=2.79
+	//	冒领(211)        idf=5.99
+	//
+	// # 为什么它只约束「邻居」而不约束「查询词」
+	//
+	// 这是两个不同的闸，早先合在一起导致只能二选一：
+	//
+	//   闸 1：给不给这个词联想（宽松）
+	//   闸 2：什么样的词够格当它的邻居（严格）
+	//
+	// 合在一起的症状：MinIDF=2.2 时「规则」的邻居变得很好
+	// （注入/rules/判断/结论），但「记忆」(df=11874, idf=2.09)
+	// 因为够不到 2.2 而完全没有联想了。
+	//
+	// 拆开之后：记忆 照常给联想（它是个正经词），
+	// 但「不是」「什么」「没有」这些够不到门槛的词不再出现在
+	// 任何人的邻居列表里。
+	//
+	// 0 表示不设下限。
+	MinIDF float64
+
+	// MaxDF 是可选的**成本**上界，不是质量开关。
+	//
+	// 早先这里是唯一的滤样板机制，设成 3000。实测它误杀了 72% 的
+	// 业务词（规则 5451 / 配置 5641 / 测试 6557 / 提交 5145 /
+	// 分支 6146 / 记忆 11864 / 用户 5742 …），症状是
+	// 「recall 规则 完全没有联想行」。
+	//
+	// 真正要限制的是**预热成本**：一个 df=24000 的词要扫
+	// 24000 × 294 ≈ 700 万次。所以它保留，但语义上只表示
+	// 「这个词太贵，不值得为它预热」，不表示「它是垃圾」。
+	// 0 表示不设上界。
 	MaxDF int
 
 	// SemanticMinDF 是参与语义连边的最小文档频次。
@@ -156,6 +200,8 @@ func (o Options) Validate() error {
 		return errBadOption("SemanticMinDF must be >= MinDF")
 	case o.MaxDF != 0 && o.MaxDF <= o.MinDF:
 		return errBadOption("MaxDF must be 0 (no cap) or > MinDF")
+	case o.MinIDF < 0:
+		return errBadOption("MinIDF must be >= 0")
 	case o.TopK < 1:
 		return errBadOption("TopK must be >= 1")
 	case o.CooccurTopK < 0 || o.SemanticTopK < 0:
@@ -245,12 +291,111 @@ func (g *Graph) idf(df int) float64 {
 	return log1p(n / float64(df))
 }
 
-// eligible 判断一个词能否参与连边。
+// eligible 判断一个词能不能被查联想（闸 1，宽松）。
+//
+// 只挡长尾（df 太小，连出来的边没有统计意义）与成本上界。
+// **不挡 idf** —— 常用词照样应该能查联想，它只是邻居会被闸 2 筛。
 func (g *Graph) eligible(df int) bool {
 	if df < g.opts.MinDF {
 		return false
 	}
 	if g.opts.MaxDF > 0 && df > g.opts.MaxDF {
+		return false
+	}
+	return true
+}
+
+// neighborEligible 判断一个词够不够格当别人的邻居（闸 2，严格）。
+//
+// 在 eligible 之上再要求 idf 达标。这正是把「不是 / 什么 / 没有 /
+// 自己」这类虚词挡在外面的地方——它们出现在 20%+ 的文档里，
+// 跟谁都共现，作为联想词毫无信息量。
+func (g *Graph) neighborEligible(df int) bool {
+	if !g.eligible(df) {
+		return false
+	}
+	if g.opts.MinIDF > 0 && g.idf(df) < g.opts.MinIDF {
+		return false
+	}
+	return true
+}
+
+// eligibleWord 在 eligible 之上再加一层词形过滤。
+//
+// # 为什么需要它（实测漏出来的垃圾）
+//
+//   - 会话 id 碎片：0b03db04cd78 / 01a23604 / 6e2e
+//   - hash 片段：75bf / b9ae / d3cb1facd4dd
+//   - 填充串：uuuuuu
+//
+// 它们 df 都不高，阈值拦不住，但作为「联想词」毫无意义——
+// 用户看到 `关联: 共现 义关 0b03db04cd78 6e2e` 只会觉得这功能坏了。
+//
+// # 判据
+//
+// 关键在于「有意义的字母骨架 + 少量数字」（bm25 / rock64 / bge-m3）
+// 与「纯十六进制碎片」的区别。不能只看有没有元音——
+// 十六进制里的 a/e 就是元音，6e2e 看起来「有元音」。
+// 所以必须**先**判纯十六进制，那条规则优先。
+//
+// 中英文真词不会误伤：汉字不参与这条判断；settle / wake / shard
+// 含 a-f 之外的字母，不是纯十六进制。
+func eligibleWord(tok Token) bool {
+	s := string(tok)
+	if s == "" {
+		return false
+	}
+	runes := []rune(s)
+	// 同一字符连续 >= 4 次：uuuuuu 这类填充串。
+	if len(runes) >= 4 {
+		run := 1
+		for i := 1; i < len(runes); i++ {
+			if runes[i] == runes[i-1] {
+				run++
+				if run >= 4 {
+					return false
+				}
+			} else {
+				run = 1
+			}
+		}
+	}
+
+	for _, r := range runes {
+		if r >= 0x4e00 && r <= 0x9fff {
+			return true // 汉字：直接放行
+		}
+	}
+
+	// 纯十六进制且含数字：id / hash 片段。
+	//
+	// 长度 >= 4 才判——「add」「cab」这类真英文词恰好都在 a-f 里，
+	// 不该被杀。而实测的 id 片段都 >= 4 位。
+	allHex, hasDigit := true, false
+	for _, r := range runes {
+		c := r | 0x20
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+			if c >= '0' && c <= '9' {
+				hasDigit = true
+			}
+			continue
+		}
+		allHex = false
+		break
+	}
+	if allHex && hasDigit && len(runes) >= 4 {
+		return false
+	}
+
+	// 纯数字：日期或计数。
+	allDigit := true
+	for _, r := range runes {
+		if r < '0' || r > '9' {
+			allDigit = false
+			break
+		}
+	}
+	if allDigit {
 		return false
 	}
 	return true

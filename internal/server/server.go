@@ -2402,6 +2402,34 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 				"hits": []any{}, "results": []any{}, "count": 0, "scopes": scopes,
 				"query": query, "tookMs": time.Since(tRecall).Milliseconds(),
 			}
+			// 「零命中」也必须给联想词。
+			//
+			// 实测触发场景：`recall 装鱼` 在这条分支里确实没有命中
+			// （那批记忆不在可检索的分支上），但「装鱼跟什么有关」
+			// 是另一个问题——而答案恰好最有用：它会告诉你
+			// 「装鱼」牵着 违规/骂人/吧务/fish，于是你可以换个词再查。
+			//
+			// 早先这里直接 return，联想层根本走不到。症状是
+			// 「没命中＝什么都没有」，而调用方据此得出「记忆里没有这件事」，
+			// 实际上只是「这个词没有原样命中」。
+			noHitRelated := map[string][]wordgraph.Neighbor(nil)
+			if !noGraph {
+				if g := s.wordGraphNow(); g != nil {
+					noHitRelated = s.RelatedWords(queryTokens(query, 5), relatedPerWord)
+				}
+			}
+			if len(noHitRelated) > 0 {
+				empty["related"] = noHitRelated
+				var lines []string
+				for _, k := range relatedKeys(noHitRelated) {
+					parts := make([]string, 0, len(noHitRelated[k]))
+					for _, nb := range noHitRelated[k] {
+						parts = append(parts, fmt.Sprintf("%s(%.2f)", nb.Word, nb.Weight))
+					}
+					lines = append(lines, fmt.Sprintf("[related to %s] %s", k, strings.Join(parts, " ")))
+				}
+				text = text + "\n" + strings.Join(lines, "\n")
+			}
 			if wantJSON {
 				// --json 时空结果也是合法 JSON，不是 "no matches" 这句人话。
 				// 程序消费者据此判空，不需要认识我们的排版。
@@ -2489,12 +2517,7 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			// 权重放在括号里而不是省略：调用方靠它判断「这条联想有多硬」。
 			// 共现权重无上界（idf 加权和），语义权重是 0..1 的归一化分，
 			// 所以两者都保留两位小数，让读者自己看量级。
-			keys := make([]string, 0, len(related))
-			for k := range related {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			for _, k := range keys {
+			for _, k := range relatedKeys(related) {
 				parts := make([]string, 0, len(related[k]))
 				for _, nb := range related[k] {
 					parts = append(parts, fmt.Sprintf("%s(%.2f)", nb.Word, nb.Weight))

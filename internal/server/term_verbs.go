@@ -56,9 +56,12 @@ var zeroGrammar = term.NewGrammar([]term.Op{
 		// 带不带它输出一模一样。声明了却不生效比不声明更贵——
 		// 调用方以为自己要求了「只给内容」，拿到的却是原样。
 		// 2026-11-28 把它删掉：真的那个在 read 上（--bare 只给正文）。
-		Flags:     []string{"scope", "all", "json", "before", "after", "older-than"},
-		Valueless: []string{"all", "json"},
-		Usage:     "recall <query> [--scope <tree>] [--before <date>] [--older-than <2h|3d>] [--json]",
+		// no-graph 关掉联想层（[wordgraph] 启用的那层）。
+		// 加 flag 而不是配置项：排障时要能把联想层单独摘掉看召回本身，
+		// 而配置项要重启。
+		Flags:     []string{"scope", "all", "json", "before", "after", "older-than", "no-graph"},
+		Valueless: []string{"all", "json", "no-graph"},
+		Usage:     "recall <query> [--scope <tree>] [--before <date>] [--older-than <2h|3d>] [--json] [--no-graph]",
 	},
 	{
 		Name:      "srecall",

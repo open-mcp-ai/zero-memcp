@@ -34,6 +34,7 @@ import (
 	"github.com/open-mcp-ai/zero-memcp/internal/manifest"
 	"github.com/open-mcp-ai/zero-memcp/internal/memory"
 	"github.com/open-mcp-ai/zero-memcp/internal/weights"
+	"github.com/open-mcp-ai/zero-memcp/internal/wordgraph"
 )
 
 // DefaultPort 是约定的固定端口：哈代-拉马努金数 1729。
@@ -144,6 +145,13 @@ type Server struct {
 	// cfgFilePtr 是配置的原子快照。Reload 在运行中整体替换它，
 	// 读者一次 Load 就拿到完整的一份，不会读到半个新旧混合体。
 	cfgFilePtr atomic.Pointer[config.File]
+
+	// wordGraph 是词关联图（联想层）。nil 表示未启用。
+	//
+	// 存 atomic.Pointer 而不是普通字段：它由配置在启动时装配，
+	// 而读侧（recall）在多个 goroutine 里并发访问，装配与读取
+	// 之间没有 happens-before 保证。
+	wordGraph wordGraphPtr
 
 	// treesPtr 是「记忆库当前长什么样」的不可变快照（树列表 + 索引）。
 	//
@@ -698,6 +706,17 @@ func New(cfg Config) (*Server, error) {
 	s.loadMasterKeys()
 	s.initSemantic()
 	startupStage("semantic init returned")
+
+	// 词关联图（联想层）。放在语义之后：它的语义边要用向量索引，
+	// 而 initSemantic 完成后 vectorIndexNow 才可能拿到东西。
+	// 配置驱动实例才装配；库用户直接构造 Config 时保持关闭。
+	if f := s.cfgFilePtr.Load(); f != nil && f.Index.WordGraph.Enabled {
+		if err := s.EnableWordGraph(f.Index.WordGraph); err != nil {
+			// 配错了不该拖垮服务：联想层是增强功能，缺了它 recall
+			// 只是不返回邻居词，核心功能不受影响。
+			s.logf("wordgraph: disabled: %v", err)
+		}
+	}
 
 	if s.UIRoutesEnabled() {
 		if plain, created, berr := s.passwords.Bootstrap(os.Getenv("ZERO_MEMCP_UI_PASS")); berr != nil {
@@ -2281,6 +2300,9 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		// 文本投影里分数是排版的一部分（`addr (73.79)`），解析它要靠正则，
 		// 而正则对排版变化毫无抵抗力——改一下缩进或小数位就静默取不到分。
 		rest, wantJSON := stripJSONFlag(rest)
+		// --no-graph 与 --json 同属「怎么返回」，必须在 splitScopes
+		// 之前摘掉，否则它会被当成搜索词送进索引。
+		rest, noGraph := stripNoGraphFlag(rest)
 		// 时间窗：`--before` / `--after` / `--older-than`。
 		//
 		// 先摘掉再 splitScopes：否则 `--older-than 2h` 的 `2h` 会被当成
@@ -2412,6 +2434,23 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 				"snippet": snip,
 			})
 		}
+		// 联想层：把命中词的邻居词一并带出。
+		//
+		// 为什么要从**查询词**取而不是从命中文档里挑词：调用方问的是
+		// 「装鱼是什么」，它想知道的是「装鱼还牵着谁」——从命中文档里
+		// 挑词只会挑出高频词，而高频词哪篇都有，没有信息量。
+		//
+		// 关闭时（未配置 [wordgraph] 或 --no-graph）整段跳过，
+		// 输出与引入本功能之前逐字节一致。
+		var related map[string][]wordgraph.Neighbor
+		if !noGraph {
+			if g := s.wordGraphNow(); g != nil {
+				// 取查询里的实词（去掉虚词与单字），最多 5 个。
+				// 5 是个折中：再多就是整句话都去查，联想行会变成噪音。
+				related = s.RelatedWords(queryTokens(query, 5), relatedPerWord)
+			}
+		}
+
 		structured := map[string]any{
 			"hits": structHits,
 			// results 是 hits 的别名：不同调用方对「命中列表」的叫法不一样，
@@ -2426,6 +2465,12 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			"query":  query,
 			"tookMs": time.Since(tRecall).Milliseconds(),
 		}
+		if len(related) > 0 {
+			// related 的形状是 {查询词: [{word,weight,kind}]}。
+			// 保留 kind 让调用方能区分「一起出现过」与「意思相近」——
+			// 这两种证据的强度不同，混在一起报等于丢掉信息。
+			structured["related"] = related
+		}
 		// 构建中必须标注：这次命中的是「已建好的那部分索引」。
 		// 不标的话，调用方无法判断「只有这几条」还是「还有更多没索引到」。
 		if prog := s.indexProgressNow(); prog.Building() {
@@ -2437,6 +2482,25 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 				return TermResult{Text: jsonText(structured), Structured: structured}, nil
 			}
 			sb.WriteString("[note: " + prog.Line() + "]\n")
+		}
+		if len(related) > 0 {
+			// 排版：每个查询词一行，邻居用空格分隔并带权重。
+			//
+			// 权重放在括号里而不是省略：调用方靠它判断「这条联想有多硬」。
+			// 共现权重无上界（idf 加权和），语义权重是 0..1 的归一化分，
+			// 所以两者都保留两位小数，让读者自己看量级。
+			keys := make([]string, 0, len(related))
+			for k := range related {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				parts := make([]string, 0, len(related[k]))
+				for _, nb := range related[k] {
+					parts = append(parts, fmt.Sprintf("%s(%.2f)", nb.Word, nb.Weight))
+				}
+				sb.WriteString(fmt.Sprintf("[related to %s] %s\n", k, strings.Join(parts, " ")))
+			}
 		}
 		if wantJSON {
 			return TermResult{Text: jsonText(structured), Structured: structured}, nil

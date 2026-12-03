@@ -54,6 +54,45 @@ type EraseConfig struct {
 //
 // 未启用时绝不静默：recall/grep 直接报错，status 明写 index: disabled。
 // 「返回空结果」会被当成「库里没有」，那是最坏的一种误导。
+
+// WordGraphConfig 是词关联图的配置。
+type WordGraphConfig struct {
+	// Enabled 是总开关。关掉时 recall 不带联想词，也不建任何图。
+	Enabled bool
+
+	// MinDF / MaxDF 划定「参与连边」的文档频次区间。
+	//
+	// MaxDF 是必需的而不是可选的：实测线上库任何词的 top 邻居都是
+	// endpoint / source / created / 2026 这些 frontmatter 样板词，
+	// 它们出现在几乎所有篇里。不设上界，联想层等于噪音生成器。
+	MinDF int
+	MaxDF int
+
+	// SemanticMinDF 是参与语义边的最小文档频次。
+	// 语义边按需计算（每词约 40ms），长尾词不值得。
+	SemanticMinDF int
+
+	// TopK 是每个词返回的邻居上限（两种边合计）。
+	TopK int
+	// CooccurTopK / SemanticTopK 是两种边各自的候选上限。
+	CooccurTopK  int
+	SemanticTopK int
+	// SemanticDocs 是算语义邻居时取多少篇最相似的文档。
+	SemanticDocs int
+
+	// CacheSize 是邻居缓存的条目数。
+	CacheSize int
+
+	// Warm 决定冷启动时是否预计算全部共现邻居。
+	//
+	// 惰性算一个词要 40-300ms，而一次 recall 要问五六个词——
+	// 不预热等于把 recall 拖成两倍慢查询。预热后查询是纳秒级，
+	// 代价是启动时多花几分钟（后台跑，不阻塞服务）。
+	Warm bool
+	// WarmWorkers 是预热的并行度。0 表示按 CPU 核数。
+	WarmWorkers int
+}
+
 type IndexConfig struct {
 	Enabled bool
 	// enabledSet 记录 [index] 节里是否显式写了 enabled。
@@ -76,6 +115,14 @@ type IndexConfig struct {
 	// 而不猜是这个项目的规矩。要么白名单，要么黑名单。
 	Include []string
 	Exclude []string
+
+	// WordGraph 是「词关联图」的阈值。Enabled 为假时完全不建图，
+	// recall 的行为与引入本功能之前完全一致。
+	//
+	// 为什么不给默认值：这些阈值直接决定联想质量，而「合理」取决于
+	// 库的规模与内容。零值 = 关闭，与 [index] enabled 同一套规矩——
+	// 不配置就不会悄悄生效。
+	WordGraph WordGraphConfig
 
 	// Async 让索引在后台构建：进程立即开始服务，status 报告进度。
 	//
@@ -453,11 +500,16 @@ var knownKeys = map[string]map[string]bool{
 		"lib": true, "model_path": true, "vocab": true,
 		"model_rev": true, "lang": true, "gate_threshold": true, "index_dir": true,
 	},
-	"commit":   {"interval": true, "count": true},
-	"gc":       {"interval": true},
-	"sync":     {"interval": true, "disabled": true},
-	"search":   {"body_cache_mb": true},
-	"index":    {"enabled": true, "include": true, "exclude": true, "async": true},
+	"commit": {"interval": true, "count": true},
+	"gc":     {"interval": true},
+	"sync":   {"interval": true, "disabled": true},
+	"search": {"body_cache_mb": true},
+	"index":  {"enabled": true, "include": true, "exclude": true, "async": true},
+	"wordgraph": {
+		"enabled": true, "min_df": true, "max_df": true, "semantic_min_df": true,
+		"top_k": true, "cooccur_top_k": true, "semantic_top_k": true,
+		"semantic_docs": true, "cache_size": true, "warm": true, "warm_workers": true,
+	},
 	"erase":    {"public_key": true, "require_ticket": true},
 	"user":     {"name": true, "groups": true, "root": true, "pwd": true},
 	"group":    {"name": true, "members": true},
@@ -816,6 +868,42 @@ func ParseFile(raw []byte) (*File, error) {
 			f.Index.asyncSet = true
 		}
 		if err := f.Index.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	if sec, ok := doc.Sections["wordgraph"]; ok {
+		wg := &f.Index.WordGraph
+		if wg.Enabled, err = boolean(sec, "[wordgraph]", "enabled"); err != nil {
+			return nil, err
+		}
+		if wg.MinDF, err = intAt(sec, "[wordgraph]", "min_df"); err != nil {
+			return nil, err
+		}
+		if wg.MaxDF, err = intAt(sec, "[wordgraph]", "max_df"); err != nil {
+			return nil, err
+		}
+		if wg.SemanticMinDF, err = intAt(sec, "[wordgraph]", "semantic_min_df"); err != nil {
+			return nil, err
+		}
+		if wg.TopK, err = intAt(sec, "[wordgraph]", "top_k"); err != nil {
+			return nil, err
+		}
+		if wg.CooccurTopK, err = intAt(sec, "[wordgraph]", "cooccur_top_k"); err != nil {
+			return nil, err
+		}
+		if wg.SemanticTopK, err = intAt(sec, "[wordgraph]", "semantic_top_k"); err != nil {
+			return nil, err
+		}
+		if wg.SemanticDocs, err = intAt(sec, "[wordgraph]", "semantic_docs"); err != nil {
+			return nil, err
+		}
+		if wg.CacheSize, err = intAt(sec, "[wordgraph]", "cache_size"); err != nil {
+			return nil, err
+		}
+		if wg.Warm, err = boolean(sec, "[wordgraph]", "warm"); err != nil {
+			return nil, err
+		}
+		if wg.WarmWorkers, err = intAt(sec, "[wordgraph]", "warm_workers"); err != nil {
 			return nil, err
 		}
 	}
@@ -1265,6 +1353,18 @@ func list(sec map[string]Value, section, key string) ([]string, error) {
 		return nil, fmt.Errorf("%s in %s must be an array of strings (line %d)", section, key, v.Line)
 	}
 	return v.List, nil
+}
+
+// intAt 读一个整数并窄化成 int。
+//
+// 单独一个函数而不是让调用方写 int(x)：类型转换散落在十几处调用点时，
+// 任何一处漏写都会静默截断（int64 → int 在 32 位平台会溢出）。
+func intAt(sec map[string]Value, section, key string) (int, error) {
+	v, err := integer(sec, section, key)
+	if err != nil {
+		return 0, err
+	}
+	return int(v), nil
 }
 
 func integer(sec map[string]Value, section, key string) (int64, error) {

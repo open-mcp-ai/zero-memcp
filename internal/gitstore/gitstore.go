@@ -453,6 +453,35 @@ func (r *Repo) packedRefs() []string {
 	return out
 }
 
+// refReadRetry 是 ref 文件的读重试次数。
+//
+// Windows 上 os.Rename 替换目标文件时，正读着那个文件的读者会拿到
+// ERROR_SHARING_VIOLATION（"另一个程序正在使用此文件"）。那不是
+// 「这个分支不存在」，而是「这一瞬间它正在被替换」——替换本身在微秒级
+// 完成，所以重试几次就过去了。
+//
+// Unix 上 rename 是原子的，读者要么看到旧文件、要么看到新文件，
+// 所以这条只对 Windows 有意义；放在这里是因为它是平台无关的重试，
+// 而多等几毫秒只在出错路径上发生。
+const refReadRetry = 5
+
+// readRefFile 读一个 ref 文件，遇到瞬时错误时短暂重试。
+func (r *Repo) readRefFile(path string) ([]byte, error) {
+	var lastErr error
+	for i := 0; i < refReadRetry; i++ {
+		b, err := r.FS().ReadFile(path)
+		if err == nil {
+			return b, nil
+		}
+		if isNotExist(err) {
+			return nil, err
+		}
+		lastErr = err
+		time.Sleep(time.Millisecond)
+	}
+	return nil, lastErr
+}
+
 // Resolve 把一个 ref 名解析成 commit SHA。解析不到返回空串与 nil。
 func (r *Repo) Resolve(ref string) (string, error) {
 	// 越界名字不能悄悄变成「不存在」（那会把一次穿越尝试伪装成
@@ -466,9 +495,16 @@ func (r *Repo) Resolve(ref string) (string, error) {
 		cands = append([]string{"refs/heads/" + ref}, cands...)
 	}
 	for _, c := range cands {
-		b, err := r.FS().ReadFile(r.refPath(c))
+		b, err := r.readRefFile(r.refPath(c))
 		if err != nil {
-			continue
+			if isNotExist(err) {
+				continue
+			}
+			// 读不到 ≠ 不存在。这里早先是 `continue`：任何读错误都当成
+			// 「这个名字没这个 ref」，于是 Windows 上一次正常的提交
+			// （rename 替换 ref 文件）会让并发读者拿到 "main is still empty"。
+			// 实测就发生在 CI 的 windows job 上。
+			return "", fmt.Errorf("read ref %s: %w", c, err)
 		}
 		v := strings.TrimSpace(string(b))
 		if strings.HasPrefix(v, "ref: ") {

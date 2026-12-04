@@ -1,3 +1,9 @@
+//go:build !windows
+
+// 只在非 Windows 上编译：被测的 fsEnforcesPermsMagic 定义在
+// permcheck_unix.go（!windows）里。没有这个 tag，windows job 直接
+// 编译失败（undefined: fsEnforcesPermsMagic）——实测 rc.3 起就红着。
+
 package server
 
 import "testing"

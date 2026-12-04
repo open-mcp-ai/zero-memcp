@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"time"
 
 	"github.com/open-mcp-ai/zero-memcp/internal/embed"
@@ -214,6 +215,13 @@ func (s *Server) catchUpSemantic(reason string) {
 	go func() {
 		defer s.semantic.building.Store(false)
 		if err := s.buildSemanticIndex(vecDir, heads, cached, prints); err != nil {
+			// 「还没有内容可嵌」不是故障：空库必然走到这里。
+			// 报成错误会让每个新用户在状态区看到「语义：不可用」，
+			// 而真相是「你还没写记忆」。
+			if errors.Is(err, errNothingToEmbed) {
+				s.semantic.setErr("")
+				return
+			}
 			s.semantic.setErr(err.Error())
 			return
 		}

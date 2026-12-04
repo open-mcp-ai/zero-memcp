@@ -97,13 +97,13 @@ func TestSRecallLayerSplitStillRespectsCoverage(t *testing.T) {
 // 所有 record 归成空层，于是"record 层"这个说法根本不存在。
 func TestLayerOfAddrUsesPath(t *testing.T) {
 	cases := map[string]string{
-		"blackegg/daily@zero/thought/2026-11-27/a.md":      "thought",
-		"blackegg/daily@zero/record/2026-11-27/a.md":       "record",
-		"blackegg/daily@zero/fact/2026-11-27/a.md":         "fact",
-		"blackegg/daily@zero/review/2026-11-27/a.md":       "review",
-		"blackegg/daily@zero/2026-11-27/a.md":              "", // 根级：独立一层
-		"blackegg/daily@zero/thoughts/2026-11-27/a.md":     "", // 不是 thought/
-		"blackegg/daily@zero/recordish/a.md":               "", // 不是 record/
+		"blackegg/daily@zero/thought/2026-11-27/a.md":  "thought",
+		"blackegg/daily@zero/record/2026-11-27/a.md":   "record",
+		"blackegg/daily@zero/fact/2026-11-27/a.md":     "fact",
+		"blackegg/daily@zero/review/2026-11-27/a.md":   "review",
+		"blackegg/daily@zero/2026-11-27/a.md":          "", // 根级：独立一层
+		"blackegg/daily@zero/thoughts/2026-11-27/a.md": "", // 不是 thought/
+		"blackegg/daily@zero/recordish/a.md":           "", // 不是 record/
 	}
 	for addr, want := range cases {
 		if got := layerOfAddr(addr); got != want {

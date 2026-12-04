@@ -132,11 +132,11 @@ func TestStats(t *testing.T) {
 
 func TestSplitIDColonSyntax(t *testing.T) {
 	cases := []struct {
-		id      string
-		wantP   string
-		wantBr  string
-		wantPa  string
-		wantOk  bool
+		id     string
+		wantP  string
+		wantBr string
+		wantPa string
+		wantOk bool
 	}{
 		// 新语法：冒号切 ref 与 path，ref 内部可以带斜杠
 		{"weft@main/record:2026-11-04/001.md", "weft", "main/record", "2026-11-04/001.md", true},

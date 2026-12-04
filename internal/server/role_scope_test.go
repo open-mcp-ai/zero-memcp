@@ -91,7 +91,7 @@ func TestRoleNarrowsSubtreeAcrossAllVerbs(t *testing.T) {
 		t.Fatalf("role put 失败: %s", e)
 	}
 	// 未绑定前使用它必须被拒（拼错/未绑不能静默等于「不限制」）。
-	if _, e := rawTerm(t, srv, botTok, "recall FORUMWORD", map[string]string{}, ); e == "" {
+	if _, e := rawTerm(t, srv, botTok, "recall FORUMWORD", map[string]string{}); e == "" {
 		// 无 role 时应当正常放行——这里只是确认基线可读
 	}
 	_, e := rawTermWithRole(t, srv, botTok, "recall FORUMWORD", "forum-only")

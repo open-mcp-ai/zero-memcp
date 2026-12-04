@@ -161,6 +161,8 @@ func (s *Server) warmWordGraph(g *wordgraph.Graph, workers int) {
 	if workers <= 0 {
 		workers = runtime.NumCPU()
 	}
+	g.MarkWarming(true)
+	defer g.MarkWarming(false)
 	s.logf("wordgraph: warming started (workers=%d, docs=%d)", workers, g.Docs())
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()

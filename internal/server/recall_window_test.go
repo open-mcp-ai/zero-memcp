@@ -81,8 +81,8 @@ func TestParseTimeWindowRejectsBadInput(t *testing.T) {
 		after  int64
 	}{
 		{"海马体", "海马体", 0, 0},
-		{"海马体 --older-than 2h", "海马体", now.Add(-2 * time.Hour).Unix() + 1, 0},
-		{"海马体 --older-than 3d", "海马体", now.Add(-72 * time.Hour).Unix() + 1, 0},
+		{"海马体 --older-than 2h", "海马体", now.Add(-2*time.Hour).Unix() + 1, 0},
+		{"海马体 --older-than 3d", "海马体", now.Add(-72*time.Hour).Unix() + 1, 0},
 		{"海马体 --before 2026-11-20", "海马体",
 			time.Date(2026, 11, 20, 0, 0, 0, 0, time.Local).Unix(), 0},
 		{"海马体 --after 2026-11-20", "海马体", 0,

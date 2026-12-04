@@ -16,6 +16,7 @@ package server
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -520,7 +521,15 @@ func (s *Server) buildSemanticIndex(vecDir string, heads map[string]string, cach
 		}
 	}
 	if len(jobs) == 0 {
-		return fmt.Errorf("no thought slices found to index")
+		// 「还没有东西可嵌」不是错误。
+		//
+		// 空实例第一次启动必然走到这里，而它此前被当成错误一路传到
+		// 状态区，界面上显示「语义：不可用」。用户看到的是
+		// 「这东西坏了」——而真相是「你还没写记忆」。
+		//
+		// 用一个可识别的哨兵值区分这两种情况，调用方据此显示
+		// 「就绪（还没有内容可嵌入）」而不是「不可用」。
+		return errNothingToEmbed
 	}
 
 	// ── 增量分拣：指纹没变的直接复用旧向量，只推理变了的 ──
@@ -1057,6 +1066,13 @@ func (s *Server) semanticChainConfig() embed.ChainConfig {
 
 	return embed.ChainConfig{Providers: providers}
 }
+
+// errNothingToEmbed 表示「嵌入链是好的，只是库里还没有内容」。
+//
+// 它必须与真错误分开：前者是正常的空库状态，后者需要用户去修。
+// 界面上这两句话完全不同（「就绪」vs「不可用」），而把它们混在
+// 一起会让每个新用户都以为软件坏了。
+var errNothingToEmbed = errors.New("no content to embed yet")
 
 // fileSemanticProviders 读配置里的 provider 列表。
 func (s *Server) fileSemanticProviders() []config.SemanticProvider {

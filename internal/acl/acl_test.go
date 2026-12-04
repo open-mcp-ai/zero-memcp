@@ -20,8 +20,8 @@ func TestLookupPrecedence(t *testing.T) {
 	}{
 		{"main.shared", "rwx", true},
 		{"main.dev", "rw", true},
-		{"main.chat", "r", true},  // 落在通配
-		{"other", "r", true},      // 落在通配
+		{"main.chat", "r", true}, // 落在通配
+		{"other", "r", true},     // 落在通配
 	}
 	for _, tc := range cases {
 		p, ok := lookup(rules, "zero-dev", "BlackEggAI/zero", tc.branch)

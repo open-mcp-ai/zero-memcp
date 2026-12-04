@@ -128,6 +128,56 @@
   .btn-sm{background:var(--card);border:1px solid var(--border);color:var(--text);padding:3px 8px;border-radius:4px;font-size:11px;cursor:pointer}
   .btn-sm:hover{border-color:var(--accent)}
   .tok{word-break:break-all;font-size:10px;color:var(--gold);max-width:520px;display:block}
+
+/* -- settings page ------------------------------------------ */
+/* 单栏居中。不用 .layout：那是文件页的「树 + 内容」两栏网格，
+   设置页只有一栏，套进去会左边挤一条、右边全空。 */
+.set-wrap{max-width:900px;margin:0 auto;padding:12px;height:calc(100vh - 68px);overflow-y:auto}
+
+.set-status{display:flex;flex-direction:column;gap:7px;padding:11px 13px}
+.set-st{display:flex;align-items:baseline;gap:9px;font-size:12.5px;line-height:1.5}
+.st-dot{width:7px;height:7px;border-radius:50%;flex:0 0 7px;background:var(--dim)}
+.set-st-ready .st-dot{background:var(--green)}
+.set-st-off .st-dot{background:var(--dim)}
+.set-st-degraded .st-dot{background:var(--gold)}
+.set-st-building .st-dot{background:var(--accent)}
+.st-name{font-weight:600;flex:0 0 auto;min-width:40px;color:var(--text)}
+.st-detail{color:var(--muted)}
+
+.set-form{padding:11px 13px;display:flex;flex-direction:column;gap:15px}
+.set-row{display:flex;gap:14px;align-items:flex-start}
+.set-label{flex:0 0 116px;font-size:12.5px;padding-top:5px;font-weight:600;color:var(--text)}
+.set-ctl{flex:1;display:flex;flex-direction:column;gap:5px;min-width:0}
+.set-ctl input[type=text],.set-ctl input[type=number]{
+  width:100%;max-width:440px;padding:5px 9px;font:inherit;font-size:12.5px;
+  border:1px solid var(--border);border-radius:4px;background:var(--bg);color:#fff}
+.set-ctl input[type=text]:focus,.set-ctl input[type=number]:focus{
+  outline:none;border-color:var(--accent)}
+.set-ctl input[type=checkbox]{width:15px;height:15px;margin-top:5px;accent-color:var(--accent)}
+.set-hint{font-size:11.5px;color:var(--muted);line-height:1.6;max-width:600px}
+.set-warn{color:var(--gold)}
+.set-provider{font-size:12px;line-height:1.8;display:flex;align-items:center;gap:7px;flex-wrap:wrap;color:var(--text)}
+.pv-tag{font-size:10px;padding:1px 6px;border-radius:999px;background:var(--bg);
+  color:var(--accent);border:1px solid var(--border);letter-spacing:.04em}
+.pv-dim{color:var(--muted)}
+
+.set-actions{display:flex;align-items:center;gap:9px;padding:0 13px 15px;flex-wrap:wrap}
+.set-actions button{background:var(--card);border:1px solid var(--border);color:var(--text);
+  padding:5px 12px;border-radius:4px;font-size:12.5px;cursor:pointer}
+.set-actions button:hover{border-color:var(--accent);color:#fff}
+.set-actions button:disabled{opacity:.5;cursor:default}
+.set-msg{font-size:11.5px;color:var(--muted);line-height:1.5}
+.set-msg-ok{color:var(--green)}
+.set-msg-bad{color:#f85149}
+
+.set-readonly{padding:8px 13px 16px;display:flex;flex-direction:column;gap:12px}
+.set-ro{border-left:2px solid var(--border);padding-left:11px}
+.ro-head{font-size:12px;margin-bottom:3px;color:var(--text)}
+.ro-head code{color:var(--accent)}
+.ro-val{color:var(--muted);margin-left:7px}
+.set-loading,.set-err{padding:13px;font-size:12.5px;color:var(--muted)}
+.set-err{color:#f85149}
+
 </style>
 </head>
 <body>
@@ -179,6 +229,7 @@
 
 <div class="tabs">
   <div class="tab on" id="tab-files" onclick="showTab('files')" data-i18n="shell.tab.files">Files</div>
+  <div class="tab" id="tab-settings" onclick="showTab('settings')" data-i18n="shell.tab.settings">Settings</div>
   <div class="tab" id="tab-admin" onclick="showTab('admin')" data-i18n="shell.tab.admin">Permissions &amp; credentials</div>
 </div>
 
@@ -233,6 +284,27 @@
     <div class="panel-head" id="title" data-i18n="viewer.title">Select a file</div>
     <div class="viewer" id="viewer"><div class="empty" data-i18n="viewer.pick">Pick a file on the left to view its content</div></div>
     <div class="meta" id="meta"></div>
+  </div>
+</div>
+</div>
+
+<div class="page" id="page-settings">
+<div class="set-wrap">
+  <div class="panel">
+    <div class="panel-head"><span data-i18n="set.head">Status</span></div>
+    <div id="set-status" class="set-status"></div>
+
+    <div class="panel-head"><span data-i18n="set.editable">Settings</span></div>
+    <div id="set-form" class="set-form"></div>
+    <div class="set-actions">
+      <button id="set-save" onclick="saveSettings()" data-i18n="set.save">Save</button>
+      <button id="set-reload" class="ghost" onclick="reloadSettings()" data-i18n="set.reload">Reload from disk</button>
+      <span id="set-msg" class="set-msg"></span>
+    </div>
+
+    <div class="panel-head"><span data-i18n="set.readonly">Not editable here</span></div>
+    <div class="set-hint" data-i18n="set.readonly.hint">These control identity, permissions and data flow. They are edited in the config file by hand — a half-written permission rule is worse than no UI.</div>
+    <div id="set-readonly" class="set-readonly"></div>
   </div>
 </div>
 </div>
@@ -322,6 +394,40 @@
 /* i18n-catalog:start */
 var I18N_CATALOG = {
   "en": {
+    "shell.tab.settings": "Settings",
+    "set.head": "Status",
+    "set.editable": "Settings",
+    "set.readonly": "Not editable here",
+    "set.readonly.hint": "These control identity, permissions and data flow. They are edited in the config file by hand — a half-written permission rule is worse than no UI.",
+    "set.readonly.none": "Nothing to show.",
+    "set.save": "Save",
+    "set.reload": "Reload from disk",
+    "set.nothing": "Nothing changed.",
+    "set.saved": "Saved.",
+    "set.saved.restart": "Saved to disk. Restart the service for it to take effect.",
+    "set.data": "Data directory",
+    "set.data.hint": "Where memory repositories live. Moving it does not move the data — copy the directory first.",
+    "set.listen": "Listen address",
+    "set.listen.hint": "127.0.0.1:1729 is local-only. Use 0.0.0.0:1729 to reach it from other machines (make sure the network is trusted).",
+    "set.endpoint": "Node name",
+    "set.endpoint.hint": "This machine's name in sync logs. Leave empty to use the hostname.",
+    "set.index": "Search index",
+    "set.index.hint": "Off makes recall and semantic search unavailable; write, read, ls and log keep working. Only turn it off on a pure backup node.",
+    "set.indexasync": "Build index in background",
+    "set.indexasync.hint": "On: the service answers immediately and the index fills in behind it. Off: startup blocks until it is done.",
+    "set.wg": "Related words",
+    "set.wg.hint": "Adds a line of associated words to recall results. Turning it off changes nothing else.",
+    "set.wgidf": "Related-word threshold",
+    "set.wgidf.hint": "Higher is stricter. 2.2 keeps out words that appear in more than ~12% of the corpus (the, 2026, endpoint).",
+    "set.wgwarm": "Precompute on startup",
+    "set.wgwarm.hint": "Without it each recall asks for five or six words and pays 40-300ms each.",
+    "set.embed": "Embedding service",
+    "set.embed.none": "None found. Keyword search works; semantic search and related words stay off until one appears.",
+    "set.embed.auto": "auto",
+    "set.embed.hint": "Detected automatically from this machine, or taken from the config file. Providers are edited in the config file.",
+    "set.st.index": "Index",
+    "set.st.semantic": "Semantic",
+    "set.st.wordgraph": "Related",
     "shell.admin": "admin",
     "shell.tab.files": "Files",
     "shell.tab.admin": "Permissions & credentials",
@@ -491,6 +597,40 @@ var I18N_CATALOG = {
     "day.month": "{month}/{year}"
   },
   "zh-Hans": {
+    "shell.tab.settings": "设置",
+    "set.head": "状态",
+    "set.editable": "设置",
+    "set.readonly": "不在这里改",
+    "set.readonly.hint": "这些控制身份、权限与数据流向。它们手写在配置文件里——一条写了一半的权限规则比没有界面更糟。",
+    "set.readonly.none": "没有需要展示的项。",
+    "set.save": "保存",
+    "set.reload": "从磁盘重新读取",
+    "set.nothing": "没有改动。",
+    "set.saved": "已保存。",
+    "set.saved.restart": "已写入磁盘。重启服务后生效。",
+    "set.data": "数据目录",
+    "set.data.hint": "记忆仓库存放的位置。改这一项不会搬动已有数据——要先自己复制目录。",
+    "set.listen": "监听地址",
+    "set.listen.hint": "127.0.0.1:1729 只有本机能连。要让别的机器连进来用 0.0.0.0:1729（先确认网络可信）。",
+    "set.endpoint": "节点名",
+    "set.endpoint.hint": "这台机器在同步日志里的名字。留空则用主机名。",
+    "set.index": "检索索引",
+    "set.index.hint": "关掉后 recall 与语义搜索不可用，write / read / ls / log 照常。只在纯备份节点上关。",
+    "set.indexasync": "后台建索引",
+    "set.indexasync.hint": "开：进程立刻可服务，索引在后面慢慢建。关：启动会一直等到建完。",
+    "set.wg": "联想词",
+    "set.wg.hint": "给 recall 结果加一行关联词。关掉不影响别的任何东西。",
+    "set.wgidf": "联想词门槛",
+    "set.wgidf.hint": "越大越严。2.2 会挡掉出现在超过约 12% 语料里的词（的、2026、endpoint）。",
+    "set.wgwarm": "启动时预计算",
+    "set.wgwarm.hint": "不预热的话，一次 recall 要问五六个词，每个 40~300ms。",
+    "set.embed": "嵌入服务",
+    "set.embed.none": "没找到。关键词搜索可用；语义搜索与联想词要等它出现。",
+    "set.embed.auto": "自动",
+    "set.embed.hint": "自动从本机探测，或来自配置文件。多条 provider 要在配置文件里改。",
+    "set.st.index": "索引",
+    "set.st.semantic": "语义",
+    "set.st.wordgraph": "联想",
     "shell.admin": "管理",
     "shell.tab.files": "文件",
     "shell.tab.admin": "权限与凭证",
@@ -660,6 +800,40 @@ var I18N_CATALOG = {
     "day.month": "{year} 年 {month} 月"
   },
   "zh-Hant": {
+    "shell.tab.settings": "設定",
+    "set.head": "狀態",
+    "set.editable": "設定",
+    "set.readonly": "不在這裡改",
+    "set.readonly.hint": "這些控制身分、權限與資料流向。它們手寫在設定檔裡——一條寫了一半的權限規則比沒有介面更糟。",
+    "set.readonly.none": "沒有需要展示的項。",
+    "set.save": "儲存",
+    "set.reload": "從磁碟重新讀取",
+    "set.nothing": "沒有改動。",
+    "set.saved": "已儲存。",
+    "set.saved.restart": "已寫入磁碟。重啟服務後生效。",
+    "set.data": "資料目錄",
+    "set.data.hint": "記憶倉庫存放的位置。改這一項不會搬動既有資料——要先自己複製目錄。",
+    "set.listen": "監聽位址",
+    "set.listen.hint": "127.0.0.1:1729 只有本機能連。要讓別的機器連進來用 0.0.0.0:1729（先確認網路可信）。",
+    "set.endpoint": "節點名",
+    "set.endpoint.hint": "這台機器在同步日誌裡的名字。留空則用主機名。",
+    "set.index": "檢索索引",
+    "set.index.hint": "關掉後 recall 與語意搜尋不可用，write / read / ls / log 照常。只在純備份節點上關。",
+    "set.indexasync": "背景建索引",
+    "set.indexasync.hint": "開：行程立刻可服務，索引在後面慢慢建。關：啟動會一直等到建完。",
+    "set.wg": "聯想詞",
+    "set.wg.hint": "給 recall 結果加一行關聯詞。關掉不影響其他任何東西。",
+    "set.wgidf": "聯想詞門檻",
+    "set.wgidf.hint": "越大越嚴。2.2 會擋掉出現在超過約 12% 語料裡的詞（的、2026、endpoint）。",
+    "set.wgwarm": "啟動時預計算",
+    "set.wgwarm.hint": "不預熱的話，一次 recall 要問五六個詞，每個 40~300ms。",
+    "set.embed": "嵌入服務",
+    "set.embed.none": "沒找到。關鍵詞搜尋可用；語意搜尋與聯想詞要等它出現。",
+    "set.embed.auto": "自動",
+    "set.embed.hint": "自動從本機探測，或來自設定檔。多條 provider 要在設定檔裡改。",
+    "set.st.index": "索引",
+    "set.st.semantic": "語意",
+    "set.st.wordgraph": "聯想",
     "shell.admin": "管理",
     "shell.tab.files": "檔案",
     "shell.tab.admin": "權限與憑證",
@@ -1080,11 +1254,241 @@ async function doLogout(){
 }
 
 function showTab(name){
-  for(const n of ["files","admin"]){
+  for(const n of ["files","settings","admin"]){
     $("page-"+n).classList.toggle("on", n === name);
     $("tab-"+n).classList.toggle("on", n === name);
   }
   if(name === "admin") loadAdmin();
+  if(name === "settings") loadSettings();
+}
+
+
+// -- settings -----------------------------------------------
+//
+// 设置页的取向：**能改的少，但每一项都改得对**。
+//
+// 这个页面上只出现「第一次用的人真的会想调」的几项。ACL、用户、
+// 项目、远端同步一律只读展示——它们手写更清楚，也更该进版本管理，
+// 放到网页上被误点掉的代价远大于省下的那点麻烦。
+
+let SETTINGS = null;
+
+// 表单描述：与后端 uiManagedScalarKeys 一一对应。
+//
+// 每项写清「改了会发生什么」，因为这一页最容易犯的错是
+// 用户以为改完立刻生效——而实际上磁盘上的配置要重启才读。
+const SET_FIELDS = [
+  { sec:"server", key:"dataDir",   type:"text",   i18n:"set.data",
+    hint:"set.data.hint" },
+  { sec:"server", key:"listen",    type:"text",   i18n:"set.listen",
+    hint:"set.listen.hint" },
+  { sec:"server", key:"endpoint",  type:"text",   i18n:"set.endpoint",
+    hint:"set.endpoint.hint" },
+  { sec:"index",  key:"indexEnabled", type:"bool", i18n:"set.index",
+    hint:"set.index.hint" },
+  { sec:"index",  key:"indexAsync",   type:"bool", i18n:"set.indexasync",
+    hint:"set.indexasync.hint" },
+  { sec:"wordgraph", key:"wordGraphEnabled", type:"bool", i18n:"set.wg",
+    hint:"set.wg.hint" },
+  { sec:"wordgraph", key:"wordGraphMinIDF", type:"num", i18n:"set.wgidf",
+    hint:"set.wgidf.hint" },
+  { sec:"wordgraph", key:"wordGraphWarm", type:"bool", i18n:"set.wgwarm",
+    hint:"set.wgwarm.hint" },
+];
+
+// 提交时用的字段名：只发用户真的动过的项。
+//
+// 这条是必须的：后端把「没发的字段」当成「没改」。如果每次都发全量，
+// 一个没渲染出来的开关就会被当成 false 写回去，用户会发现
+// 「我明明没动联想，保存一次它自己关了」。
+const SET_DIRTY = new Set();
+
+async function loadSettings(){
+  const box = $("set-form");
+  box.innerHTML = '<div class="set-loading">' + esc(t("shell.connecting")) + '</div>';
+  let r;
+  try{ r = await fetch("/ui/api/settings"); }
+  catch(e){ box.innerHTML = '<div class="set-err">' + esc(String(e)) + '</div>'; return; }
+  if(r.status === 401){ showGate("login"); return; }
+  if(!r.ok){ box.innerHTML = '<div class="set-err">' + esc(await r.text()) + '</div>'; return; }
+  SETTINGS = await r.json();
+  SET_DIRTY.clear();
+  renderSettings();
+}
+
+function renderSettings(){
+  const v = SETTINGS.editable || {};
+  const box = $("set-form");
+  box.innerHTML = "";
+  for(const f of SET_FIELDS){
+    const row = document.createElement("div");
+    row.className = "set-row";
+    const lab = document.createElement("label");
+    lab.className = "set-label";
+    lab.textContent = t(f.i18n);
+    const ctl = document.createElement("div");
+    ctl.className = "set-ctl";
+    let input;
+    if(f.type === "bool"){
+      input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = !!v[f.key];
+    }else if(f.type === "num"){
+      input = document.createElement("input");
+      input.type = "number";
+      input.step = "0.1";
+      input.value = v[f.key];
+    }else{
+      input = document.createElement("input");
+      input.type = "text";
+      input.value = v[f.key] == null ? "" : v[f.key];
+    }
+    input.id = "set-" + f.key;
+    input.oninput = input.onchange = () => {
+      SET_DIRTY.add(f.key);
+      $("set-msg").textContent = "";
+    };
+    ctl.appendChild(input);
+    if(f.hint){
+      const h = document.createElement("div");
+      h.className = "set-hint";
+      h.textContent = t(f.hint);
+      ctl.appendChild(h);
+    }
+    row.appendChild(lab);
+    row.appendChild(ctl);
+    box.appendChild(row);
+  }
+  renderProviders();
+  renderReadOnly();
+  renderStatus();
+}
+
+function renderProviders(){
+  const box = $("set-form");
+  const list = (SETTINGS.editable || {}).semanticProviders || [];
+  const row = document.createElement("div");
+  row.className = "set-row";
+  const lab = document.createElement("label");
+  lab.className = "set-label";
+  lab.textContent = t("set.embed");
+  const ctl = document.createElement("div");
+  ctl.className = "set-ctl";
+  if(list.length === 0){
+    const d = document.createElement("div");
+    d.className = "set-hint set-warn";
+    d.textContent = t("set.embed.none");
+    ctl.appendChild(d);
+  }else{
+    for(const p of list){
+      const d = document.createElement("div");
+      d.className = "set-provider";
+      const tag = p.source === "discovered" ? t("set.embed.auto")
+                : p.source === "env" ? "env" : "config";
+      d.innerHTML = '<span class="pv-tag">' + esc(tag) + '</span>'
+        + '<code>' + esc(p.label || "-") + '</code> '
+        + '<span class="pv-dim">' + esc(String(p.endpoint || "")) + '</span> '
+        + '<code>' + esc(p.model || "-") + '</code> '
+        + '<span class="pv-dim">' + (p.dim || 0) + 'd</span>';
+      ctl.appendChild(d);
+    }
+    const h = document.createElement("div");
+    h.className = "set-hint";
+    h.textContent = t("set.embed.hint");
+    ctl.appendChild(h);
+  }
+  row.appendChild(lab);
+  row.appendChild(ctl);
+  box.appendChild(row);
+}
+
+function renderStatus(){
+  const st = SETTINGS.status || {};
+  const box = $("set-status");
+  box.innerHTML = "";
+  const rows = [
+    ["set.st.index", st.index, SETTINGS.status && SETTINGS.status.docs],
+    ["set.st.semantic", st.semantic, SETTINGS.status && SETTINGS.status.vectors],
+    ["set.st.wordgraph", st.wordGraph, SETTINGS.status && SETTINGS.status.graphWords],
+  ];
+  for(const [label, line, count] of rows){
+    if(!line) continue;
+    const d = document.createElement("div");
+    d.className = "set-st set-st-" + line.state;
+    const dot = document.createElement("span");
+    dot.className = "st-dot";
+    const name = document.createElement("span");
+    name.className = "st-name";
+    name.textContent = t(label);
+    const detail = document.createElement("span");
+    detail.className = "st-detail";
+    detail.textContent = line.detail;
+    d.appendChild(dot); d.appendChild(name); d.appendChild(detail);
+    box.appendChild(d);
+  }
+}
+
+function renderReadOnly(){
+  const box = $("set-readonly");
+  const list = SETTINGS.readOnly || [];
+  box.innerHTML = "";
+  if(list.length === 0){
+    box.innerHTML = '<div class="set-hint">' + esc(t("set.readonly.none")) + '</div>';
+    return;
+  }
+  for(const it of list){
+    const d = document.createElement("div");
+    d.className = "set-ro";
+    d.innerHTML = '<div class="ro-head"><code>' + esc("[" + it.section + "] " + it.key)
+      + '</code> <span class="ro-val">' + esc(it.value) + '</span></div>'
+      + '<div class="set-hint">' + esc(it.why) + '</div>';
+    box.appendChild(d);
+  }
+}
+
+async function saveSettings(){
+  const body = {};
+  for(const f of SET_FIELDS){
+    if(!SET_DIRTY.has(f.key)) continue;
+    const el = $("set-" + f.key);
+    if(!el) continue;
+    if(f.type === "bool") body[f.key] = el.checked;
+    else if(f.type === "num") body[f.key] = Number(el.value);
+    else body[f.key] = el.value;
+  }
+  const msg = $("set-msg");
+  if(Object.keys(body).length === 0){
+    msg.textContent = t("set.nothing");
+    msg.className = "set-msg";
+    return;
+  }
+  msg.textContent = t("shell.connecting");
+  msg.className = "set-msg";
+  const r = await fetch("/ui/api/settings/save", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify(body),
+  });
+  const text = await r.text();
+  if(!r.ok){
+    msg.textContent = text;
+    msg.className = "set-msg set-msg-bad";
+    return;
+  }
+  let res = {};
+  try{ res = JSON.parse(text); }catch(e){}
+  // 改的是磁盘上的配置，运行中的实例不会自己去读它。
+  // 这句话必须说出来：不说的话，用户改完看到状态区没变会以为保存失败。
+  msg.textContent = (res.restartRequired ? t("set.saved.restart") : t("set.saved"))
+    + (res.changed && res.changed.length ? "  (" + res.changed.join(", ") + ")" : "");
+  msg.className = "set-msg set-msg-ok";
+  SET_DIRTY.clear();
+  await loadSettings();
+}
+
+async function reloadSettings(){
+  const r = await fetch("/ui/api/settings/reload", { method:"POST" });
+  if(!r.ok){ $("set-msg").textContent = await r.text(); return; }
+  await loadSettings();
 }
 
 // -- file browsing ------------------------------------------

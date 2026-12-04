@@ -473,10 +473,11 @@ func (s *Store) Close() error {
 // 不重定向的话这些热度永远对不上索引键。
 //
 // 数据去向（当时迁移脚本的记录）：
-//   record/review/thought/fact → main.record（事实性内容）
-//   me/chat/private/dev/zero/src/fact-weft → 已废弃或并入对应项目，
-//     这些分支上的读取记录对应的文件大多已不在，保留原键也无妨——
-//     Prune 会在下次重启时清掉索引里不存在的键。
+//
+//	record/review/thought/fact → main.record（事实性内容）
+//	me/chat/private/dev/zero/src/fact-weft → 已废弃或并入对应项目，
+//	  这些分支上的读取记录对应的文件大多已不在，保留原键也无妨——
+//	  Prune 会在下次重启时清掉索引里不存在的键。
 var legacyBranchRemap = map[string]string{
 	"record":  "main.record",
 	"review":  "main.record",

@@ -241,6 +241,9 @@ type Graph struct {
 	// 读者零锁。见 Warm 的注释：惰性算一个词要 40-300ms，
 	// 而 recall 一次要问五六个词，惰性算会把 recall 拖成慢查询。
 	warm atomic.Pointer[map[Token][]Neighbor]
+
+	// warming 报告预热是否正在进行（状态区用）。
+	warming atomic.Bool
 }
 
 // New 创建一个图。

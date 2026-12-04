@@ -334,7 +334,6 @@ func TestUploadPackFinalRoundAlwaysEmitsACKOrNAK(t *testing.T) {
 	}
 }
 
-
 // 短路：当 want 的每个 tip 都在 have 里时，服务端绝不去读对象。
 //
 // 为什么需要这一条（2026-11-24 实测）：已对齐时，两端历史完全一样，

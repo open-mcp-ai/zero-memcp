@@ -210,6 +210,12 @@ func (s *Server) handleUIAPI(w http.ResponseWriter, r *http.Request) {
 		s.uiSearch(w, r)
 	case "gc":
 		s.uiGC(w, r)
+	case "settings":
+		s.uiSettings(w, r)
+	case "settings/save":
+		s.uiSettingsSave(w, r)
+	case "settings/reload":
+		s.uiSettingsReload(w, r)
 	default:
 		http.Error(w, "unknown action", http.StatusNotFound)
 	}

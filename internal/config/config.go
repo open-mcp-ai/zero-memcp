@@ -489,7 +489,26 @@ func Default() File {
 		// 对一个刚拿到这个软件的人，「装了但搜不了」是最糟的第一印象：
 		// 他能写进去、能 ls、能 read，唯独 recall 永远没有命中，
 		// 而日志里那行 "index: disabled by configuration" 他看不到。
-		Index: IndexConfig{Enabled: true, Async: true},
+		Index: IndexConfig{
+			Enabled: true,
+			Async:   true,
+			WordGraph: WordGraphConfig{
+				// 联想层默认开：它是这个软件最容易被感知的增强功能，
+				// 而代价只是启动时后台建一张表。
+				Enabled: true,
+				// 阈值取实测最优值，见 internal/wordgraph 的包注释。
+				MinDF:         3,
+				MaxDF:         30000,
+				MinIDF:        2.2,
+				SemanticMinDF: 50,
+				TopK:          8,
+				CooccurTopK:   10,
+				SemanticTopK:  8,
+				SemanticDocs:  40,
+				CacheSize:     20000,
+				Warm:          true,
+			},
+		},
 	}
 }
 
@@ -890,43 +909,81 @@ func ParseFile(raw []byte) (*File, error) {
 			return nil, err
 		}
 	}
+	// [wordgraph] 从**默认值**出发，只覆盖真的写出来的键。
+	//
+	// 此前这里是「每个键都读一遍，没写就当零值」，于是只写
+	//
+	//     [wordgraph]
+	//     enabled = true
+	//
+	// 会把 semantic_min_df 等十几项全部清成 0，然后在装配时报
+	// "SemanticMinDF must be >= MinDF"——日志里一行，界面上显示
+	// 「未启用」，用户完全不知道自己做错了什么。实测这连我们
+	// 自己生成的那份起始配置都能打倒。
+	//
+	// 为什么不用「v != 0 才赋值」那个老套路：max_df = 0 是合法取值
+	// （表示不设上界），零值在这里是有意义的数据，不能当「没写」。
 	if sec, ok := doc.Sections["wordgraph"]; ok {
 		wg := &f.Index.WordGraph
-		if wg.Enabled, err = boolean(sec, "[wordgraph]", "enabled"); err != nil {
-			return nil, err
+		if hasKey(sec, "enabled") {
+			if wg.Enabled, err = boolean(sec, "[wordgraph]", "enabled"); err != nil {
+				return nil, err
+			}
 		}
-		if wg.MinDF, err = intAt(sec, "[wordgraph]", "min_df"); err != nil {
-			return nil, err
+		if hasKey(sec, "min_df") {
+			if wg.MinDF, err = intAt(sec, "[wordgraph]", "min_df"); err != nil {
+				return nil, err
+			}
 		}
-		if wg.MaxDF, err = intAt(sec, "[wordgraph]", "max_df"); err != nil {
-			return nil, err
+		if hasKey(sec, "max_df") {
+			if wg.MaxDF, err = intAt(sec, "[wordgraph]", "max_df"); err != nil {
+				return nil, err
+			}
 		}
-		if wg.MinIDF, err = floatAt(sec, "[wordgraph]", "min_idf"); err != nil {
-			return nil, err
+		if hasKey(sec, "min_idf") {
+			if wg.MinIDF, err = floatAt(sec, "[wordgraph]", "min_idf"); err != nil {
+				return nil, err
+			}
 		}
-		if wg.SemanticMinDF, err = intAt(sec, "[wordgraph]", "semantic_min_df"); err != nil {
-			return nil, err
+		if hasKey(sec, "semantic_min_df") {
+			if wg.SemanticMinDF, err = intAt(sec, "[wordgraph]", "semantic_min_df"); err != nil {
+				return nil, err
+			}
 		}
-		if wg.TopK, err = intAt(sec, "[wordgraph]", "top_k"); err != nil {
-			return nil, err
+		if hasKey(sec, "top_k") {
+			if wg.TopK, err = intAt(sec, "[wordgraph]", "top_k"); err != nil {
+				return nil, err
+			}
 		}
-		if wg.CooccurTopK, err = intAt(sec, "[wordgraph]", "cooccur_top_k"); err != nil {
-			return nil, err
+		if hasKey(sec, "cooccur_top_k") {
+			if wg.CooccurTopK, err = intAt(sec, "[wordgraph]", "cooccur_top_k"); err != nil {
+				return nil, err
+			}
 		}
-		if wg.SemanticTopK, err = intAt(sec, "[wordgraph]", "semantic_top_k"); err != nil {
-			return nil, err
+		if hasKey(sec, "semantic_top_k") {
+			if wg.SemanticTopK, err = intAt(sec, "[wordgraph]", "semantic_top_k"); err != nil {
+				return nil, err
+			}
 		}
-		if wg.SemanticDocs, err = intAt(sec, "[wordgraph]", "semantic_docs"); err != nil {
-			return nil, err
+		if hasKey(sec, "semantic_docs") {
+			if wg.SemanticDocs, err = intAt(sec, "[wordgraph]", "semantic_docs"); err != nil {
+				return nil, err
+			}
 		}
-		if wg.CacheSize, err = intAt(sec, "[wordgraph]", "cache_size"); err != nil {
-			return nil, err
+		if hasKey(sec, "cache_size") {
+			if wg.CacheSize, err = intAt(sec, "[wordgraph]", "cache_size"); err != nil {
+				return nil, err
+			}
 		}
-		if wg.Warm, err = boolean(sec, "[wordgraph]", "warm"); err != nil {
-			return nil, err
+		if hasKey(sec, "warm") {
+			if wg.Warm, err = boolean(sec, "[wordgraph]", "warm"); err != nil {
+				return nil, err
+			}
 		}
-		if wg.WarmWorkers, err = intAt(sec, "[wordgraph]", "warm_workers"); err != nil {
-			return nil, err
+		if hasKey(sec, "warm_workers") {
+			if wg.WarmWorkers, err = intAt(sec, "[wordgraph]", "warm_workers"); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if sec, ok := doc.Sections["erase"]; ok {
@@ -1498,6 +1555,15 @@ func integer(sec map[string]Value, section, key string) (int64, error) {
 // 标记，默认值就永远不生效——[index] 段里没写 async 时，后台建索引的
 // 默认被读成 false，启动时同步重建全量索引，端口几分钟不监听（实测
 // >120s 拿不到 /health）。
+// hasKey 报告某个键是否真的写在配置里。
+//
+// 它存在的理由：零值对有些键是合法数据（max_df = 0 表示不设上界），
+// 所以「读到 0」不等于「没写」。要区分这两件事只能问原文。
+func hasKey(sec map[string]Value, key string) bool {
+	_, ok := sec[key]
+	return ok
+}
+
 func booleanIfSet(sec map[string]Value, section, key string) (val, set bool, err error) {
 	if _, ok := sec[key]; !ok {
 		return false, false, nil

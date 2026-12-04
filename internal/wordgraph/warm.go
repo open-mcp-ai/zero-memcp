@@ -164,3 +164,21 @@ func (g *Graph) warmed(tok Token) ([]Neighbor, bool) {
 	nb, ok := (*p)[tok]
 	return nb, ok
 }
+
+// WarmedWords 返回预热表里的词数。0 表示还没预热或预热未完成。
+func (g *Graph) WarmedWords() int {
+	p := g.warm.Load()
+	if p == nil {
+		return 0
+	}
+	return len(*p)
+}
+
+// Warming 报告预热是否正在进行中。
+func (g *Graph) Warming() bool { return g.warming.Load() }
+
+// MarkWarming 由调用方在开始预热前调用，结束后清掉。
+//
+// 状态放在图上而不是服务端：预热是图自己的生命周期，
+// 而状态区读的是同一个对象。
+func (g *Graph) MarkWarming(v bool) { g.warming.Store(v) }

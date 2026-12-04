@@ -162,38 +162,55 @@ func writeAtomicNative(path string, perm os.FileMode, syncFile, syncDirectory bo
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		// 目标已存在且是只读时，Windows 的 MoveFileEx 直接报 Access is denied；
-		// POSIX 的 rename 只看目录权限，能盖过去——所以这条在 macOS/Linux 上
-		// 永远测不出来（本地全绿、CI windows 红）。
-		//
-		// 这不是理论情形：对象文件就是 0444，而**两个写者会同时写同一个对象**。
-		// repo.Write 只是把任务投进写者队列（异步落盘），所以
-		//   repo.Write(branch, p, body)   ← 异步写者稍后写 blob
-		//   repo.PutBlob(sha, body)       ← 同一个 blob，Stat 时还没出现
-		// 两者会撞在一起：Stat 说「没有」→ 我们写 → rename 时它已经在了。
-		// 实测 CI（windows）就是这么红的：
-		//   persist object: rename …\objects\f8\.tmp-… …\objects\f8\e0804eaa…: Access is denied.
-		//
-		// 处理：放开目标权限删掉再重试一次。替换掉只读目标本来就是这里的
-		// 意图（rename 的语义就是覆盖），所以这一步不改变语义，只是把
-		// Windows 上做不到的那一步补上。
-		if rmErr := removeReadOnly(path); rmErr == nil {
-			if retryErr := os.Rename(tmpName, path); retryErr == nil {
-				if syncDirectory {
-					return syncDir(dir)
-				}
-				return nil
-			} else {
-				return retryErr
-			}
-		}
+	if err := renameInto(tmpName, path); err != nil {
 		return err
 	}
 	if syncDirectory {
 		return syncDir(dir)
 	}
 	return nil
+}
+
+// renameAttempts 是 rename 的重试次数。
+//
+// Windows 上 MoveFileEx 有两种失败，Unix 的 rename 都没有：
+//
+//	目标只读       对象文件就是 0444，替换时报 Access is denied
+//	目标正被打开   读者 os.ReadFile 期间替换，同样 Access is denied
+//
+// 两者都不是永久失败：前者清掉 READONLY 属性就能进，后者在微秒级结束
+// （读者读完就关）。实测 CI（windows）两条都撞过：
+//
+//	persist object: rename …\objects\f8\.tmp-… …\objects\f8\e0804eaa…: Access is denied.
+//	Commit: update ref: rename …\refs\heads\.tmp-… …\refs\heads\main: Access is denied.
+//
+// 所以这是一个**有上界**的重试：每轮失败后清一次目标权限（不删——删掉
+// 旧文件再失败就把上一版内容弄丢了），退避 1ms 起。
+const renameAttempts = 6
+
+// renameInto 把 tmp 原子换到 path，按平台差异重试。
+func renameInto(tmp, path string) error {
+	var lastErr error
+	for i := 0; i < renameAttempts; i++ {
+		if err := os.Rename(tmp, path); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		// 清掉目标的 READONLY 属性：不删文件，旧内容仍然完整。
+		_ = os.Chmod(path, 0o666)
+		time.Sleep(time.Duration(i+1) * time.Millisecond)
+	}
+	// 最后的退路：确实换不进去（只读且清不掉权限）时，放开权限删掉再换。
+	// 这是原实现的行为，保留它只为了不把已有的平台行为改差。
+	if rmErr := removeReadOnly(path); rmErr == nil {
+		if retryErr := os.Rename(tmp, path); retryErr == nil {
+			return nil
+		} else {
+			return retryErr
+		}
+	}
+	return lastErr
 }
 
 // removeReadOnly 把目标文件放开权限后删掉。

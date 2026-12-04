@@ -26,7 +26,11 @@ func listenFree(t *testing.T) string {
 func writeMinimalConfig(t *testing.T, dir, dataDir string) string {
 	t.Helper()
 	path := filepath.Join(dir, "zero-memcp.toml")
-	body := "[server]\ndata = \"" + dataDir + "\"\nenforce_auth = false\n\n[[user]]\nname = \"zero\"\nroot = true\n"
+	// 路径要按 TOML 基本字符串转义：Windows 的 C:\Users\... 里那对反斜杠
+	// 在 TOML 里是转义符，不处理会得到
+	//   unsupported escape sequence \U
+	// （实测 CI windows）。ToSlash 一次解决：TOML 和 Windows API 都收 /。
+	body := "[server]\ndata = \"" + filepath.ToSlash(dataDir) + "\"\nenforce_auth = false\n\n[[user]]\nname = \"zero\"\nroot = true\n"
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}

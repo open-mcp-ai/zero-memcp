@@ -310,11 +310,19 @@ func (g *Graph) eligible(df int) bool {
 
 // neighborEligible 判断一个词够不够格当别人的邻居（闸 2，严格）。
 //
-// 在 eligible 之上再要求 idf 达标。这正是把「不是 / 什么 / 没有 /
-// 自己」这类虚词挡在外面的地方——它们出现在 20%+ 的文档里，
-// 跟谁都共现，作为联想词毫无信息量。
-func (g *Graph) neighborEligible(df int) bool {
-	if !g.eligible(df) {
+// 三道条件，缺一不可：
+//
+//	eligible(df)              不是长尾、不超成本上界
+//	eligibleWord(tok)         不是 id 碎片 / hash 片段 / 填充串（看词形）
+//	isFunctionWord(tok)       不是封闭类虚词（看词类）
+//	isCrossBoundaryBigram(tok) 不以单字虚词起头（看词形，见 filter.go）
+//	idf >= MinIDF             不是样板词（看分布）
+//
+// 前两轮修复把它们散在三个调用点：cooccurNeighbors 里连着调
+// neighborEligible 与 eligibleWord，semanticNeighbors 里又各调一遍，
+// 于是任何一处漏掉都会让两条边给出不同答案。收进这里之后只有一份。
+func (g *Graph) neighborEligible(tok Token, df int) bool {
+	if !g.eligible(df) || !eligibleWord(tok) || isFunctionWord(tok) || isCrossBoundaryBigram(tok) {
 		return false
 	}
 	if g.opts.MinIDF > 0 && g.idf(df) < g.opts.MinIDF {

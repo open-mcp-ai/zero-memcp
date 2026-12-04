@@ -146,31 +146,38 @@ func (g *Graph) cooccurNeighbors(tok Token) []Neighbor {
 	type acc struct {
 		weight float64
 		count  int
+		// df 是这个候选词自己的文档频次，只在判断「碎片」时用得上：
+		// 共现次数接近它自己的 df，说明它几乎只与查询词同篇出现。
+		df int
 		// last 记录这条记录最后一次被哪一篇更新过，用来代替
 		// 「每篇一个 seen 表」：同一篇里重复出现的词只需比一次整数。
 		// 三个 map（seen + idf + tally）压成一个，是这条热路径上
 		// 最值钱的一次优化——实测占掉整个查询的一大半。
 		last int32
 	}
-	// idf 备忘：同一个词会在不同篇里反复出现，而每次 DocFreq 是一次
+	// 候选词备忘：同一个词会在不同篇里反复出现，而每次 DocFreq 是一次
 	// sync.Map 查询 + 一次 math.Log1p。实测 df=2000 的词要问 59 万次，
 	// 不备忘就全花在这上面了。
 	//
 	// 用局部 map 而不是全局缓存：这张备忘的生命周期就是一次查询，
 	// 全局化会引入失效问题（写入后 df 变了），而局部表天然正确。
-	idfMemo := make(map[Token]float64, 1024)
-	idfOf := func(tk Token) (float64, bool) {
-		if v, ok := idfMemo[tk]; ok {
-			return v, v > 0
+	type cand struct {
+		idf float64
+		df  int
+	}
+	memo := make(map[Token]cand, 1024)
+	lookup := func(tk Token) (cand, bool) {
+		if v, ok := memo[tk]; ok {
+			return v, v.idf > 0
 		}
-		other := g.corp.DocFreq(tk)
-		if !g.neighborEligible(other) {
-			idfMemo[tk] = 0
-			return 0, false
+		dfw := g.corp.DocFreq(tk)
+		if !g.neighborEligible(tk, dfw) {
+			memo[tk] = cand{}
+			return cand{}, false
 		}
-		v := g.idf(other)
-		idfMemo[tk] = v
-		return v, v > 0
+		v := cand{idf: g.idf(dfw), df: dfw}
+		memo[tk] = v
+		return v, v.idf > 0
 	}
 	selfIDF := g.idf(df)
 
@@ -187,19 +194,16 @@ func (g *Graph) cooccurNeighbors(tok Token) []Neighbor {
 			if a != nil && a.last == gen {
 				continue
 			}
-			if !eligibleWord(tk) {
-				continue
-			}
-			w2, ok := idfOf(tk)
+			c, ok := lookup(tk)
 			if !ok {
 				continue
 			}
-			w := selfIDF * w2
+			w := selfIDF * c.idf
 			if w <= 0 {
 				continue
 			}
 			if a == nil {
-				a = &acc{}
+				a = &acc{df: c.df}
 				tally[tk] = a
 			}
 			a.last = gen
@@ -215,6 +219,12 @@ func (g *Graph) cooccurNeighbors(tok Token) []Neighbor {
 	}
 	all := make([]scored, 0, len(tally))
 	for tk, a := range tally {
+		// 闸 3：切分碎片。记忆体 → 记忆 + 忆体，而 忆体 的 df 只有 3、
+		// 这三篇全都含 记忆，于是它的 idf 高得离谱、共现占比还是 1.0——
+		// 前两道闸看着它完全合法，只有形态+统计联合起来才认得出它是碎片。
+		if isDependentMorpheme(tok, tk, a.count, a.df) {
+			continue
+		}
 		all = append(all, scored{tok: tk, w: a.weight, c: a.count})
 	}
 	sort.Slice(all, func(i, j int) bool {

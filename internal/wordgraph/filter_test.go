@@ -1,6 +1,7 @@
 package wordgraph
 
 import (
+	"fmt"
 	"strconv"
 	"testing"
 
@@ -67,15 +68,128 @@ func TestMinIDFFiltersBoilerplateKeepsBusiness(t *testing.T) {
 
 	// 闸 2（够不够格当邻居）才看 idf。
 	// 样板 df=100/100 → idf = log(1+1) = 0.69 < 1.5 → 不够格
-	if g.neighborEligible(100) {
+	if g.neighborEligible("样板", 100) {
 		t.Error("样板词（df=N）必须被 MinIDF 挡在邻居之外")
 	}
 	// df=30/100 → idf = log(1+3.33) = 1.47，略低于 1.5
-	if g.neighborEligible(30) {
+	if g.neighborEligible("业务", 30) {
 		t.Error("df=30/100 的 idf 约 1.47，低于 1.5，不够格当邻居")
 	}
 	// df=10/100 → idf = log(11) = 2.4 > 1.5 → 够格
-	if !g.neighborEligible(10) {
+	if !g.neighborEligible("真词", 10) {
 		t.Error("df=10/100 的 idf 约 2.4，应当够格当邻居")
+	}
+}
+
+// 切分碎片不能当邻居。
+//
+// 这是线上实测漏出来的形状（2026-12-04）：
+//
+//	[related to 记忆] 忆体 的记 记录 recall 我的 东西 注入
+//
+// 记忆体 被滑动切成 记忆 + 忆体，的记忆 切成 的记 + 记忆。
+// 碎片 df 小 → idf 高 → 加权后排在第一位（28405，比真邻居高一个数量级）。
+func TestDependentMorphemeIsNotANeighbor(t *testing.T) {
+	docs := map[string][]index.Token{}
+	// 三篇讲「记忆体」：真词 记忆 与碎片 忆体 在这些篇里同时出现。
+	for i := 0; i < 3; i++ {
+		docs[fmt.Sprintf("mem%d", i)] = []index.Token{"记忆", "忆体", "向量"}
+	}
+	// 另一批篇里 记忆 与 记录 真正同现（记录 自己也单独出现在别处）。
+	for i := 0; i < 3; i++ {
+		docs[fmt.Sprintf("rec%d", i)] = []index.Token{"记忆", "记录", "向量"}
+	}
+	for i := 0; i < 40; i++ {
+		docs[fmt.Sprintf("solo%d", i)] = []index.Token{"记录", "日志"}
+	}
+	c := newFakeCorpus(docs)
+	g, err := New(Options{
+		MinDF: 2, MaxDF: 0, MinIDF: 0, SemanticMinDF: 2,
+		TopK: 10, CooccurTopK: 10, SemanticDocs: 1,
+	}, c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nb := g.Neighbors("记忆")
+	var words []string
+	for _, n := range nb {
+		words = append(words, string(n.Word))
+	}
+	for _, n := range nb {
+		if n.Word == "忆体" {
+			t.Fatalf("忆体 是 记忆体 的切分碎片，不该出现在邻居里：%v", words)
+		}
+	}
+	found := false
+	for _, n := range nb {
+		if n.Word == "记录" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("记录 是真邻居（与 记忆 同现 3 次、自己另有 40 篇），不该被当成碎片滤掉：%v", words)
+	}
+}
+
+// 形态与统计必须同时满足，缺一个都会误杀。
+func TestDependentMorphemeNeedsBothShapeAndStats(t *testing.T) {
+	cases := []struct {
+		q, cand   Token
+		cooc, dfw int
+		want      bool
+		why       string
+	}{
+		{"记忆", "忆体", 3, 3, true, "共享「忆」且位置错开，共现占比 1.0"},
+		{"记忆", "的记", 4, 4, true, "共享「记」且位置错开，占比 1.0"},
+		{"记忆", "记录", 3, 40, false, "共享「记」但位置相同：不是同一次滑动"},
+		{"装鱼", "冒领", 7, 9, false, "没有共同汉字，占比 0.78 也不到阈值"},
+		{"rock64", "armbian", 5, 5, false, "占比 1.0 但都是真词：形态判据不放行"},
+		{"记忆", "向量", 9, 9, false, "占比 1.0 但毫不相干：不是相邻二元组"},
+		{"记忆", "忆录", 1, 200, false, "形态对但占比只有 0.005"},
+	}
+	for _, c := range cases {
+		if got := isDependentMorpheme(c.q, c.cand, c.cooc, c.dfw); got != c.want {
+			t.Errorf("isDependentMorpheme(%s,%s,%d,%d)=%v，要 %v（%s）",
+				c.q, c.cand, c.cooc, c.dfw, got, c.want, c.why)
+		}
+	}
+}
+
+// 封闭类虚词不能当邻居，但名词性词必须留着。
+func TestFunctionWordsAreNotNeighbors(t *testing.T) {
+	junk := []string{"这是", "那个", "因为", "我的", "可以", "必须", "已经", "没有", "什么", "the", "and"}
+	for _, w := range junk {
+		if !isFunctionWord(Token(w)) {
+			t.Errorf("%q 是封闭类虚词，必须被闸 3 挡住", w)
+		}
+	}
+	// 这张表刻意只收封闭类：名词性/动词性的词不进，
+	// 它们在别的语料里可能就是话题本身。
+	keep := []string{"东西", "时候", "同一", "需要", "规则", "记忆", "索引", "装鱼", "注入", "结论"}
+	for _, w := range keep {
+		if isFunctionWord(Token(w)) {
+			t.Errorf("%q 不是封闭类虚词，不该进表", w)
+		}
+	}
+}
+
+// 跨词边界的碎片：以单字虚词起头的中文二元组。
+//
+// 的记 是「他的记录」的切分产物，横跨「的」与「记录」两个词。
+// 它的共现占比只有 0.5（同时属于 的记忆 / 的记录），所以统计判据
+// 抓不住它——只有形状判得住。
+func TestCrossBoundaryBigram(t *testing.T) {
+	junk := []string{"的记", "了什", "是我", "在和", "也就"}
+	for _, w := range junk {
+		if !isCrossBoundaryBigram(Token(w)) {
+			t.Errorf("%q 以单字虚词起头，是跨词碎片", w)
+		}
+	}
+	// 真词不能误伤：这些字的组合在词首是常见词首字。
+	keep := []string{"不同", "有效", "会议", "能力", "要求", "对象", "过程", "记忆", "记录", "规则"}
+	for _, w := range keep {
+		if isCrossBoundaryBigram(Token(w)) {
+			t.Errorf("%q 是真词，不该被判成跨词碎片", w)
+		}
 	}
 }

@@ -2564,11 +2564,7 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 				empty["related"] = noHitRelated
 				var lines []string
 				for _, k := range relatedKeys(noHitRelated) {
-					parts := make([]string, 0, len(noHitRelated[k]))
-					for _, nb := range noHitRelated[k] {
-						parts = append(parts, fmt.Sprintf("%s(%.2f)", nb.Word, nb.Weight))
-					}
-					lines = append(lines, fmt.Sprintf("[related to %s] %s", k, strings.Join(parts, " ")))
+					lines = append(lines, fmt.Sprintf("[related to %s] %s", k, relatedLine(noHitRelated[k])))
 				}
 				text = text + "\n" + strings.Join(lines, "\n")
 			}
@@ -2660,11 +2656,7 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			// 共现权重无上界（idf 加权和），语义权重是 0..1 的归一化分，
 			// 所以两者都保留两位小数，让读者自己看量级。
 			for _, k := range relatedKeys(related) {
-				parts := make([]string, 0, len(related[k]))
-				for _, nb := range related[k] {
-					parts = append(parts, fmt.Sprintf("%s(%.2f)", nb.Word, nb.Weight))
-				}
-				sb.WriteString(fmt.Sprintf("[related to %s] %s\n", k, strings.Join(parts, " ")))
+				sb.WriteString(fmt.Sprintf("[related to %s] %s\n", k, relatedLine(related[k])))
 			}
 		}
 		if wantJSON {

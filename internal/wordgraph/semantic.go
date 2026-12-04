@@ -75,10 +75,21 @@ func (g *Graph) semanticNeighbors(tok Token) []Neighbor {
 			}
 			seen[tk] = true
 			odf := g.corp.DocFreq(tk)
-			if !g.neighborEligible(odf) {
+			// 候选也要过 SemanticMinDF，不只是查询词。
+			//
+			// 注释里写的是「参与语义连边的最小文档频次」，而早先它只作用
+			// 在查询词上，候选只要 df >= MinDF 就行。后果实测（80487 篇）：
+			//
+			//	[related to 记忆] ~turn ~wake ~additions ~已有
+			//	[related to 索引] ~dstdir ~unarchive ~existent ~色挡
+			//
+			// 这些低 df 的代码标识符 idf 极高，在「相似度 × idf」里
+			// 压过了真正有代表性的词。几十篇算出来的词向量就是那几十篇
+			// 的平均，本来也没有代表性。
+			if odf < g.opts.SemanticMinDF {
 				continue
 			}
-			if !eligibleWord(tk) {
+			if !g.neighborEligible(tk, odf) {
 				continue
 			}
 			w := float64(h.cos) * g.idf(odf)

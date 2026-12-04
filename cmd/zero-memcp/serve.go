@@ -73,37 +73,42 @@ func runServe(args []string) int {
 
 	branch := *defBranch
 
-	// 第一次启动：写出一份带注释的配置文件，然后照它启动。
+	// 没有配置文件 = 第一次启动，进引导模式。
 	//
-	// 这样「零配置可用」与「有一份文件可改」同时成立——
-	// 而后者很重要：用户想调什么时，注释就在他改的那一行旁边，
-	// 不必去翻文档。此前这条路径完全没有配置文件，于是
-	// `serve -data X` 起来的是「能写不能搜」的实例，而看不出为什么。
+	// 服务端硬性要求至少一个 [[user]]，而这时一个都没有。不放松那条
+	// 校验（没有用户的实例会静默拒绝一切，理由藏在权限代码里），
+	// 而是先起在「只能打开初始化页面」的模式：人在页面上填用户名、
+	// 口令、第一个记忆仓库，才第一次写出配置文件。
+	//
+	// 配置文件路径在这里就要定下来：引导完成时会写到这个位置。
 	if cfgPth == "" && data != "" {
 		cfgPth = filepath.Join(data, "zero-memcp.toml")
-		if _, statErr := os.Stat(cfgPth); os.IsNotExist(statErr) {
-			if err := os.MkdirAll(data, 0o700); err == nil {
-				if werr := os.WriteFile(cfgPth, config.RenderDefault(""), 0o600); werr == nil {
-					fmt.Fprintf(os.Stderr, "zero-memcp: wrote a starter config to %s\n", cfgPth)
-				} else {
-					cfgPth = "" // 写不出来就退回无配置，不能因此起不来
-				}
-			} else {
-				cfgPth = ""
-			}
+		if _, statErr := os.Stat(cfgPth); statErr == nil {
+			// 文件已存在就不是第一次启动（可能上次引导写过）。
+			// 这时按常规加载；加载失败会由 New 报出清晰错误。
 		}
+	}
+	setupOnly := cfgPth != "" && !fileExists(cfgPth)
+
+	// 引导模式下的默认分支必须与将来写出的配置一致。
+	//
+	// 这里写死 "main" 而不是交给内置默认（那是历史遗留的 "zero"）：
+	// 引导生成的配置里写着 default_branch = "main"，而服务在引导完成前
+	// 就已经用它决定address 前缀。两边不一致时，用户填完表写下的
+	// 第一条记忆会落到另一条分支上。
+	setupBranch := ""
+	if setupOnly {
+		setupBranch = "main"
 	}
 
 	cfg := server.Config{
 		DataDir:       data,
+		SetupOnly:     setupOnly,
 		ConfigFile:    cfgPth,
 		DefaultBranch: branch,
+		SetupBranch:   setupBranch,
 		Endpoint:      *endpoint,
 		WeightsDir:    wDir,
-		// 命令行起的实例一律开自动发现。这是「零配置可用」的最后一块：
-		// 用户显式给了 [[semantic.provider]] 时它不会跑（显式配置优先），
-		// 没给时正是最需要它的时候。
-		SemanticAutoDiscover: true,
 	}
 	cfg.Semantic.LibPath = expandHome(*embedLib)
 	cfg.Semantic.ModelPath = expandHome(*embedModel)
@@ -201,4 +206,13 @@ func splitList(s string) []string {
 // 两处规则一旦分叉，就会出现「命令行能用、配置里建出名字叫 ~ 的目录」。
 func expandHome(p string) string {
 	return config.ExpandHome(p)
+}
+
+// fileExists 报告路径是否存在（不区分文件/目录）。
+func fileExists(path string) bool {
+	if path == "" {
+		return false
+	}
+	_, err := os.Stat(path)
+	return err == nil
 }

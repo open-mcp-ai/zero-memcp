@@ -1025,29 +1025,7 @@ func (s *Server) semanticChainConfig() embed.ChainConfig {
 		})
 	}
 
-	// 3. 自动发现（链还是空的时候）
-	//
-	// 这一条是「零配置可用」的关键：拿到软件的人第一次 `serve`
-	// 时没有任何配置，机器上却很可能已经装了 Ollama。探一下本机
-	// 常见端口，找到就直接用——他不必知道「嵌入模型」是什么。
-	//
-	// 只在链为空时探：显式配置永远优先，探测不覆盖人的决定。
-	//
-	// 还必须过 SemanticAutoDiscover 这道开关。它默认**关**——
-	// 直接构造 server.Config 的调用方（库用户、测试）拿到的实例
-	// 不该在 New() 里偷偷去连本机的 11434。命令行 serve 与
-	// 配置文件驱动的实例会打开它（见 serve.go 与 New）。
-	//
-	// 这个区分不是洁癖：实测它挡住了一个真故障——测试注入 mock
-	// 嵌入器之后，New() 里那次探测已经先连上了真 Ollama，
-	// 「推理次数应为 4」变成 1，而那意味着测试测的不是它以为的东西。
-	if len(providers) == 0 && s.cfg.SemanticAutoDiscover {
-		if d := s.discoverEmbedder(); d != nil {
-			providers = append(providers, d.ProviderConfig())
-		}
-	}
-
-	// 4. 旧单后端兼容（如果链还是空的）
+	// 3. 旧单后端兼容（如果链还是空的）
 	if len(providers) == 0 {
 		lib := sc.LibPath
 		if envLib := os.Getenv("ZERO_MEMCP_ORT_LIB"); envLib != "" {
@@ -1367,37 +1345,4 @@ func (s *Server) semanticRouteLabel() string {
 		return emb.Name()
 	}
 	return "unknown"
-}
-
-// discoverEmbedder 返回自动发现的嵌入后端，没找到返回 nil。
-//
-// 结果**缓存**：semanticChainConfig 被维护协程周期性调用
-// （嵌入服务掉线后要重试 OpenChain），每次都探一遍会让
-// 「服务掉线」变成「每 30 秒扫五个端口」。
-//
-// 但缓存不能永久：用户可能在我们探测之后才启动 Ollama。
-// 所以缓存只保留 found（找到了就固定用它——换后端会让已算好的
-// 向量全部作废，那是比「晚几秒发现」贵得多的代价）；
-// 没找到时不缓存，下次重试再探。
-func (s *Server) discoverEmbedder() *embed.Discovered {
-	if v := s.discoveredEmb.Load(); v != nil {
-		return v
-	}
-	d, err := embed.Discover(0)
-	if err != nil {
-		s.logf("semantic: embedder discovery failed: %v", err)
-		return nil
-	}
-	if d == nil {
-		// 没找到不是错误：本机什么都没装是完全正常的状态。
-		// 这里只说一次，避免每次维护重试都刷一行。
-		if s.discoveryMissed.CompareAndSwap(false, true) {
-			s.logf("semantic: no local embedding service found on 11434/1234/8080/8000/3000 — " +
-				"keyword search works; semantic search and word association stay off until one appears")
-		}
-		return nil
-	}
-	s.discoveredEmb.Store(d)
-	s.logf("semantic: discovered local embedder: %s", d)
-	return d
 }

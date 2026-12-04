@@ -54,22 +54,6 @@ const recallMinCoverage = 0.5
 
 // Config 启动配置。
 type Config struct {
-	// SemanticAutoDiscover 让启动时探测本机常见的嵌入服务
-	// （Ollama / LM Studio / LocalAI / vLLM 的默认端口），找到就用。
-	//
-	// 这是「零配置可用」的关键一环：拿到软件的人第一次 serve 时
-	// 没有任何配置，机器上却很可能已经装了 Ollama。
-	//
-	// 默认**关**，而且**只有 cmd/zero-memcp/serve.go 打开它**。
-	//
-	// 为什么不让「有配置文件」自动打开：实测那样会让每一个用配置文件
-	// 构造出来的测试实例都去连开发机上的 Ollama。症状是
-	// TestEmptyRoleDeniesEverything / TestRoleViaHTTPHeaderMatchesMCPField
-	// 这类时序敏感的用例在全量跑时失败、单独跑却通过——而且换个
-	// 没装 Ollama 的机器就又不失败，是最难查的那种不稳定。
-	//
-	// 真实的部署都走 serve 命令，所以这个门控不会漏掉任何用户路径。
-	SemanticAutoDiscover bool
 
 	// DataDir 是数据根。<data>/system/ 放密钥与吊销名单，
 	// <data>/repos/<name>.git 放裸仓库。
@@ -114,6 +98,26 @@ type Config struct {
 
 	// Endpoint 本端点标识，例如 local / blackbox。
 	Endpoint string
+
+	// SetupOnly 让实例以「只能打开初始化页面」的模式启动。
+	//
+	// 由 serve 命令在**没有配置文件**时设置。这时实例还没有任何用户，
+	// 而 config.Validate 硬性要求至少一个（否则没人能持有凭证）——
+	// 这条校验不该放松：放松了，一个没有用户的实例会静默地拒绝一切，
+	// 而拒绝的理由藏在权限代码里。
+	//
+	// 所以缺的不是「放宽校验」，是**补一个引导流程**：服务起在
+	// 初始化模式，人在页面上填用户名、口令、第一个仓库，这时才第一次
+	// 写出配置文件，之后照常启动数据面。
+	SetupOnly bool
+
+	// SetupBranch 是引导模式下的默认分支名。
+	//
+	// 只在这个实例还没有配置文件时用得上：它必须与引导完成后写出的
+	// 配置里的 default_branch 一致，否则用户填完表写下的第一条记忆
+	// 会落到另一条分支上（而他在地址里看到的 branch 是服务端算的，
+	// 所以这种错连提示都没有）。
+	SetupBranch string
 
 	// WeightsDir 阅读频次状态的目录。按项目分片存放
 	// （<dir>/BlackEggAI/zero.json 等），不再是一个大文件。
@@ -163,10 +167,10 @@ type Server struct {
 	// 读者一次 Load 就拿到完整的一份，不会读到半个新旧混合体。
 	cfgFilePtr atomic.Pointer[config.File]
 
-	// discoveredEmb 缓存自动发现的嵌入后端。见 discoverEmbedder。
-	discoveredEmb atomic.Pointer[embed.Discovered]
-	// discoveryMissed 保证「本机没有嵌入服务」只记一次日志。
-	discoveryMissed atomic.Bool
+	// setupOnly 表示实例还在初始化模式（没有配置文件、没有用户）。
+	setupOnly atomic.Bool
+	// dataStarted 保证数据面只启动一次（引导完成后要再启动一次）。
+	dataStarted atomic.Bool
 
 	// wordGraph 是词关联图（联想层）。nil 表示未启用。
 	//
@@ -313,6 +317,7 @@ type Server struct {
 	// 为什么是单一默认值而不是每用户一份：多用户只表示「哪些人能用
 	// 哪些仓库」，不表示「每个人有自己的分支」。一台机器上跑的记忆
 	// 就是一份，分支名是它的版本线，不是它的身份。
+	//
 	defaultBranch string
 
 	// weights 记录哪些块真的被读过。只统计 read，不统计 recall——
@@ -461,7 +466,24 @@ func New(cfg Config) (*Server, error) {
 	// 优先读它，没有才 fallback 到 flag 和硬编码默认值。
 	var cfgFile *config.File
 	var lookup *config.Lookup
-	if cfg.ConfigFile != "" {
+	if cfg.ConfigFile != "" && cfg.SetupOnly {
+		// 引导模式：配置文件还不存在。不能走 config.Load——它会因为
+		// 「至少一个 [[user]]」而失败，而缺用户正是要补的那一步。
+		//
+		// 用一份纯默认值顶上：索引开、无用户、无项目。数据面整个不启动
+		// （见下面的 setupOnly 分支），所以这份占位配置不会被用到——
+		// 但有**一个**值会被用到，而且必须是对的：default_branch。
+		//
+		// 它决定第一批记忆写进哪条版本线。占位值拿错（内置默认是
+		// 历史遗留的 "zero"），引导之后写的第一条记忆就落在一条
+		// 永远读不到的分支上——而用户是刚填完表、正要开始用的那个人。
+		d := config.Default()
+		d.Server.DefaultBranch = cfg.SetupBranch
+		if d.Server.DefaultBranch == "" {
+			d.Server.DefaultBranch = "main"
+		}
+		cfgFile = &d
+	} else if cfg.ConfigFile != "" {
 		var err error
 		cfgFile, err = config.Load(cfg.ConfigFile)
 		if err != nil {
@@ -572,17 +594,21 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:           cfg,
-		dataDir:       cfg.DataDir,
-		weights:       w,
-		projects:      NewProjectStore(cfg.DataDir),
-		tokens:        tokens,
-		rev:           rev,
+		cfg:      cfg,
+		dataDir:  cfg.DataDir,
+		weights:  w,
+		projects: NewProjectStore(cfg.DataDir),
+		tokens:   tokens,
+		rev:      rev,
+		// 默认分支。引导模式下这里拿到的是占位配置的值——
+		// 那是**将来会写出**的分支名（见 serve.go），不是随便填的：
+		// 写偏了，第一批记忆就会落在一条永远读不到的分支上。
 		defaultBranch: branch,
-		passwords:     pwStore,
-		grants:        auth.NewGrantStore(cfg.DataDir),
-		uiLimiter:     newUILoginLimiter(),
-		lock:          startupLock,
+
+		passwords: pwStore,
+		grants:    auth.NewGrantStore(cfg.DataDir),
+		uiLimiter: newUILoginLimiter(),
+		lock:      startupLock,
 
 		listens:     FromConfig(listenBlocks(cfgFile)),
 		fanouts:     newFanoutHub(),
@@ -659,6 +685,7 @@ func New(cfg Config) (*Server, error) {
 		}
 	}
 	// 会话表：改口令时清空全部会话，所以它必须能看到口令状态。
+	s.setupOnly.Store(cfg.SetupOnly)
 	s.indexEnabled = cfg.IndexEnabled
 	s.sessions = auth.NewSessionStore(12*time.Hour, s.passwords.MustChange)
 
@@ -666,6 +693,36 @@ func New(cfg Config) (*Server, error) {
 		rems := cfgFile.Remotes
 		s.remotes.Store(&rems)
 		s.indexEnabled = s.indexEnabled || cfgFile.Index.Enabled
+	}
+	if s.setupOnly.Load() {
+		// 引导模式下不建索引，但**必须**挂一个空的不可变快照：
+		// 页面已经能接受请求了（要显示引导表单），而并发读
+		// idxNow().Docs() 在 nil 上会直接段错误。
+		// 冷备路径早就有这一行，引导模式是新加的分支，漏了它。
+		s.treesPtr.Store(&treeSet{trees: nil, idx: index.New()})
+	} else {
+		s.startDataPlane()
+	}
+
+	startupOK = true
+	return s, nil
+}
+
+// startDataPlane 启动数据面：建索引、预热缓存、装配语义与联想、初始化口令。
+//
+// # 为什么抽成方法
+//
+// 它需要被调用两次：一次在 New 里（有配置的常规启动），一次在
+// 初始化引导完成之后（那时才第一次有配置文件与用户）。
+// 抽出来之前这段逻辑内联在 New 里，引导路径只能复制一遍——
+// 而复制之后两条路径的行为迟早会分叉，分叉的表现是
+// 「引导出来的实例能写不能搜」这类极难查的差异。
+//
+// 幂等：dataStarted 保证只跑一次。引导页可能在浏览器里被点两次
+// 「完成」，第二次不该再起一套后台协程。
+func (s *Server) startDataPlane() {
+	if !s.dataStarted.CompareAndSwap(false, true) {
+		return
 	}
 	if s.indexEnabled {
 		// 后台构建：[index] async（默认开启，配置驱动的实例）。
@@ -702,7 +759,16 @@ func New(cfg Config) (*Server, error) {
 		} else {
 			startupStage("building initial index (reading every branch of every project)")
 			if err := s.Reload(); err != nil {
-				return nil, fmt.Errorf("build initial index: %w", err)
+				// 后台/引导路径上不能返回错误（New 已经成功了）。
+				// 记进进度状态：status 会显示 failed 与原因，
+				// 而服务保持可用——读写在 Git 上，不依赖倒排表。
+				p := s.indexProgressNow()
+				p.Phase = "failed"
+				p.Err = err.Error()
+				p.FinishedAt = time.Now()
+				s.setIndexProgress(p)
+				s.logf("initial index build failed: %v", err)
+				return
 			}
 			startupStage("initial index ready")
 		}
@@ -742,12 +808,14 @@ func New(cfg Config) (*Server, error) {
 
 	if s.UIRoutesEnabled() {
 		if plain, created, berr := s.passwords.Bootstrap(os.Getenv("ZERO_MEMCP_UI_PASS")); berr != nil {
-			return nil, fmt.Errorf("initialize WebUI password: %w", berr)
+			s.logf("initialize WebUI password: %v", berr)
+			return
 		} else if created {
 			s.cfg.UIBootstrapPassword = plain
 		}
 		if !s.passwords.Exists() {
-			return nil, errors.New("WebUI is enabled but its password could not be initialized")
+			s.logf("WebUI is enabled but its password could not be initialized")
+			return
 		}
 	}
 
@@ -759,8 +827,6 @@ func New(cfg Config) (*Server, error) {
 	s.semantic.workerWG.Add(1)
 	go s.runLiveIndexer()
 
-	startupOK = true
-	return s, nil
 }
 
 // Reload 读出所有裸仓库的当前分支并重建倒排索引。

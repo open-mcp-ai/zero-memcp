@@ -247,7 +247,9 @@ func TestSettingsRejectsInvalidResult(t *testing.T) {
 func TestSettingsAppendsMissingSection(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "zero-memcp.toml")
-	os.WriteFile(path, []byte("[server]\ndata = \"/tmp/x\"\n"), 0o600)
+	// 基底必须是一份合法配置：[user] 是硬要求（没有用户就没人能持有凭证），
+	// 这条测试要验的是「分节不存在时追加」，不是「残缺配置能不能存」。
+	os.WriteFile(path, []byte("[server]\ndata = \"/tmp/x\"\n\n[[user]]\nname = \"me\"\nroot = true\n"), 0o600)
 	if _, err := applySettingsEdits(path, map[string]map[string]string{
 		"wordgraph": {"enabled": "true"},
 	}); err != nil {

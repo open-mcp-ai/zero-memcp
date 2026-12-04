@@ -14,6 +14,7 @@ import (
 
 // uiMux 把管理面路由挂到给定 mux 上。
 func (s *Server) uiMux(mux *http.ServeMux) {
+	mux.HandleFunc("/ui/setup", s.handleSetup)
 	mux.HandleFunc("/ui/login", s.handleUILogin)
 	mux.HandleFunc("/ui/logout", s.handleUILogout)
 	mux.HandleFunc("/ui/password", s.handleUIPassword)

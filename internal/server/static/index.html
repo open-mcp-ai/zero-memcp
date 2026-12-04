@@ -178,6 +178,19 @@
 .set-loading,.set-err{padding:13px;font-size:12.5px;color:var(--muted)}
 .set-err{color:#f85149}
 
+/* 初始化引导的表单。比登录框宽：它有三格加一段说明。 */
+.gate-setup{display:flex;flex-direction:column;gap:9px}
+.gate-setup input{background:var(--bg);border:1px solid var(--border);color:#fff;
+  padding:7px 10px;border-radius:4px;font-size:12.5px;width:100%}
+.gate-setup input:focus{outline:none;border-color:var(--accent)}
+.gate-setup button{background:var(--accent);border:none;color:#fff;padding:8px 12px;
+  border-radius:4px;font-size:13px;cursor:pointer;font-weight:600}
+.gate-setup button:disabled{opacity:.6;cursor:default}
+.gate-more summary{font-size:12px;color:var(--muted);cursor:pointer;padding:2px 0}
+.gate-more[open] summary{margin-bottom:8px}
+.gate-more{display:flex;flex-direction:column;gap:8px}
+.gate-setup code{color:var(--accent);font-size:11.5px;word-break:break-all}
+
 </style>
 </head>
 <body>
@@ -192,6 +205,26 @@
     <div id="gate-login">
       <input type="password" id="pw" placeholder="Admin password" data-i18n-placeholder="gate.pw.ph" autocomplete="current-password">
       <button id="pw-btn" onclick="doLogin()" data-i18n="gate.signin">Sign in</button>
+    </div>
+    <div id="gate-setup" class="gate-setup" style="display:none">
+      <input type="password" id="su-pass" placeholder="Password (at least 8 characters)" data-i18n-placeholder="setup.pass.ph" autocomplete="new-password">
+      <p class="gate-hint"><span data-i18n="setup.who.lead">It will run as</span> <b id="su-who"></b><span data-i18n="setup.who.mid">, with memories in</span> <b id="su-where"></b><span data-i18n="setup.who.tail">. Both can be changed later in Settings.</span></p>
+      <details class="gate-more">
+        <summary data-i18n="setup.more">Advanced</summary>
+        <input type="text" id="su-user" placeholder="Name" data-i18n-placeholder="setup.user.ph" autocomplete="off">
+        <input type="text" id="su-project" placeholder="Memory repository" data-i18n-placeholder="setup.project.ph" autocomplete="off">
+        <input type="text" id="su-data" placeholder="Data directory" data-i18n-placeholder="setup.data.ph" autocomplete="off">
+        <input type="text" id="su-listen" placeholder="Listen address" data-i18n-placeholder="setup.listen.ph" autocomplete="off">
+        <p class="gate-hint" id="su-path-row" style="display:none">
+          <span data-i18n="setup.path">Config file</span>: <code id="su-path"></code>
+        </p>
+      </details>
+      <button id="setup-go" onclick="doSetup()" data-i18n="setup.go">Create and start</button>
+      <p id="setup-err" class="gate-err"></p>
+    </div>
+    <div id="setup-done" style="display:none">
+      <p class="gate-hint" data-i18n="setup.done">Done. The search index is being built in the background — reload this page in a moment.</p>
+      <button onclick="location.reload()" data-i18n="setup.reload">Reload</button>
     </div>
     <div id="gate-change" style="display:none">
       <input type="password" id="pw-old" placeholder="Current password" data-i18n-placeholder="gate.old.ph" autocomplete="current-password">
@@ -394,6 +427,26 @@
 /* i18n-catalog:start */
 var I18N_CATALOG = {
   "en": {
+    "setup.who.lead": "It will run as",
+    "setup.who.mid": ", with memories in ",
+    "setup.who.tail": ". Both can be changed later in Settings.",
+    "setup.hint": "Nothing is configured yet. Choose a password and the service starts.",
+    "setup.user.ph": "Name",
+    "setup.project.ph": "Memory repository",
+    "setup.title": "First run",
+    "setup.hint": "Nothing is configured yet. Choose a password and the service starts.",
+    "setup.user.ph": "Your name",
+    "setup.pass.ph": "Password (at least 8 characters)",
+    "setup.project.ph": "Memory repository, e.g. record",
+    "setup.project.hint": "A repository holds your memories. Its folders are the layers you read and write — add more later, or keep just one.",
+    "setup.more": "Advanced",
+    "setup.data.ph": "Data directory",
+    "setup.listen.ph": "Listen address",
+    "setup.path": "Config file",
+    "setup.go": "Create and start",
+    "setup.done": "Done. The search index is being built in the background — reload this page in a moment.",
+    "setup.reload": "Reload",
+    "setup.need.pass": "The password needs at least 8 characters.",
     "shell.tab.settings": "Settings",
     "set.head": "Status",
     "set.editable": "Settings",
@@ -597,6 +650,26 @@ var I18N_CATALOG = {
     "day.month": "{month}/{year}"
   },
   "zh-Hans": {
+    "setup.who.lead": "将以",
+    "setup.who.mid": " 的身份运行，记忆存在 ",
+    "setup.who.tail": "。这两项之后可以在设置页改。",
+    "setup.hint": "还没有任何配置。设一个口令，服务就能用了。",
+    "setup.user.ph": "名字",
+    "setup.project.ph": "记忆仓库名",
+    "setup.title": "第一次启动",
+    "setup.hint": "还没有任何配置。设一个口令，服务就能用了。",
+    "setup.user.ph": "你的名字",
+    "setup.pass.ph": "口令（至少 8 位）",
+    "setup.project.ph": "记忆仓库名，例如 record",
+    "setup.project.hint": "仓库用来存记忆，它里面的文件夹就是层——读写都按层走。以后可以加更多层，也可以只留一个。",
+    "setup.more": "高级",
+    "setup.data.ph": "数据目录",
+    "setup.listen.ph": "监听地址",
+    "setup.path": "配置文件",
+    "setup.go": "创建并启动",
+    "setup.done": "完成了。索引正在后台建，稍等一会儿刷新这一页。",
+    "setup.reload": "刷新",
+    "setup.need.pass": "口令至少要 8 位。",
     "shell.tab.settings": "设置",
     "set.head": "状态",
     "set.editable": "设置",
@@ -800,6 +873,26 @@ var I18N_CATALOG = {
     "day.month": "{year} 年 {month} 月"
   },
   "zh-Hant": {
+    "setup.who.lead": "將以",
+    "setup.who.mid": " 的身分執行，記憶存在 ",
+    "setup.who.tail": "。這兩項之後可以在設定頁改。",
+    "setup.hint": "還沒有任何設定。設一個口令，服務就能用了。",
+    "setup.user.ph": "名字",
+    "setup.project.ph": "記憶倉庫名",
+    "setup.title": "第一次啟動",
+    "setup.hint": "還沒有任何設定。設一個口令，服務就能用了。",
+    "setup.user.ph": "你的名字",
+    "setup.pass.ph": "口令（至少 8 位）",
+    "setup.project.ph": "記憶倉庫名，例如 record",
+    "setup.project.hint": "倉庫用來存記憶，它裡面的資料夾就是層——讀寫都按層走。以後可以加更多層，也可以只留一個。",
+    "setup.more": "進階",
+    "setup.data.ph": "資料目錄",
+    "setup.listen.ph": "監聽位址",
+    "setup.path": "設定檔",
+    "setup.go": "建立並啟動",
+    "setup.done": "完成了。索引正在背景建，稍等一會兒重新整理這一頁。",
+    "setup.reload": "重新整理",
+    "setup.need.pass": "口令至少要 8 位。",
     "shell.tab.settings": "設定",
     "set.head": "狀態",
     "set.editable": "設定",
@@ -1198,7 +1291,16 @@ function showErr(msg){ $("gate-err").textContent = msg || ""; }
 function showGate(mode){
   $("gate").style.display = "flex";
   authed = false;
-  const login = $("gate-login"), change = $("gate-change");
+  const login = $("gate-login"), change = $("gate-change"), setup = $("gate-setup");
+  if(mode === "setup"){
+    $("gate-title").textContent = t("setup.title");
+    $("gate-hint").textContent = t("setup.hint");
+    login.style.display = "none"; change.style.display = "none";
+    setup.style.display = "flex";
+    $("setup-done").style.display = "none";
+    return;
+  }
+  setup.style.display = "none";
   if(mode === "change"){
     $("gate-title").textContent = t("gate.change.title");
     $("gate-hint").textContent = t("gate.change.hint");
@@ -1262,6 +1364,66 @@ function showTab(name){
   if(name === "settings") loadSettings();
 }
 
+
+
+// -- 初始化引导 ---------------------------------------------
+//
+// 三格：你是谁、口令、第一个记忆仓库。
+//
+// 为什么只有三格：引导页上每一格都是「不填就走不下去」的负担。
+// 数据目录、监听地址、索引开关、联想阈值全都有正确答案可推断，
+// 或者可以晚点再说——它们在设置页里改，而它们不影响「能不能用」。
+
+function renderSetup(st){
+  // 用户名与仓库名不由表单收集，但必须**显示出来**——
+  // 它们会出现在每条记忆地址的前缀里，用户看不到就会以为是随手编的。
+  //
+  // 只填文字、不重建节点：早先这里是 innerHTML 拼整句，结果把
+  // #su-who 自己替换掉了，下一行取 textContent 就炸在 null 上。
+  // 分成三个 span 之后语序由 i18n 决定，而节点始终是同一批。
+  $("su-who").textContent = st.user || "";
+  $("su-where").textContent = st.project || "";
+  if(st.user) $("su-user").placeholder = st.user;
+  if(st.project) $("su-project").placeholder = st.project;
+  if(st.dataDir) $("su-data").placeholder = st.dataDir;
+  if(st.listen) $("su-listen").placeholder = st.listen;
+  if(st.configPath){
+    $("su-path").textContent = st.configPath;
+    $("su-path-row").style.display = "";
+  }
+}
+
+async function doSetup(){
+  const err = $("setup-err");
+  err.textContent = "";
+  const body = {
+    password: $("su-pass").value,
+    // 高级里留空就表示「用默认值」，由服务端决定默认是什么
+    // （系统用户名 / memory 仓库）。前端复制一份默认值只会两边不一致。
+    user: $("su-user").value.trim(),
+    project: $("su-project").value.trim(),
+    dataDir: $("su-data").value.trim(),
+    listen: $("su-listen").value.trim(),
+  };
+  if(body.password.length < 8){ err.textContent = t("setup.need.pass"); return; }
+  const btn = $("setup-go");
+  btn.disabled = true;
+  try{
+    const r = await fetch("/ui/setup", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify(body),
+    });
+    const text = await r.text();
+    if(!r.ok){ err.textContent = text; btn.disabled = false; return; }
+    // 初始化完成后数据面才启动，索引还要建一会儿。
+    // 给一句话说明，否则用户看到一片空白会以为失败了。
+    $("setup-form").style.display = "none";
+    $("setup-done").style.display = "";
+  }catch(e){
+    err.textContent = t("gate.err.unreachable", {err:e});
+    btn.disabled = false;
+  }
+}
 
 // -- settings -----------------------------------------------
 //
@@ -2413,6 +2575,18 @@ onLangChange(function(){
 
 // Startup: check whether the session is still valid, otherwise show the login gate.
 async function boot(){
+  // 先问是否还在初始化引导。
+  //
+  // 这一步必须排在最前面：引导模式下没有任何用户，登录接口
+  // 根本不会成功，直接去拉 overview 只会把用户挡在一个永远进不去的
+  // 登录框前面。
+  try{
+    const sr = await fetch("/ui/setup");
+    if(sr.ok){
+      const st = await sr.json();
+      if(st.needed){ showGate("setup"); renderSetup(st); return; }
+    }
+  }catch(e){ /* 引导接口不可用不是错误：可能是个老版本或已初始化 */ }
   try{
     const r = await fetch("/ui/api/overview");
     if(r.status === 401){ showGate("login"); return; }

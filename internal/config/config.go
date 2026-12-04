@@ -1126,87 +1126,11 @@ func ParseFile(raw []byte) (*File, error) {
 		f.Access = append(f.Access, a)
 	}
 
-	applyZeroConfigDefaults(&f)
-
 	if err := f.Validate(); err != nil {
 		return nil, err
 	}
 	return &f, nil
 }
-
-// applyZeroConfigDefaults 在「一个用户/项目都没声明」时补一套默认的。
-//
-// 单独抽出来是因为有两个调用点：ParseFile（配置驱动）与
-// DefaultFile（命令行不带 -config 时）。
-//
-// # 为什么是「补」而不是「报错让人声明」
-//
-// 拿到这个软件的人第一件事是把它跑起来看看。要求他先理解
-// 「项目」「属主」「权限位」这三个概念，再手写两段配置，
-// 等于把产品全部的概念负担前置到第一分钟——而他此刻还不知道
-// 这东西值不值得用。
-//
-// 补出来的东西必须**够用而且说得清**：一个 root 用户 `me`，
-// 一个属于它的项目 `memory`。写记忆就是 `put memory@main:...`，
-// 而默认工作目录设成 memory，所以他连项目名都不用写。
-//
-// # 只在「一个都没声明」时补
-//
-// 声明了任意一个项目就完全不补。这条边界很重要：已经配好的实例
-// 不该因为我们改了默认值就多出一个陌生项目，那会出现在
-// ls / status / 权限判定的每一条路径上。
-func applyZeroConfigDefaults(f *File) {
-	if len(f.Users) == 0 && len(f.Projects) == 0 {
-		f.Users = append(f.Users, User{Name: defaultUserName, Root: true, Pwd: defaultProjectName})
-	}
-	if len(f.Projects) == 0 {
-		owner := ""
-		if len(f.Users) > 0 {
-			// 属主必须是已声明的用户，否则项目会变成无主——
-			// 无主的项目只有 root 能写，而默认路径下「有没有 root」
-			// 取决于用户自己写了什么，这不该是个隐藏条件。
-			owner = f.Users[0].Name
-		}
-		perm, err := auth.ParsePerm("rwx------")
-		if err != nil {
-			// 常量字符串解析失败只可能是 auth 包被改坏了。
-			// 不返回错误是为了让调用点（ParseFile / DefaultFile）
-			// 不必为一件不可能发生的事各写一遍错误分支。
-			panic("config: rwx------ is not a valid perm: " + err.Error())
-		}
-		f.Projects = append(f.Projects, Project{
-			Name:  defaultProjectName,
-			Owner: owner,
-			Perm:  perm,
-		})
-	}
-}
-
-// DefaultFile 返回一份纯默认配置（命令行不带 -config 时用）。
-//
-// 此前这条路径完全没有配置：索引是关的、一个项目都没有，于是
-// `zero-memcp serve -data X` 起来的实例「能写不能搜」——而用户
-// 看不出为什么。现在它和「写了一份空配置」等价。
-func DefaultFile() *File {
-	f := Default()
-	applyZeroConfigDefaults(&f)
-	// Default() 产出的东西必须自洽；不合法说明常量写错了，
-	// 那不是运行时能恢复的情况。
-	if err := f.Validate(); err != nil {
-		panic("config: DefaultFile is invalid: " + err.Error())
-	}
-	return &f
-}
-
-// 默认用户与项目的名字。
-//
-// 项目名用 "memory" 而不是 "default"：它会出现在每一条记忆的地址里
-// （memory@main:thought/2026-12-01/...）。"default" 读起来像占位符，
-// "memory" 读起来像「这就是我的记忆」。
-const (
-	defaultUserName    = "me"
-	defaultProjectName = "memory"
-)
 
 // Validate 校验内部一致性。
 //

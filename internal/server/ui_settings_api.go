@@ -53,8 +53,6 @@ type uiEditableSettings struct {
 	// SemanticProviders 只读展示（形状与配置一致），因为「编辑多条
 	// 数组表」是最容易写出半截配置的操作，这一轮不做。
 	SemanticProviders []uiProviderView `json:"semanticProviders"`
-	// Discovered 是自动探测到的嵌入服务（没有则为空）。
-	Discovered string `json:"discovered"`
 }
 
 // uiProviderView 是嵌入后端的一行展示。
@@ -128,14 +126,6 @@ func (s *Server) uiSettings(w http.ResponseWriter, r *http.Request) {
 	if view.Editable.DefaultBranch == "" {
 		view.Editable.DefaultBranch = s.defaultBranch
 	}
-	if d := s.discoveredEmb.Load(); d != nil {
-		view.Editable.Discovered = d.String()
-		view.Editable.SemanticProviders = append(view.Editable.SemanticProviders, uiProviderView{
-			Label: d.Label, Kind: "http", Endpoint: d.Endpoint,
-			Model: d.Model, Dim: d.Dim, Source: "discovered",
-		})
-	}
-
 	// 只读项：让用户看到「还有什么在控制行为」，并知道去哪改。
 	view.ReadOnly = s.readOnlySettings(f)
 

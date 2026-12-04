@@ -42,7 +42,7 @@ type EraseConfig struct {
 	RequireTicket bool
 }
 
-// IndexConfig 控制这台实例要不要建索引。
+// Index 控制这台实例要不要建索引。
 //
 // 为什么默认关闭：索引（倒排表 + 树快照 + 正文缓存 + 向量）服务的是
 // read/grep/recall，而这些只有一个「活节点」才需要。冷备份节点的职责
@@ -104,7 +104,10 @@ type WordGraphConfig struct {
 type IndexConfig struct {
 	Enabled bool
 	// enabledSet 记录 [index] 节里是否显式写了 enabled。
-	// 未写时按关闭处理——「不配置不会生效」是这条设定的全部意义。
+	//
+	// 默认是**开**（见 Default）；写 enabled = false 才关。
+	// 保留这个标志是为了让「没写」与「写了 true」在诊断上可区分——
+	// 两者的行为相同，但 status 该说清「这是默认值」还是「你要求的」。
 	enabledSet bool
 
 	// Include / Exclude 按分支控制「建不建索引」。
@@ -134,7 +137,7 @@ type IndexConfig struct {
 
 	// Async 让索引在后台构建：进程立即开始服务，status 报告进度。
 	//
-	// 默认**开启**（配置驱动的实例）；直接构造 server.Config 的测试保留
+	// 默认**开启**（见 Default）；直接构造 server.Config 的测试保留
 	// 同步语义，否则「New() 返回后立刻查询」会随机拿到半份索引。
 	Async    bool
 	asyncSet bool
@@ -480,6 +483,13 @@ func Default() File {
 		Server: Server{Listen: "127.0.0.1:1729"},
 		Commit: Commit{Interval: 30 * time.Second, Count: 50},
 		GC:     GC{Interval: 24 * time.Hour},
+		// 索引默认开。它曾经默认关，理由是「本实例是冷备节点，不需要
+		// 检索」——那是我们自己的部署形态，不该是所有人的默认。
+		//
+		// 对一个刚拿到这个软件的人，「装了但搜不了」是最糟的第一印象：
+		// 他能写进去、能 ls、能 read，唯独 recall 永远没有命中，
+		// 而日志里那行 "index: disabled by configuration" 他看不到。
+		Index: IndexConfig{Enabled: true, Async: true},
 	}
 }
 
@@ -853,7 +863,8 @@ func ParseFile(raw []byte) (*File, error) {
 		}
 	}
 	if sec, ok := doc.Sections["index"]; ok {
-		// 同样只在真写了这一项时置「已设置」：光有 [index] 段不算数。
+		// 只在真写了这一项时才置「已设置」：光有 [index] 段不算数，
+		// 否则「写了 [index] 但没写 enabled」会覆盖掉默认的开。
 		if v, set, err := booleanIfSet(sec, "[index]", "enabled"); err != nil {
 			return nil, err
 		} else if set {
@@ -1058,11 +1069,87 @@ func ParseFile(raw []byte) (*File, error) {
 		f.Access = append(f.Access, a)
 	}
 
+	applyZeroConfigDefaults(&f)
+
 	if err := f.Validate(); err != nil {
 		return nil, err
 	}
 	return &f, nil
 }
+
+// applyZeroConfigDefaults 在「一个用户/项目都没声明」时补一套默认的。
+//
+// 单独抽出来是因为有两个调用点：ParseFile（配置驱动）与
+// DefaultFile（命令行不带 -config 时）。
+//
+// # 为什么是「补」而不是「报错让人声明」
+//
+// 拿到这个软件的人第一件事是把它跑起来看看。要求他先理解
+// 「项目」「属主」「权限位」这三个概念，再手写两段配置，
+// 等于把产品全部的概念负担前置到第一分钟——而他此刻还不知道
+// 这东西值不值得用。
+//
+// 补出来的东西必须**够用而且说得清**：一个 root 用户 `me`，
+// 一个属于它的项目 `memory`。写记忆就是 `put memory@main:...`，
+// 而默认工作目录设成 memory，所以他连项目名都不用写。
+//
+// # 只在「一个都没声明」时补
+//
+// 声明了任意一个项目就完全不补。这条边界很重要：已经配好的实例
+// 不该因为我们改了默认值就多出一个陌生项目，那会出现在
+// ls / status / 权限判定的每一条路径上。
+func applyZeroConfigDefaults(f *File) {
+	if len(f.Users) == 0 && len(f.Projects) == 0 {
+		f.Users = append(f.Users, User{Name: defaultUserName, Root: true, Pwd: defaultProjectName})
+	}
+	if len(f.Projects) == 0 {
+		owner := ""
+		if len(f.Users) > 0 {
+			// 属主必须是已声明的用户，否则项目会变成无主——
+			// 无主的项目只有 root 能写，而默认路径下「有没有 root」
+			// 取决于用户自己写了什么，这不该是个隐藏条件。
+			owner = f.Users[0].Name
+		}
+		perm, err := auth.ParsePerm("rwx------")
+		if err != nil {
+			// 常量字符串解析失败只可能是 auth 包被改坏了。
+			// 不返回错误是为了让调用点（ParseFile / DefaultFile）
+			// 不必为一件不可能发生的事各写一遍错误分支。
+			panic("config: rwx------ is not a valid perm: " + err.Error())
+		}
+		f.Projects = append(f.Projects, Project{
+			Name:  defaultProjectName,
+			Owner: owner,
+			Perm:  perm,
+		})
+	}
+}
+
+// DefaultFile 返回一份纯默认配置（命令行不带 -config 时用）。
+//
+// 此前这条路径完全没有配置：索引是关的、一个项目都没有，于是
+// `zero-memcp serve -data X` 起来的实例「能写不能搜」——而用户
+// 看不出为什么。现在它和「写了一份空配置」等价。
+func DefaultFile() *File {
+	f := Default()
+	applyZeroConfigDefaults(&f)
+	// Default() 产出的东西必须自洽；不合法说明常量写错了，
+	// 那不是运行时能恢复的情况。
+	if err := f.Validate(); err != nil {
+		panic("config: DefaultFile is invalid: " + err.Error())
+	}
+	return &f
+}
+
+// 默认用户与项目的名字。
+//
+// 项目名用 "memory" 而不是 "default"：它会出现在每一条记忆的地址里
+// （memory@main:thought/2026-12-01/...）。"default" 读起来像占位符，
+// "memory" 读起来像「这就是我的记忆」。
+const (
+	defaultUserName    = "me"
+	defaultProjectName = "memory"
+)
 
 // Validate 校验内部一致性。
 //

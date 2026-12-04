@@ -95,13 +95,34 @@ func TestIndexAsyncDefaultsOn(t *testing.T) {
 		t.Fatal("ParseFile: 显式写了 async = true 时必须为 true")
 	}
 
-	// 同理：光写 [index]（未写 enabled）不得把 enabledSet 置真。
+	// 光写 [index]（未写 enabled）不得把 enabledSet 置真，
+	// 但 Enabled 保持默认的**开**——「不配置也能用」是现在的契约。
+	//
+	// 这条以前断言的是 Enabled=false，因为当时默认是关（冷备节点形态）。
+	// 改成默认开之后，同一个测试锁定的是新契约：空分节 = 用默认值。
 	emptySection, err := ParseFile([]byte(base + "[index]\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if emptySection.Index.enabledSet || emptySection.Index.Enabled {
-		t.Fatalf("ParseFile: 空 [index] 段不应把 enabled 标为已设置，实际 set=%v enabled=%v",
-			emptySection.Index.enabledSet, emptySection.Index.Enabled)
+	if emptySection.Index.enabledSet {
+		t.Fatal("ParseFile: 空 [index] 段不应把 enabled 标为「已显式设置」")
+	}
+	if !emptySection.Index.Enabled {
+		t.Fatal("ParseFile: 空 [index] 段的 Enabled 必须是默认的开")
+	}
+
+	// 显式关掉必须生效——「不配置=开」不能变成「关不掉」。
+	explicitOff, err := ParseFile([]byte(base + "[index]\nenabled = false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explicitOff.Index.Enabled || !explicitOff.Index.enabledSet {
+		t.Fatalf("ParseFile: enabled = false 必须生效，实际 set=%v enabled=%v",
+			explicitOff.Index.enabledSet, explicitOff.Index.Enabled)
+	}
+
+	// 完全没有配置文件时也必须是开（Default 的契约）。
+	if d := Default(); !d.Index.Enabled {
+		t.Fatal("Default(): 索引必须默认开，否则新用户装上就搜不了")
 	}
 }

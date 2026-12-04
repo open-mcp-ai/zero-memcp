@@ -54,6 +54,23 @@ const recallMinCoverage = 0.5
 
 // Config 启动配置。
 type Config struct {
+	// SemanticAutoDiscover 让启动时探测本机常见的嵌入服务
+	// （Ollama / LM Studio / LocalAI / vLLM 的默认端口），找到就用。
+	//
+	// 这是「零配置可用」的关键一环：拿到软件的人第一次 serve 时
+	// 没有任何配置，机器上却很可能已经装了 Ollama。
+	//
+	// 默认**关**，而且**只有 cmd/zero-memcp/serve.go 打开它**。
+	//
+	// 为什么不让「有配置文件」自动打开：实测那样会让每一个用配置文件
+	// 构造出来的测试实例都去连开发机上的 Ollama。症状是
+	// TestEmptyRoleDeniesEverything / TestRoleViaHTTPHeaderMatchesMCPField
+	// 这类时序敏感的用例在全量跑时失败、单独跑却通过——而且换个
+	// 没装 Ollama 的机器就又不失败，是最难查的那种不稳定。
+	//
+	// 真实的部署都走 serve 命令，所以这个门控不会漏掉任何用户路径。
+	SemanticAutoDiscover bool
+
 	// DataDir 是数据根。<data>/system/ 放密钥与吊销名单，
 	// <data>/repos/<name>.git 放裸仓库。
 	DataDir string
@@ -145,6 +162,11 @@ type Server struct {
 	// cfgFilePtr 是配置的原子快照。Reload 在运行中整体替换它，
 	// 读者一次 Load 就拿到完整的一份，不会读到半个新旧混合体。
 	cfgFilePtr atomic.Pointer[config.File]
+
+	// discoveredEmb 缓存自动发现的嵌入后端。见 discoverEmbedder。
+	discoveredEmb atomic.Pointer[embed.Discovered]
+	// discoveryMissed 保证「本机没有嵌入服务」只记一次日志。
+	discoveryMissed atomic.Bool
 
 	// wordGraph 是词关联图（联想层）。nil 表示未启用。
 	//

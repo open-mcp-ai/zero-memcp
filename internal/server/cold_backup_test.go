@@ -13,13 +13,21 @@ import (
 	"github.com/open-mcp-ai/zero-memcp/internal/index"
 )
 
-// 索引必须配置才生效。没有配置 [index] 时作为冷备份节点运行：
+// 索引默认**开**；要当冷备份节点必须显式写 enabled = false。
+//
+// 这条契约在 2026-12-03 反转过。原来的默认是关，理由是「本实例是
+// 冷备份，不需要检索」——但那是我们自己的部署形态，不该是所有人的
+// 默认。对一个刚拿到这个软件的人，「装了但搜不了」是最糟的第一印象：
+// 他能写、能 ls、能 read，唯独 recall 永远没有命中，而日志里那行
+// "index: disabled by configuration" 他看不到。
+//
+// 显式关闭后的行为不变（这正是下面的用例锁定的）：
 // 1. 启动不扫描、不建索引、不预热正文缓存（内存极小、启动极快）
 // 2. status 明确声明 index: disabled (cold backup)
 // 3. recall / grep 调用明确报错拒收，禁止静默返回空结果（静默失败是最贵的故障）
 // 4. Git 写入与命令流落地完全不受影响（Git 是真相源）
-func TestIndexDisabledByDefault(t *testing.T) {
-	// 1) 解析不带 [index] 的配置
+func TestIndexDefaultOnExplicitOff(t *testing.T) {
+	// 1) 不带 [index] 的配置 → 默认开
 	cfg, err := config.ParseFile([]byte(`
 [server]
 data = "/tmp/zm-cold-test"
@@ -31,8 +39,8 @@ root = true
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if cfg.Index.Enabled {
-		t.Fatalf("没配 [index] 时默认不应启用索引（冷备份安全默认）")
+	if !cfg.Index.Enabled {
+		t.Fatalf("没配 [index] 时默认必须启用索引（零配置可用的前提）")
 	}
 
 	// 2) 显式配 enabled = true
@@ -195,10 +203,18 @@ mode  = "rwxr-xr-x"
 		t.Fatalf("前提不成立：快照文件没落盘: %v", serr)
 	}
 
-	// 第二阶段：在同一个 dataDir 上启动【冷备份】实例（未配置 [index]）
+	// 第二阶段：在同一个 dataDir 上启动【冷备份】实例。
+	//
+	// 必须显式写 enabled = false：索引的默认是**开**（零配置可用的
+	// 前提），所以「不写就是冷备」这个老假设已经不成立了。
+	// 这里显式写出来，测的才是「显式关闭后的行为」——
+	// 而那正是 rock64 那台机器真正需要的。
 	cfgCold := `
 [server]
 data = ` + tomlPath(dataDir) + `
+
+[index]
+enabled = false
 
 [[user]]
 name = "zero"

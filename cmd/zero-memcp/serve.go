@@ -73,12 +73,37 @@ func runServe(args []string) int {
 
 	branch := *defBranch
 
+	// 第一次启动：写出一份带注释的配置文件，然后照它启动。
+	//
+	// 这样「零配置可用」与「有一份文件可改」同时成立——
+	// 而后者很重要：用户想调什么时，注释就在他改的那一行旁边，
+	// 不必去翻文档。此前这条路径完全没有配置文件，于是
+	// `serve -data X` 起来的是「能写不能搜」的实例，而看不出为什么。
+	if cfgPth == "" && data != "" {
+		cfgPth = filepath.Join(data, "zero-memcp.toml")
+		if _, statErr := os.Stat(cfgPth); os.IsNotExist(statErr) {
+			if err := os.MkdirAll(data, 0o700); err == nil {
+				if werr := os.WriteFile(cfgPth, config.RenderDefault(""), 0o600); werr == nil {
+					fmt.Fprintf(os.Stderr, "zero-memcp: wrote a starter config to %s\n", cfgPth)
+				} else {
+					cfgPth = "" // 写不出来就退回无配置，不能因此起不来
+				}
+			} else {
+				cfgPth = ""
+			}
+		}
+	}
+
 	cfg := server.Config{
 		DataDir:       data,
 		ConfigFile:    cfgPth,
 		DefaultBranch: branch,
 		Endpoint:      *endpoint,
 		WeightsDir:    wDir,
+		// 命令行起的实例一律开自动发现。这是「零配置可用」的最后一块：
+		// 用户显式给了 [[semantic.provider]] 时它不会跑（显式配置优先），
+		// 没给时正是最需要它的时候。
+		SemanticAutoDiscover: true,
 	}
 	cfg.Semantic.LibPath = expandHome(*embedLib)
 	cfg.Semantic.ModelPath = expandHome(*embedModel)

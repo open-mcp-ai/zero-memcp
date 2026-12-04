@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// 写进脏层，在 Commit 前必须能被 Read 和 List 读到；Commit 之后折叠进正式树。
+// 写进工作层，在 Commit 前必须能被 Read 和 List 读到；Commit 之后折叠进正式树。
 func TestDirtyOverlayWriteReadAndCommit(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "overlay.git")
 	r, err := Init(dir)
@@ -59,13 +59,27 @@ func TestDirtyOverlayWriteReadAndCommit(t *testing.T) {
 		t.Fatalf("Commit 失败: %v, csha=%s", err, csha)
 	}
 
-	// 6. 提交后 pending 必须归零，脏文件必须被清理
+	// 6. 提交后不再有待提交改动，但工作层文件**还在**（书签不消费主体）。
+	//
+	// 这是与迁移前最重要的一处语义差别：那时候 commit 会 RemoveAll 掉
+	// 整个工作层，读者因此必须被挡住（rwGate）。现在 commit 只落水位，
+	// 回收是独立的动作（ReapSealedWorkLayer）。
 	if n := r.Pending("main"); n != 0 {
 		t.Fatalf("提交后 pending 应为 0，得到 %d", n)
 	}
-	dirtyFiles, _ := r.listDirtyDirs("main")
-	if len(dirtyFiles) != 0 {
-		t.Fatalf("提交后脏目录应被清空，得到 %v", dirtyFiles)
+	if nodes, _ := r.listDirtyNodes("main"); len(nodes) == 0 {
+		t.Fatal("提交后工作层文件应当仍在：书签不消费主体")
+	}
+	if base, files := r.WorkLayerSealed("main"); base != csha || files == 0 {
+		t.Fatalf("水位应当记下 %s 与若干文件，实际 base=%q files=%d", csha, base, files)
+	}
+
+	// 6b. 回收之后工作层才清空，而内容必须仍然读得到（全部在历史层里）。
+	if _, err := r.ReapSealedWorkLayer(); err != nil {
+		t.Fatalf("回收失败: %v", err)
+	}
+	if nodes, _ := r.listDirtyNodes("main"); len(nodes) != 0 {
+		t.Fatalf("回收后工作层应被清空，得到 %v", sortedDirNames(nodes))
 	}
 
 	// 7. 正式树依然完整可读
@@ -90,7 +104,7 @@ func TestDirtyRecoversUncommittedWrites(t *testing.T) {
 	}
 
 	// 写一条，故意不 Commit（模拟此时进程强杀）
-	if err := r.Write("zero", "survive.md", []byte("脏文件不丢\n"), ModeContent); err != nil {
+	if err := r.Write("zero", "survive.md", []byte("工作层文件不丢\n"), ModeContent); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.Write("zero", "sub/tree.md", []byte("子目录不丢\n"), ModeContent); err != nil {
@@ -112,12 +126,12 @@ func TestDirtyRecoversUncommittedWrites(t *testing.T) {
 		t.Fatalf("重启后 pending 应为 2，得到 %d", n)
 	}
 	got, err := r2.Read("zero", "survive.md")
-	if err != nil || string(got) != "脏文件不丢\n" {
-		t.Fatalf("重启后未恢复脏内容: err=%v, got=%q", err, string(got))
+	if err != nil || string(got) != "工作层文件不丢\n" {
+		t.Fatalf("重启后未恢复工作层内容: err=%v, got=%q", err, string(got))
 	}
 	gotSub, err := r2.Read("zero", "sub/tree.md")
 	if err != nil || string(gotSub) != "子目录不丢\n" {
-		t.Fatalf("重启后未恢复子目录脏内容: err=%v, got=%q", err, string(gotSub))
+		t.Fatalf("重启后未恢复子目录工作层内容: err=%v, got=%q", err, string(gotSub))
 	}
 
 	// 提交并验证
@@ -130,7 +144,7 @@ func TestDirtyRecoversUncommittedWrites(t *testing.T) {
 	}
 }
 
-// 脏文件末尾被截断（模拟断电只写了一半）：解析器必须跳过坏行，不崩溃。
+// 工作层文件末尾被截断（模拟断电只写了一半）：解析器必须跳过坏行，不崩溃。
 func TestDirtyCorruptTailDoesNotCrash(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "trunc.git")
 	r, err := Init(dir)
@@ -144,7 +158,7 @@ func TestDirtyCorruptTailDoesNotCrash(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 往脏文件追加半截垃圾行
+	// 往工作层文件追加半截垃圾行
 	p := r.dirtyFilePath("zero", "")
 	f, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
@@ -164,7 +178,7 @@ func TestDirtyCorruptTailDoesNotCrash(t *testing.T) {
 	}
 }
 
-// 删除操作（墓碑）：在脏层打墓碑，提交时从 Git 树里彻底移除。
+// 删除操作（墓碑）：在工作层打墓碑，提交时从 Git 树里彻底移除。
 func TestDirtyDelete(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "del.git")
 	r, err := Init(dir)
@@ -216,7 +230,7 @@ func TestDirtyDelete(t *testing.T) {
 	}
 }
 
-// 两个分支写同一个路径：必须各存各的脏文件，互不干扰。
+// 两个分支写同一个路径：必须各存各的工作层文件，互不干扰。
 func TestDirtyTwoBranchesSamePath(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "branch.git")
 	r, err := Init(dir)
@@ -244,7 +258,7 @@ func TestDirtyTwoBranchesSamePath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// dev 依然是待提交脏状态
+	// dev 依然是待提交状态
 	if n := r.Pending("dev"); n != 1 {
 		t.Fatalf("dev pending 应为 1，得到 %d", n)
 	}

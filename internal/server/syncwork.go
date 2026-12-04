@@ -556,7 +556,7 @@ func (s *Server) workConflicts() []workConflict {
 
 // exportWorkDelta 读出某分支当前完整的工作层改动（tree 事实）。
 //
-// 为什么发全量而不是增量：脏层是按目录覆盖的**状态**，不是日志。
+// 为什么发全量而不是增量：工作层是按目录覆盖的**状态**，不是日志。
 // 状态永远可以整份重发，天然幂等；而增量需要可靠的序号分配，在
 // 多写者场景下很容易出现「漏了一号就永久缺口」。先用状态换正确性，
 // 需要省带宽时再叠一层指纹（对端已有则跳过）。
@@ -973,7 +973,7 @@ func (s *Server) pullWorkFromPeer(client *http.Client, baseURL, token, peerName,
 //
 // 为什么需要：上游在 commit 之前，改动会一直挂在它的工作层里。
 // 下游每 30 秒轮询一次，如果不做判重，就会把相同的改动重复应用
-// 几百次——每次都在解链、重写脏文件、重刷索引。
+// 几百次——每次都在解链、重写工作层文件、重刷索引。
 func (s *Server) dropAlreadyInSync(project, branch string, changes []workChange) []workChange {
 	repo, err := s.projects.Get(project)
 	if err != nil {

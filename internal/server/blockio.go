@@ -117,7 +117,7 @@ func (s *Server) declaredProjects() []string {
 func (s *Server) resolveAddr(addr string, c Caller) (project, branch, path string, err error) {
 	// 地址里显式写了 @<branch> 时直接用它，绕过挂载表的默认分支。
 	//
-	// 为什么这条通道必须存在：要读「别人分支上的脏流」，
+	// 为什么这条通道必须存在：要读「别人分支上的工作层流」，
 	// 清理者要读「冻结批次」，这些都不是它自己的默认分支。没有它，
 	// 跨分支协作就只能靠发一堆 token，而 token 是有过期的。
 	// 权限不收窄——下面仍然逐条走 allowed()。

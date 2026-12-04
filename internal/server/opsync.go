@@ -15,9 +15,9 @@ import (
 
 // 命令流同步引擎：推与拉都走同一份日志。
 //
-// 与旧实现（syncwork.go 的脏层快照搬运）的关系：
+// 与旧实现（syncwork.go 的工作层快照搬运）的关系：
 //
-//	旧：export 整张脏层表 → 对端比对 → 缺啥补啥 → 靠 dropAlreadyInSync 去重
+//	旧：export 整张工作层表 → 对端比对 → 缺啥补啥 → 靠 dropAlreadyInSync 去重
 //	新：export 位点之后的命令 → 对端按位点应用 → 缺 blob 就记 Missing
 //	    → 取回验真后重放 → 位点连续即无丢失
 //
@@ -264,7 +264,7 @@ func (s *Server) exportOpsFromPeer(project, branch string, after int64, baseTree
 	// `pull ...: applying 21332 op(s)` 紧跟 `TREE REPLACE ... kept 142`。
 	//
 	// 退到 base_tree 是安全的：它的内容本端确实推过，差分算得出来，
-	// 而对端自己的脏层由它自己保留（不在这里发删除，见 diffTreesToOps）。
+	// 而对端自己的工作层由它自己保留（不在这里发删除，见 diffTreesToOps）。
 	candidates := make([]string, 0, 2)
 	for _, t := range []string{from, baseTree} {
 		if t == "" || t == gitstore.EmptyTreeSHA {
@@ -760,10 +760,10 @@ func (s *Server) verifyBatchContent(project, branch string, batch opBatch, res o
 // 发送端，于是本端的坐标原点也该跟着走。
 // currentContentTree 把一条分支当前的工作层内容算成一棵内容树。
 //
-// 「当前」= 含未折叠的脏层。对端快照落地后，本端内容就是这棵树。
+// 「当前」= 含未折叠的工作层。对端快照落地后，本端内容就是这棵树。
 // materializeDeclaredTree 把「对端声明的那棵内容树」在本端对象库里造出来。
 //
-// 为什么需要：整树快照落地时只写了 blob 与脏层条目，**没有任何人把
+// 为什么需要：整树快照落地时只写了 blob 与工作层条目，**没有任何人把
 // 「对端那一棵树」写成 tree 对象**（verifyBatchContent 走的是逐路径
 // ReadPathSHA，不建树）。于是 HasObject(batch.ContentTree) 为假，
 // 基准就设不上——而基准设不上，对端下一轮又认不出起点，又是整树快照。
@@ -848,15 +848,15 @@ func (s *Server) resetOpLogBaseTo(project, branch, tree string) {
 
 // currentContentTree 返回某条分支「当前内容」对应的树 SHA。
 //
-// 「当前」= 已提交树叠加脏层，与 FlattenBranch 同义。
+// 「当前」= 已提交树叠加工作层，与 FlattenBranch 同义。
 //
 // 这条路径原来每次都从零重建：摊平整条分支（weft@main.record 实测
 // 2.1 万条、33ms）再重写全部 tree 对象，而它挂在每一次拉取（报
 // have_tree 给对端算差分）与每一次推送（导出批次）上。3060 冷页缓存下
 // 同一件事是几十秒——那正是流水里「0 条变化的拉取耗时 37 秒」的来源。
 //
-// 现在按输入缓存：同一份（已提交树 + 脏层）不会算第二遍。
-// 失效不需要人管：脏层一改，指纹就变，键自然换掉。
+// 现在按输入缓存：同一份（已提交树 + 工作层）不会算第二遍。
+// 失效不需要人管：工作层一改，指纹就变，键自然换掉。
 // currentContentTree 返回这条分支的内容树。
 //
 // **「算不出来」和「真的是空的」必须分开。**
@@ -875,7 +875,7 @@ func (s *Server) currentContentTree(project, branch string) (string, error) {
 	}
 	key, ok := contentTreeKeyFor(repo, project, branch)
 	if !ok {
-		// 脏层读不出来：不能猜一棵树，也不该把它缓存起来。
+		// 工作层读不出来：不能猜一棵树，也不该把它缓存起来。
 		return "", fmt.Errorf("cannot fingerprint dirty layer of %s@%s", project, branch)
 	}
 	if tree, hit := s.contentTrees.get(key); hit {
@@ -916,13 +916,13 @@ func (s *Server) rebaseLocalToContent(project, branch, peerNode, want string) {
 		return
 	}
 
-	// 基准取**已提交树**，不是脏层合并后的内容树。
+	// 基准取**已提交树**，不是工作层合并后的内容树。
 	//
 	// 这是 2026-11-28 规模复现出来的根因（400 条分支上复现：
 	// applied=401 而不是 1）：
 	//
 	// 命令流基准的意义是「我这串命令挂在哪棵树上」，它要跟对端对得上。
-	// 而脏层合并算出来的树里含本端独有、还没推出去的内容——那棵树
+	// 而工作层合并算出来的树里含本端独有、还没推出去的内容——那棵树
 	// 对端永远不会有。基准一设成它，之后每一轮对端都认不出起点，
 	// 只能发整树快照：21,332 条里只有 23 条是新的，落地端为此花 37 秒。
 	//
@@ -931,11 +931,11 @@ func (s *Server) rebaseLocalToContent(project, branch, peerNode, want string) {
 	// 内容等于它」。所以它才是那个双方都能指的基准。
 	//
 	// 注意 commitOpsLocal **不提交**（只用刷新索引，提交由插件显式触发），
-	// 所以「已提交树」在这条路上根本推进不了——落地内容全在脏层里。
+	// 所以「已提交树」在这条路上根本推进不了——落地内容全在工作层里。
 	// 实测过：拿已提交树当基准，dst 侧报的是一棵只有 1 条路径的旧树，
 	// 对端照样算出 401 条差异、照样整树快照。
 	//
-	// 脏层不进基准不会被丢掉：它本来就以「未提交」的身份留着，对端推来的
+	// 工作层不进基准不会被丢掉：它本来就以「未提交」的身份留着，对端推来的
 	// 命令不会删它（applyTreeReplace 的保留语义），下一轮推送再带上。
 	tree := want
 	if tree == "" {

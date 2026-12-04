@@ -15,7 +15,7 @@ import (
 // 键取的是**输入**，不是「(project, branch) 这个位置」。
 //
 // 内容树是这两个输入的纯函数——FlattenBranch 的定义就是「已提交的树
-// 叠加脏层」——所以同一个键必然产出同一棵树，缓存**不可能过期**。
+// 叠加工作层」——所以同一个键必然产出同一棵树，缓存**不可能过期**。
 //
 // 为什么不做「写入时让缓存失效」：那条路要求每一个能改动内容的入口
 // （noteWriteOp / commitOpsLocal / applyTreeReplace / erase / surgery /
@@ -28,14 +28,14 @@ type contentTreeKey struct {
 	project    string
 	branch     string
 	commitTree string
-	// dirty 是脏层指纹：脏层为空时是空串。
-	// 不能只记「脏层有几条」——把一个已有路径改成新内容，条数不变而树变了。
+	// dirty 是工作层指纹：工作层为空时是空串。
+	// 不能只记「工作层有几条」——把一个已有路径改成新内容，条数不变而树变了。
 	dirty string
 }
 
 // contentTreeCacheLimit 是缓存条数上界。
 //
-// 为什么要上界：脏层指纹每次写入都会变，键是持续增长的。
+// 为什么要上界：工作层指纹每次写入都会变，键是持续增长的。
 // 满了就整体清空——条目小、重建一次是毫秒级，不值得为它写 LRU。
 const contentTreeCacheLimit = 512
 
@@ -78,7 +78,7 @@ func (c *contentTreeCache) put(k contentTreeKey, tree string) {
 
 // contentTreeKeyFor 由当前状态算出缓存键。
 //
-// 第二个返回值是假表示「脏层读不出来」——这时**不能**猜一个键，
+// 第二个返回值是假表示「工作层读不出来」——这时**不能**猜一个键，
 // 否则会把一棵来路不明的内容树缓存成某个合法状态。
 func contentTreeKeyFor(repo *gitstore.Repo, project, branch string) (contentTreeKey, bool) {
 	k := contentTreeKey{project: project, branch: branch}

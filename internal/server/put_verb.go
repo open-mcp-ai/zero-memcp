@@ -34,7 +34,7 @@ func (s *Server) execPut(rest string, c Caller) (TermResult, error) {
 	head = strings.TrimSpace(head)
 	body = restorePayload(strings.TrimSpace(body))
 
-	// --where / --dry-run：写前先问「我会落到哪」，不碰脏层与索引（issue #10）。
+	// --where / --dry-run：写前先问「我会落到哪」，不碰工作层与索引（issue #10）。
 	isWhere := false
 	if hasFlag(head, "--where", "--dry-run") {
 		isWhere = true
@@ -220,9 +220,9 @@ func (s *Server) putBody(target, body, session string, c Caller) (TermResult, er
 	}
 	rel := strings.TrimPrefix(path, proj+"/")
 
-	// 不提交：put 只承诺「已投递进脏层」。
+	// 不提交：put 只承诺「已投递进工作层」。
 	//
-	// 什么时候把脏层折叠成 Git 历史，是策略的事（后台攒批或显式 commit），
+	// 什么时候把工作层折叠成 Git 历史，是策略的事（后台攒批或显式 commit），
 	// 不是单次写入的事。写成即提交会让历史碎成千万个单条 commit，
 	// 也会把审计/分批审阅的边界打乱。
 	//
@@ -233,7 +233,7 @@ func (s *Server) putBody(target, body, session string, c Caller) (TermResult, er
 	if err != nil {
 		return TermResult{}, err
 	}
-	// 屏障：等这一笔真的落进脏层，再决定回什么。
+	// 屏障：等这一笔真的落进工作层，再决定回什么。
 	//
 	// 这里曾经直接回 ok——Write 只承诺「已投递」。实测出现过
 	// put 回 ok、路径也对，但文件在磁盘和 git 里都不存在，
@@ -241,7 +241,7 @@ func (s *Server) putBody(target, body, session string, c Caller) (TermResult, er
 	if err := repo.Barrier(); err != nil {
 		return TermResult{}, fmt.Errorf("write did not reach disk: %w", err)
 	}
-	// 回读校验：脏层能读到，才算真的在。
+	// 回读校验：工作层能读到，才算真的在。
 	if _, rerr := repo.Read(branch, rel); rerr != nil {
 		return TermResult{}, fmt.Errorf(
 			"write reported success but %s@%s:%s cannot be read back (%v); treating it as failed",

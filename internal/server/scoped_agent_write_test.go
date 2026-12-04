@@ -11,7 +11,7 @@ import (
 
 // 分身边界：凭证读 main、只写 chat。
 //
-// 这是「分身不许脏核心」的唯一配置形态，之前实测写入被拒
+// 这是「分身不许污染核心」的唯一配置形态，之前实测写入被拒
 // （missing w permission），此测试锁死它必须成功。
 func TestScopedAgentWritesChatBranch(t *testing.T) {
 	dataDir := t.TempDir()

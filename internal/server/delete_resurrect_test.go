@@ -48,7 +48,7 @@ root = true
 		t.Fatal(err)
 	}
 
-	// 本端显式删除：脏层里留下墓碑。
+	// 本端显式删除：工作层里留下墓碑。
 	if err := repo.Delete(branch, "doomed.md"); err != nil {
 		t.Fatal(err)
 	}

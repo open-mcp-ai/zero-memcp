@@ -32,7 +32,7 @@ func TestRemindRejectsExtraArguments(t *testing.T) {
 	t.Logf("拒绝并给出提示：%v", err)
 }
 
-// 正常的单地址 remind 必须仍然工作（别为了拦脏输入把正路堵死）。
+// 正常的单地址 remind 必须仍然工作（别为了拦非法输入把正路堵死）。
 func TestRemindAcceptsSingleAddress(t *testing.T) {
 	srv, dataDir := setupMountServer(t)
 	tok := mintRestricted(t, dataDir, auth.Claims{Sub: "zero", Name: "w", Cap: "rwx"})

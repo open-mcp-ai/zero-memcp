@@ -86,7 +86,7 @@ func TestForkCannotEscapeRepoDir(t *testing.T) {
 	}
 }
 
-// Write/Delete 的分支名同样要校验：脏层目录也是按分支名拼路径的。
+// Write/Delete 的分支名同样要校验：工作层目录也是按分支名拼路径的。
 func TestWriteRejectsBadBranch(t *testing.T) {
 	r, err := Init(filepath.Join(t.TempDir(), "repo.git"))
 	if err != nil {
@@ -105,7 +105,7 @@ func TestWriteRejectsBadBranch(t *testing.T) {
 	}
 }
 
-// 脏层目录名同样来自分支名，越界会写出 data 目录。
+// 工作层目录名同样来自分支名，越界会写出 data 目录。
 func TestDirtyPathStaysInsideRepo(t *testing.T) {
 	repoPath := filepath.Join(t.TempDir(), "repos", "me.git")
 	r, err := Init(repoPath)
@@ -118,7 +118,7 @@ func TestDirtyPathStaysInsideRepo(t *testing.T) {
 	for _, ref := range []string{"zero", "feat/x", "a/b/c"} {
 		p := r.dirtyDirPath(ref)
 		if !strings.HasPrefix(p, repoPath+string(os.PathSeparator)) {
-			t.Errorf("脏层路径 %q 跑出了仓库 %q", p, repoPath)
+			t.Errorf("工作层路径 %q 跑出了仓库 %q", p, repoPath)
 		}
 	}
 }

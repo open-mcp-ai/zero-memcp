@@ -64,7 +64,7 @@ func TestRepeatedBlobPutIsIdempotentUnderSampling(t *testing.T) {
 	}
 }
 
-// 两个写者同时写同一个对象：一个走异步脏层写者，一个走 PutBlob。
+// 两个写者同时写同一个对象：一个走异步工作层写者，一个走 PutBlob。
 //
 // 这是 CI（windows）红的真实成因，而不是「抽检发现坏对象」那条路：
 // repo.Write 只是把任务投进写者队列，落盘是异步的，所以

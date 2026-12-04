@@ -44,7 +44,7 @@ func ProcessAlive(pid int) bool {
 //
 // Windows 上没有能送达 detached 进程的信号（控制台事件需要共享控制台），
 // 所以这里是硬杀而不是优雅退出。这对 zero-memcp 安全：Git 对象库本身
-// 不会写坏，脏层未折叠的内容留在磁盘上，下次启动重新加载。
+// 不会写坏，工作层未折叠的内容留在磁盘上，下次启动重新加载。
 func terminate(pid int) error {
 	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, uint32(pid))
 	if err != nil {

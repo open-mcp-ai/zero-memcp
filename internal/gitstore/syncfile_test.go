@@ -17,8 +17,8 @@ import (
 // 只读句柄直接返回 ERROR_ACCESS_DENIED。于是「刷盘」这个动作在 Windows 上
 // 从未成功过——而它恰好是数据落盘保证的最后一环。
 //
-// 为什么只有 meta.index 报出来：主记忆的脏文件写完很快被 commit 清掉，
-// 刷盘来不及撞上；索引元数据长期滞留在脏层，每轮刷盘都撞。
+// 为什么只有 meta.index 报出来：主记忆的工作层文件写完很快被 commit 清掉，
+// 刷盘来不及撞上；索引元数据长期滞留在工作层，每轮刷盘都撞。
 func TestSyncFileOnReadOnlyOpenedHandle(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "payload")
@@ -35,7 +35,7 @@ func TestSyncFileOnReadOnlyOpenedHandle(t *testing.T) {
 
 // TestSyncFileMissingIsNotAnError 不存在的文件不该判失败。
 //
-// 提交会清空脏层目录，刷盘可能晚一步跑到；对已消失的文件报错，
+// 提交会清空工作层目录，刷盘可能晚一步跑到；对已消失的文件报错，
 // 等于让一次正常的清理把整批刷盘判失败。
 func TestSyncFileMissingIsNotAnError(t *testing.T) {
 	dir := t.TempDir()
@@ -44,9 +44,9 @@ func TestSyncFileMissingIsNotAnError(t *testing.T) {
 	}
 }
 
-// TestSyncFileDirtyFileNameIsWritable 确认脏层命名在文件系统层面可用。
+// TestSyncFileDirtyFileNameIsWritable 确认工作层命名在文件系统层面可用。
 //
-// 脏层文件名规则是 dirtyPrefix("@"）+ 树内目录 + dirtySuffix(".dirty")，
+// 工作层文件名规则是 dirtyPrefix("@"）+ 树内目录 + dirtySuffix(".dirty")，
 // 根目录为 "@.dirty"。这两个字符在 Windows 上都是合法文件名字符——
 // 曾经怀疑是 "@" 或 "." 导致 Access denied，实测证明不是（见上面的
 // TestSyncFileOnReadOnlyOpenedHandle）。这条测试把这个结论钉住，

@@ -52,7 +52,7 @@ func TestApplyWritesAndDeletesInOneCall(t *testing.T) {
 		t.Fatalf("统计不对: %s", out)
 	}
 
-	// 三个结果都必须立刻可见（脏层，不需要 commit）
+	// 三个结果都必须立刻可见（工作层，不需要 commit）
 	got := mustCall(t, srv, tok, "read blackegg/me@zero:SKILL.md")
 	if !strings.Contains(got, "新索引") {
 		t.Fatalf("SKILL.md 没被改写: %s", got)

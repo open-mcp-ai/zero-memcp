@@ -92,7 +92,7 @@ func (ps *ProjectStore) RepoDir(project string) string {
 // Close 停止所有已经打开的仓库写者。
 //
 // ProjectStore 关闭后不再拥有活动请求，逐个关闭 Repo 会等待已接收的
-// 脏写任务排空，避免进程退出时留下后台 goroutine 或正在进行的文件写入。
+// 写入任务排空，避免进程退出时留下后台 goroutine 或正在进行的文件写入。
 func (ps *ProjectStore) Close() error {
 	var repos []*gitstore.Repo
 	ps.each(func(r *gitstore.Repo) { repos = append(repos, r) })

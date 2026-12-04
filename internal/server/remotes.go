@@ -18,7 +18,7 @@ import (
 //
 // 四条铁律：
 //  1. 不自动 push。写入只落本地；推送必须是一次显式调用。
-//  2. push 不隐式提交。脏层里的待提交内容如实报告，不替调用者做决定。
+//  2. push 不隐式提交。工作层里的待提交内容如实报告，不替调用者做决定。
 //  3. 不强推。覆盖远端历史等于抹掉别人已经写下的东西。
 //  4. 冲突不静默。非快进时保留两边并报错，等显式决议。
 
@@ -396,7 +396,7 @@ func (s *Server) execPush(rest string, c Caller) (TermResult, error) {
 	}
 	// 不隐式提交：有未提交内容就明确告诉调用方，由它决定是否先 commit。
 	//
-	// 只数**这条分支**：别的分支脏不该拦住这一条（见 pendingOnBranch 的说明）。
+	// 只数**这条分支**：别的分支有未提交改动不该拦住这一条（见 pendingOnBranch 的说明）。
 	for _, br := range branches {
 		branch := strings.TrimPrefix(br, "refs/heads/")
 		if i := strings.Index(branch, ":"); i >= 0 {
@@ -783,7 +783,7 @@ func splitProjectRemote(rest string) (project, remote string) {
 // pendingCount 返回某个项目所有分支上的未提交条目数。
 //
 // 它用来回答「现在 push 会不会漏东西」：push 只搬已存在的提交，
-// 而脏层里那些未封箱的写入还不在任何提交里。把这件事说清楚，
+// 而工作层里那些未封箱的写入还不在任何提交里。把这件事说清楚，
 // 比「自动帮你提交一下」安全得多——后者会替调用者做语义决定。
 func (s *Server) pendingCount(project string) int {
 	repo, err := s.projects.Get(project)
@@ -801,16 +801,16 @@ func (s *Server) pendingCount(project string) int {
 //
 // 为什么推送要按分支数（2026-11-25 实测）：
 //
-//	pendingCount 数的是整个项目所有分支的脏改动，而推送只推一条分支。
+//	pendingCount 数的是整个项目所有分支的未提交改动，而推送只推一条分支。
 //	本机 meta.index（向量索引快照链，246MB，不在任何 remote 的推送范围里）
 //	长期挂着未折叠的改动，于是 main.chat 的每一次推送都被它拦下来：
 //
 //	  push main.chat failed: project BlackEggAI/zero has 1 uncommitted changes
 //
-//	那条脏分支根本没打算推，也没人打算提交它——结果是一条完全无关的
+//	那条含未提交改动的分支根本没打算推，也没人打算提交它——结果是一条完全无关的
 //	分支把真正的同步永久卡住，日志里只有一句「1 个未提交改动」。
 //
-// 判据必须是「你要推的这条分支有没有未提交内容」，不是「这个项目脏不脏」。
+// 判据必须是「你要推的这条分支有没有未提交内容」，不是「这个项目有没有未提交内容」。
 func (s *Server) pendingOnBranch(project, branch string) int {
 	repo, err := s.projects.Get(project)
 	if err != nil {

@@ -37,8 +37,8 @@ func (s *Server) maintain(done chan struct{}) {
 	// 写好 message 之后主动调。系统自己按钟点刷 commit，只会把
 	// git 历史变成一堆无意义的 "batch of N"。
 	//
-	// 不提交不等于不安全：对象和脏层都已落盘（脏层还有延迟 fsync），
-	// 重启时从脏层继续。代价只是「外部 git clone 看不到新内容」。
+	// 不提交不等于不安全：对象和工作层都已落盘（工作层还有延迟 fsync），
+	// 重启时从工作层继续。代价只是「外部 git clone 看不到新内容」。
 	defCommit := time.Duration(0)
 	defGC := 24 * time.Hour
 	defCount := 0
@@ -74,7 +74,7 @@ func (s *Server) maintain(done chan struct{}) {
 	// 而它的价值只体现在「下次启动」。
 	var lastSnapAt = time.Now()
 	snapDone := false
-	// 脏层批量刷盘：每 2 秒把「已写未 fsync」的脏文件落盘一次。
+	// 工作层批量刷盘：每 2 秒把「已写未 fsync」的工作层文件落盘一次。
 	//
 	// 为什么不每次写都刷：绝大多数崩溃是进程崩溃而非断电，页缓存还在。
 	// 每写必刷会把单条写入从 0.5ms 拖到几毫秒，只换一个窄窗口的安全。
@@ -124,9 +124,9 @@ func (s *Server) maintain(done chan struct{}) {
 					gcEvery = rc.GCInterval
 				}
 
-				// 提交策略：脏层不会永远留着。
+				// 提交策略：工作层不会永远留着。
 				//
-				// 为什么需要它：put 只投递，如果没人折叠，脏文件会无限增长，
+				// 为什么需要它：put 只投递，如果没人折叠，工作层文件会无限增长，
 				// 而外部 git clone 永远看不到新内容。让「另一个管理员
 				// 来手动 commit」不现实——没人会为一个普通写入去担这个责任。
 				//
@@ -147,6 +147,21 @@ func (s *Server) maintain(done chan struct{}) {
 							s.logf("%s automatic commit failed: %v", proj, cerr)
 						} else if n > 0 {
 							st.lastCommit = time.Now()
+							// 提交之后回收已折叠的工作层文件。
+							//
+							// 为什么不在 Commit 里删：书签不消费主体（见
+							// docs/DESIGN-WORKLAYER.md 第十二节）。折叠与回收
+							// 分开的直接好处是读者不再需要和写者互斥——
+							// 回收只删「内容与水位一致」的文件，也就是**已经
+							// 在历史层里**的那些，删掉不改变任何读取结果。
+							//
+							// 拿不到安静窗口（有读者在飞）就跳过，下一秒再来：
+							// 回收可以推迟，读者不能。
+							if n, rerr := repo.ReapSealedWorkLayer(); rerr != nil {
+								s.logf("%s work layer reap failed: %v", proj, rerr)
+							} else if n > 0 {
+								s.logf("%s work layer reaped %d folded file(s)", proj, n)
+							}
 							// 提交成功即踢一次同步：这是「数据量先到」那一半触发。
 							// 「2 小时先到」那一半由 startSyncLoop 的 ticker 兜底。
 							s.kickSync(kickPush)
@@ -173,7 +188,7 @@ func (s *Server) maintain(done chan struct{}) {
 			//
 			// 为什么：给一条从没打过锚点的分支补第一个锚点，要沿父链
 			// 走完全史算 FileTimes——实测 zero@inbox（2,074 个提交）
-			// 44.3 秒。而维护环每秒跑一次，同一圈里还要刷脏层 fsync、
+			// 44.3 秒。而维护环每秒跑一次，同一圈里还要刷工作层 fsync、
 			// 折叠提交、存索引快照。卡在这里等于把那些一起停 44 秒，
 			// 症状是「某次重启后写入延迟突然变成几十秒」。
 			// 锚点晚几十秒打上没有任何影响——它只是让下次启动便宜。
@@ -326,7 +341,7 @@ func (s *Server) commitBranch(proj string, repo *gitstore.Repo, branch, msg stri
 	return sha, nil
 }
 
-// commitRepo 提交单个仓库的全部脏分支。
+// commitRepo 提交单个仓库的全部含未提交改动的分支。
 func (s *Server) commitRepo(repo *gitstore.Repo, proj string, n int) (int, error) {
 	refs := repo.PendingRefs()
 	committed := 0

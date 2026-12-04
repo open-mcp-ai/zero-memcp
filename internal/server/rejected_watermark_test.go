@@ -28,7 +28,7 @@ func TestRejectedOpsDoNotAdvanceWatermark(t *testing.T) {
 
 	// 造一批：seq 1 能落地，seq 2 被拒（rename 源不存在），seq 3 能落地。
 	//
-	// 用 rename 制造拒绝是有意的：它不依赖脏层状态，也不会被幂等跳过，
+	// 用 rename 制造拒绝是有意的：它不依赖工作层状态，也不会被幂等跳过，
 	// 拒绝原因明确（source path does not exist locally）。
 	batch := opBatch{
 		Project: project, Branch: branch, Node: peer,

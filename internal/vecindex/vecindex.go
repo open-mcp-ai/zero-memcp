@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // warnf 是内部告警出口。默认打到 stderr；测试里可以替换成收集器。
@@ -112,11 +113,11 @@ type Index struct {
 	// idMap 是 id -> 全局下标。每 key 独立，用 sync.Map。
 	idMap sync.Map
 
-	// 分片成员表与脏集合都按 key 独立，用 sync.Map——这是项目门禁
+	// 分片成员表与待写集合都按 key 独立，用 sync.Map——这是项目门禁
 	// 允许的形状（internal/guard：Mutex 一律禁用，因为它一旦与
 	// 磁盘/网络等待混在一起就是死锁来源）。
 	//
-	// 为什么还要成员表：光有「哪些分片脏」不够。写一个分片需要它的
+	// 为什么还要成员表：光有「哪些分片待写」不够。写一个分片需要它的
 	// 全部成员，而旧写法为了找成员要遍历整个索引（本机 39,672 条），
 	// 于是「只写一个几 KB 的文件」仍然要付出一次全表扫描——那正是
 	// 增量写要消掉的成本。
@@ -130,7 +131,7 @@ type Index struct {
 	dirty sync.Map
 	// shardCountN / dirtyN 是上面两张表的条目数。
 	//
-	// sync.Map 自己没有 Len()，而「有没有脏」是一个热路径判断
+	// sync.Map 自己没有 Len()，而「有没有待写分片」是一个热路径判断
 	// （每次 flush 都问）。逐个 Range 去数等于把判断变成全表扫描，
 	// 所以维护一个原子计数。
 	shardCountN atomic.Int64
@@ -156,7 +157,7 @@ func New(dim int) *Index {
 	return ix
 }
 
-// registerShard 登记一个新 id 属于哪个分片，并把它标脏。
+// registerShard 登记一个新 id 属于哪个分片，并把它标记为待写。
 //
 // 只在「首次见到这个 id」时调用：更新已有向量不改变分片成员。
 func (ix *Index) registerShard(id string) {
@@ -206,7 +207,7 @@ type shardMember struct {
 	ids []string
 }
 
-// unregisterShard 把一条 id 从它的分片成员表里摘掉，并把该分片标脏——
+// unregisterShard 把一条 id 从它的分片成员表里摘掉，并把该分片标记为待写——
 // 下一次 Save 重写这个分片时，那条就不再出现，删除由此传播到磁盘。
 func (ix *Index) unregisterShard(id string) {
 	key, ok := shardKeyFor(id)
@@ -241,7 +242,7 @@ func (ix *Index) unregisterShard(id string) {
 	ix.markDirtyKey(key)
 }
 
-// markDirty 只标脏（更新已有向量时用）。
+// markDirty 只标记待写（更新已有向量时用）。
 func (ix *Index) markDirty(id string) {
 	key, ok := shardKeyFor(id)
 	if !ok {
@@ -250,7 +251,7 @@ func (ix *Index) markDirty(id string) {
 	ix.markDirtyKey(key)
 }
 
-// markDirtyKey 标脏一个分片键。
+// markDirtyKey 标记一个分片键为待写。
 func (ix *Index) markDirtyKey(key string) {
 	if _, loaded := ix.dirty.LoadOrStore(key, struct{}{}); !loaded {
 		ix.dirtyN.Add(1)
@@ -259,7 +260,7 @@ func (ix *Index) markDirtyKey(key string) {
 
 // dirtyShards 返回要写的分片键。fullWrite 时为全部分片。
 //
-// **不清空脏集合**：清空必须发生在写盘成功之后，否则一次写失败
+// **不清空待写集合**：清空必须发生在写盘成功之后，否则一次写失败
 // （磁盘满、权限、断电）就让这些改动永久失去「待落盘」的身份，
 // 直到下一次全量重建。这是旧版本的真实缺陷。
 func (ix *Index) dirtyShards() (keys []string, all bool) {
@@ -758,16 +759,34 @@ func (ix *Index) Save(dir, model string, heads map[string]string, prints map[str
 // 「不在自己成员表里」的分片文件——于是 A 刚写出的新目录分片可能被
 // B 的清理删掉，或者双方对同一个 manifest.json 交错 rename。
 // 结果要么是条目数莫名变少，要么 manifest 半写导致整份重建。
-var dirMu sync.Map // dir -> *sync.Mutex
+//
+// 值是一槽 channel，不是 *sync.Mutex：这里整段都在落盘（写分片、删过期
+// 分片、rename manifest），一旦持有者卡在磁盘上，Mutex 的后来者会无限期
+// 挂住——那正是全局无锁门禁（internal/guard）禁止它的理由。令牌带超时，
+// 拿不到就报错，让调用方把这次落盘当成「本轮没写成，下次重试」。
+var dirMu sync.Map // dir -> chan struct{}
 
-func dirLock(dir string) func() {
-	v, ok := dirMu.Load(dir)
-	if !ok {
-		v, _ = dirMu.LoadOrStore(dir, &sync.Mutex{})
+// dirLockTimeout 是等落盘令牌的上界。
+// 一轮 SaveRev 实测几十到几百毫秒，几秒已经是「磁盘出事了」
+const dirLockTimeout = 30 * time.Second
+
+func dirLock(dir string) (func(), error) {
+	v, _ := dirMu.LoadOrStore(dir, make(chan struct{}, 1))
+	tok := v.(chan struct{})
+
+	select {
+	case tok <- struct{}{}:
+		return func() { <-tok }, nil
+	default:
 	}
-	mu := v.(*sync.Mutex)
-	mu.Lock()
-	return mu.Unlock
+	t := time.NewTimer(dirLockTimeout)
+	defer t.Stop()
+	select {
+	case tok <- struct{}{}:
+		return func() { <-tok }, nil
+	case <-t.C:
+		return nil, fmt.Errorf("vector cache %s: 等落盘令牌超时（%v），有写者卡在落盘上", dir, dirLockTimeout)
+	}
 }
 
 // SaveRev 是带修订号的 Save：按「项目/分支/目录」分片落盘。
@@ -775,13 +794,16 @@ func dirLock(dir string) func() {
 // 写放大是这次改写的全部动机。旧实现每次 Save 都重写 vectors.bin
 // （本机 148 MB）+ manifest（8.2 MB，含全部 ID），哪怕只多了一条向量。
 //
-// 现在只写**脏分片**，而且只遍历这些分片的成员——不需要为了找一个目录
-// 的几条记录去扫全表。落盘失败的改动保持脏状态，下一次会重试。
+// 现在只写**工作层分片**，而且只遍历这些分片的成员——不需要为了找一个目录
+// 的几条记录去扫全表。落盘失败的改动保持待写状态，下一次会重试。
 func (ix *Index) SaveRev(dir, model, rev string, heads map[string]string, prints map[string]string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	unlock := dirLock(dir)
+	unlock, err := dirLock(dir)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	blocks := ix.loadBlocks()
 	dim := ix.dim
@@ -798,7 +820,7 @@ func (ix *Index) SaveRev(dir, model, rev string, heads map[string]string, prints
 		entries, err := ix.entriesForShard(key, blocks, dim, fpOf)
 		if err != nil {
 			// 分片成员表与块列表短暂不一致（并发 Add）：这一轮跳过，
-			// 保持脏状态，下一轮再来。这里必须记下来——静默跳过会让
+			// 保持待写状态，下一轮再来。这里必须记下来——静默跳过会让
 			// 「某个目录的向量一直写不进去」变成不可见的现象。
 			warnf("vecindex: shard %s skipped this round: %v", key, err)
 			continue
@@ -807,7 +829,7 @@ func (ix *Index) SaveRev(dir, model, rev string, heads map[string]string, prints
 		// 空壳会被下次加载当成「一个有效的空分片」，白占一个 inode，
 		// 也让「这个目录还有东西吗」变成一个要看文件大小才能回答的问题。
 		if len(entries) == 0 {
-			// 删失败必须报错并保持脏。
+			// 删失败必须报错并保持待写。
 			//
 			// 吞掉的后果不是「多一个空文件」：这个键已经进了 written，
 			// 随后会被移出 dirty —— 旧分片仍含被删的 id，而索引再也不会
@@ -820,7 +842,7 @@ func (ix *Index) SaveRev(dir, model, rev string, heads map[string]string, prints
 			continue
 		}
 		if err := writeShard(shardFile(dir, key), dim, entries); err != nil {
-			// 失败的分片**不清脏**：下次 Save 会重试。
+			// 失败的分片**不清待写标记**：下次 Save 会重试。
 			return fmt.Errorf("write shard %s: %w", key, err)
 		}
 		written = append(written, key)
@@ -953,7 +975,7 @@ func LoadRev(dir, expectedModel, expectedRev string) (*Index, map[string]string,
 		}
 		ix := New(m.Dim)
 		ix.loadFrom(ids, vecs)
-		// 分片已是最新布局，后续保存只写脏分片。
+		// 分片已是最新布局，后续保存只写工作层分片。
 		ix.seedShards()
 		ix.fullWrite.Store(false)
 		return ix, prints, nil

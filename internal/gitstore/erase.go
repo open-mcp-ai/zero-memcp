@@ -72,7 +72,7 @@ func (r *Repo) EraseBlob(ref, targetSHA string, replacement []byte) (EraseReport
 		rep.ReplacementBlob = sha
 	}
 
-	// ── 1. 先清理工作层（脏层）里还挂着的引用 ──
+	// ── 1. 先清理工作层（工作层）里还挂着的引用 ──
 	dirtyCleared, err := r.rewriteDirtyBlob(normRef, targetSHA, newBlobSHA)
 	if err != nil {
 		return rep, fmt.Errorf("rewrite dirty layer: %w", err)
@@ -226,26 +226,56 @@ func (r *Repo) rewriteTreeBlob(treeSHA, targetSHA, newBlobSHA string) (string, b
 
 // rewriteDirtyBlob 清理工作层中指向 targetSHA 的条目，以及清除内存缓存。
 func (r *Repo) rewriteDirtyBlob(ref, targetSHA, newBlobSHA string) (int, error) {
-	changes, err := r.DirtyChanges(ref)
-	if err != nil {
-		return 0, err
+	normRef := normalizeRef(ref)
+
+	// 走**全部**目录，不是「未折叠」的那些。
+	//
+	// 折叠之后工作层文件仍然在（书签不消费主体），而它们同样指向
+	// 即将被改写的 blob。只处理未折叠的会让残留条目指向一个已被抹除
+	// 的对象——读的时候才炸，而且爆在毫不相关的地方。
+	nodes, derr := r.listDirtyNodes(normRef)
+	if derr != nil {
+		return 0, derr
 	}
-	cleared := 0
-	for _, ch := range changes {
-		if ch.Deleted || ch.SHA != targetSHA {
-			continue
+	type hit struct {
+		path string
+		mode Mode
+	}
+	var hits []hit
+	for _, dir := range sortedDirNames(nodes) {
+		n := nodes[dir]
+		prefix := ""
+		if dir != "" {
+			prefix = dir + "/"
 		}
+		for name, e := range n.set {
+			if e.SHA == targetSHA {
+				hits = append(hits, hit{path: prefix + name, mode: e.Mode})
+			}
+		}
+	}
+
+	cleared := 0
+	for _, h := range hits {
 		if newBlobSHA == "" {
-			if err := r.ApplyChange(ref, ch.Path, "", "", true); err != nil {
+			if err := r.ApplyChange(normRef, h.path, "", "", true); err != nil {
 				return cleared, err
 			}
 		} else {
-			if err := r.ApplyChange(ref, ch.Path, ch.Mode, newBlobSHA, false); err != nil {
+			if err := r.ApplyChange(normRef, h.path, h.mode, newBlobSHA, false); err != nil {
 				return cleared, err
 			}
 		}
 		cleared++
 	}
+
+	// base 马上要被重写，折叠水位记的是**旧** base 的内容，必须失效：
+	// 否则水位会把「内容已经不在 base 里」的条目误判成已折叠，
+	// 那些条目就再也不会被折进去。删掉水位只会让它们多折一次。
+	if err := r.FS().Remove(r.sealPath(normRef)); err != nil && !isNotExist(err) {
+		return cleared, err
+	}
+	r.dropDirtyCache(normRef)
 	return cleared, nil
 }
 

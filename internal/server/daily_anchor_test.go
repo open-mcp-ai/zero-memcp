@@ -67,7 +67,7 @@ func TestDailyAnchorTagWrittenOnWrite(t *testing.T) {
 //
 // 这是线上实测出来的缺口：锚点判据原本是 repo.PendingRefs()，
 // 也就是「本机 put 过还没折叠」。但内容进入本机还有另一条路——同步、
-// push、另一台机器 commit。那条路不产生脏层，于是这些分支永远拿不到
+// push、另一台机器 commit。那条路不产生工作层，于是这些分支永远拿不到
 // 锚点，fileTimes 每次都要沿父链走完整个历史。
 //
 // 实测（v0.2.11，laptop）：zero@inbox 2,074 个提交 / 0 个锚点，
@@ -88,7 +88,7 @@ func TestDailyAnchorWrittenWithoutLocalPending(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 前提：脏层是空的。旧判据（PendingRefs）在这里会直接跳过这条分支。
+	// 前提：工作层是空的。旧判据（PendingRefs）在这里会直接跳过这条分支。
 	if n := repo.Pending("zero"); n != 0 {
 		t.Fatalf("前提不成立：commit 之后仍有 %d 个未提交写入", n)
 	}

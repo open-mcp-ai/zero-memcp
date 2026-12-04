@@ -108,7 +108,7 @@ func Inspect(dataDir, healthURL string) Status {
 //
 // 先试优雅终止（Unix 上是 SIGTERM，serve 已注册处理），失败再强制。
 // Windows 上没有可送达的信号，terminate 直接硬杀——这对 zero-memcp 是
-// 安全的：仓库本身是 Git 对象库，脏层未折叠的内容留在磁盘上，下次启动
+// 安全的：仓库本身是 Git 对象库，工作层未折叠的内容留在磁盘上，下次启动
 // 会重新加载，不存在「半写」的中间状态。
 func Stop(dataDir string) error {
 	pid := ReadPid(dataDir)

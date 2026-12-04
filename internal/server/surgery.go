@@ -120,9 +120,9 @@ func (s *Server) listBranches(project string, c Caller) string {
 		refs, _ := repo.Refs("refs/heads/")
 		// 把「已有待提交写入、但还没 commit」的分支也列出来。
 		//
-		// 脏层是权威状态，refs 只是已折叠的那部分。只看 refs 的后果：
+		// 工作层是权威状态，refs 只是已折叠的那部分。只看 refs 的后果：
 		// put proj@feat 返回 ok，紧接着 branch proj 却说「没有任何分支」——
-		// 内容明明写成功了，列目录却说没有，而它其实就在脏层里等着。
+		// 内容明明写成功了，列目录却说没有，而它其实就在工作层里等着。
 		// 这种「刚做的事看不见」会直接导致重复写入。
 		nameSet := map[string]bool{}
 		for _, ref := range refs {
@@ -592,7 +592,7 @@ func (s *Server) execCommit(rest string, c Caller, defaultBranch string) (string
 			}
 			committed++
 		}
-		// 同单分支提交：折叠脏层不改内容，不重建索引。
+		// 同单分支提交：折叠工作层不改内容，不重建索引。
 		// 这里要补的是水位——每提交一个分支，就推进它对应的基线，
 		// 否则下一轮 checkExternalUpdates 会把「自己的提交」误判为
 		// 外部推进，反而触发一次全量 Reload，绕了一圈又回到原问题。
@@ -617,7 +617,7 @@ func (s *Server) execCommit(rest string, c Caller, defaultBranch string) (string
 		return "", err
 	}
 	if repo.Pending(branch) == 0 && len(repo.Deleted(branch)) == 0 {
-		// 脏层已经被后台策略折叠过了。这不是失败，也不意味着内容没进去：
+		// 工作层已经被后台策略折叠过了。这不是失败，也不意味着内容没进去：
 		// 早先这里报 "has no uncommitted changes"，在批量导入后手动 commit
 		// 时读起来像「写入丢了」。真正要回答的是「东西在不在」：
 		// 在，就说在。
@@ -656,7 +656,7 @@ func (s *Server) execCommit(rest string, c Caller, defaultBranch string) (string
 	// 当库里有 2 万多份切片时，一次 commit 要耗时 153 秒（实测）。
 	//
 	// 事实是：put 的时候内存索引已经增量加过了（idx.AddWithTime +
-	// addBlockLocked），commit 只是把脏层折叠进 Git 树，正文内容一个字没变，
+	// addBlockLocked），commit 只是把工作层折叠进 Git 树，正文内容一个字没变，
 	// 索引不需要重建。只有外部（git push、修改磁盘）推了新提交时，
 	// checkExternalUpdates 才会去全量 Reload。
 	return fmt.Sprintf("committed %s@%s (%d entries, %s)", proj, branch, count, shortSHA(sha)), nil
@@ -673,7 +673,7 @@ func (s *Server) execCommit(rest string, c Caller, defaultBranch string) (string
 //
 // 多分支搬运的用法：
 //
-//	inbox@raw 是脏流，inbox@audited 是上次审完的水位。
+//	inbox@raw 是工作层流，inbox@audited 是上次审完的水位。
 //	diff inbox@raw -> inbox@audited 的反向就是「还有哪些没审」。
 func (s *Server) execDiff(rest string, c Caller, defaultBranch string) (string, error) {
 	rest = strings.TrimSpace(rest)
@@ -958,7 +958,7 @@ func (s *Server) execArchive(rest string, c Caller) (string, error) {
 //
 //	reset <project>@<branch> from <project>@<src>
 //
-// 用途：脏流分支跑歪了（被投毒、格式错乱、混进无关内容），
+// 用途：工作层流分支跑歪了（被投毒、格式错乱、混进无关内容），
 // 重置回干净起点比重建便宜。被丢弃的那一版会先自动归档一份，
 // 所以「重置」也不是不可逆的。
 func (s *Server) execReset(rest string, c Caller) (string, error) {

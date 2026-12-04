@@ -21,7 +21,7 @@ import (
 //	  push main.chat failed: project BlackEggAI/zero has 1 uncommitted changes:
 //	  push does not commit for you. Commit first, then push
 //
-//	脏的那条分支根本没打算推，也没人打算提交它——结果一条完全无关的分支
+//	有未提交改动的那条分支根本没打算推，也没人打算提交它——结果一条完全无关的分支
 //	把真正的同步永久卡住，日志里只有一句「1 个未提交改动」，看不出是哪个。
 //
 // 判据必须是「你要推的这条分支有没有未提交内容」。
@@ -69,8 +69,8 @@ push    = ["main.record"]
 	// 在 main 上留一条未提交改动——而远端只推 main.record。
 	// 这正是线上那条 246MB 的 meta.index：永远挂着、永远不提交、也永远不推。
 	if _, err := callMCPWithVars(t, srv, token, "write daily@main:noise.md $BODY",
-		map[string]string{"BODY": "一条永远不提交的脏改动"}); err != nil {
-		t.Fatalf("制造脏分支: %v", err)
+		map[string]string{"BODY": "一条永远不提交的未提交改动"}); err != nil {
+		t.Fatalf("制造含未提交改动的分支: %v", err)
 	}
 	if n := srv.pendingOnBranch("daily", "main"); n == 0 {
 		t.Fatal("前提：daily@main 应当有未提交改动")
@@ -85,7 +85,7 @@ push    = ["main.record"]
 		t.Fatal("远端不存在，推送应当失败")
 	}
 	if strings.Contains(perr.Error(), "uncommitted") {
-		t.Fatalf("别的分支脏不许拦这条分支；它甚至没走到网络那一步。实际报错: %v", perr)
+		t.Fatalf("别的分支有未提交改动不许拦这条分支；它甚至没走到网络那一步。实际报错: %v", perr)
 	}
 	// 确认它确实走到了连接远端那一步。
 	if !strings.Contains(perr.Error(), "127.0.0.1:1") && !strings.Contains(perr.Error(), "connect") {

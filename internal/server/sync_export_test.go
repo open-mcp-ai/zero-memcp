@@ -224,7 +224,7 @@ func TestUnknownPeerTreeFallsBackToBaseTreeNotFullSnapshot(t *testing.T) {
 	if cur == baseTree {
 		t.Fatal("两次提交后内容树必须不同")
 	}
-	// 造一棵本端对象库里不存在的树：真实场景里它是对端脏层算出来的树，
+	// 造一棵本端对象库里不存在的树：真实场景里它是对端工作层算出来的树，
 	// 对本端而言与这个假 SHA 同性质——查不到对象。
 	unknown := strings.Repeat("ab", 20)
 

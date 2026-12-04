@@ -203,8 +203,10 @@ make all       # vet + test + perf
 make cross     # 六平台交叉编译
 ```
 
-无锁纪律（禁止 `sync.Mutex` / `sync.RWMutex`）由 `internal/guard` 在常规测试里检查，
-不需要单独目标——跑 `make test` 就会执行。
+无锁纪律（禁止 `sync.Mutex` / `sync.RWMutex` / `sync.Cond` / `sync.Locker`，不限写法：
+字段、变量、参数、复合字面量、别名导入都算）由 `internal/guard` 在常规测试里检查，
+不需要单独目标——跑 `make test` 就会执行。并发用 `channel` 与 `atomic`：
+等待必须有上界（`select` + 计时器），不要写出会静默挂死的等待。
 
 CI 在三个地方跑：`ubuntu-latest`（vet + 全量测试）、
 `windows-latest`（gitstore + server）、六平台交叉编译。

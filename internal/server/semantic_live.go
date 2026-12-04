@@ -13,7 +13,7 @@ package server
 // # 做法
 //
 // put 成功后把地址投进一个**有界**队列，单个后台 worker 串行消费：
-// 读回内容 → 剥 frontmatter → 嵌入 → 加入内存索引 → 标记脏分片。
+// 读回内容 → 剥 frontmatter → 嵌入 → 加入内存索引 → 标记工作层分片。
 // 队列满时**丢弃并计数**，绝不阻塞 put——写入的成败不该取决于推理后端
 // 的忙闲。丢掉的那几条会由下一次启动的增量比对补上，因为 prints 里
 // 没有它们。
@@ -172,7 +172,7 @@ func (s *Server) indexLiveOne(id string) {
 
 // flushLive 把流式积累的向量落盘。
 //
-// 只写脏分片（vecindex 的 Add 已经记下每个 id 属于哪个分片）。
+// 只写工作层分片（vecindex 的 Add 已经记下每个 id 属于哪个分片）。
 func (s *Server) flushLive() {
 	snap := s.semantic.getActive()
 	emb := s.semantic.getEmb()

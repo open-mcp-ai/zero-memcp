@@ -319,11 +319,14 @@ func (s *Server) uiSettingsSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 串行化：两个管理员同时保存时，后一个会基于前一个的旧内容
-	// 做行级定位。
-	settingsMu.Lock()
+	// 串行化：两个管理员同时保存时，后一个会基于前一个的旧内容做行级定位。
+	done, terr := tokenAcquire(settingsTok, "settings write")
+	if terr != nil {
+		http.Error(w, terr.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	changed, err := applySettingsEdits(s.cfg.ConfigFile, edits)
-	settingsMu.Unlock()
+	done()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return

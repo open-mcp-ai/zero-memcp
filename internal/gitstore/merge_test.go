@@ -156,7 +156,7 @@ func TestMergeConflictDetected(t *testing.T) {
 	}
 }
 
-// TestMergeRefusesDirty 本地脏层有未提交修改时拒绝合并。
+// TestMergeRefusesDirty 本地工作层有未提交修改时拒绝合并。
 func TestMergeRefusesDirty(t *testing.T) {
 	dir := t.TempDir()
 	r, err := Init(filepath.Join(dir, "r.git"))
@@ -172,14 +172,14 @@ func TestMergeRefusesDirty(t *testing.T) {
 	seedSHA, _ := r.Resolve("main")
 	_ = r.updateRef("refs/heads/peer", seedSHA)
 
-	// 本机写了脏层但不提交
+	// 本机写了工作层但不提交
 	if err := r.Write("main", "dirty.md", []byte("uncommitted"), ModeContent); err != nil {
 		t.Fatal(err)
 	}
 
 	_, err = r.MergeInto("main", "peer")
 	if err == nil {
-		t.Fatal("有脏层时应拒绝合并，却成功了")
+		t.Fatal("有工作层时应拒绝合并，却成功了")
 	}
 }
 

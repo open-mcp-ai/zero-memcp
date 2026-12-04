@@ -96,6 +96,16 @@ type Config struct {
 	// Listen 监听地址，缺省 "127.0.0.1:1729"。
 	Listen string
 
+	// ClaimListeners 让 New 在碰数据目录之前就把监听面全部占住。
+	//
+	// 打开它的是 CLI（serve / daemon）：那里才有「一个实例 = 一个人手动启动
+	// 或一个 service 拉起」的语义。库用户和测试默认不开：它们经常同时
+	// 存在几十个实例（每个自己的临时目录），而端口是机器级资源——在 New
+	// 里默认绑 1729 会让测试与正在运行的服务打架。
+	//
+	// 细节与理由见 New 里那段注释。
+	ClaimListeners bool
+
 	// Endpoint 本端点标识，例如 local / blackbox。
 	Endpoint string
 
@@ -223,7 +233,7 @@ type Server struct {
 
 	// contentTrees 缓存「某条分支当前的内容树」。
 	//
-	// 内容树是「已提交树叠加脏层」的纯函数，而算一次要摊平整棵分支再
+	// 内容树是「已提交树叠加工作层」的纯函数，而算一次要摊平整棵分支再
 	// 重写全部 tree 对象：weft@main.record 实测 33ms/次，而它挂在**每一次
 	// 拉取和每一次推送**的路径上。3060 冷页缓存下同一件事是几十秒
 	// （见 gittransport 里 DefaultStallTimeout 的注释）。
@@ -346,8 +356,11 @@ type Server struct {
 	// uiLimiter 限制管理面登录失败速率（懒初始化）。
 	uiLimiter *uiLoginLimiter
 
-	// lock 是数据目录的跨进程独占锁。进程崩溃时内核自动释放。
-	lock *instanceLock
+	// claimed 是启动前已经绑定的监听面（Count == len(listens) 时全有）。
+	//
+	// 它同时是实例互斥的凭据：端口已经被别人占着，本进程就起不来。
+	// 这里不接受 nil 与部分绑定两种混合状态——要么全绑住了，要么没起。
+	claimed []net.Listener
 
 	// cfgLookup 是配置的运行时索引，用 atomic.Pointer 持有。
 	//
@@ -528,27 +541,50 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 
-	// 数据目录独占锁。必须在读 jwt.key / ui.passwd 之前拿到：
+	// 实例互斥由**端口**承担，在碰数据目录之前完成。
 	//
-	// 两个实例同时启动时会争着生成签名密钥与管理口令，
-	// 谁先落盘谁说了算，而另一个进程拿着自己刚生成的密钥继续跑——
-	// 结果是同一个数据目录里存在两套互不相认的身份体系。
-	// 把锁放在任何读写 system/ 之前，才能保证「首次启动」只发生一次。
-	startupStage("acquiring instance lock in %s", cfg.DataDir)
-	startupLock, err := acquireInstanceLock(cfg.DataDir)
-	if err != nil {
-		return nil, err
+	// 早先这里是一把数据目录上的内核文件锁（flock / LockFileEx）。它被拆掉
+	// 不是因为它多余，而是因为它修不好：
+	//
+	//   - Windows 的 LockFileEx 不跨 Docker Desktop 的 bind mount 传染给
+	//     容器内的 flock——容器 flock 成功、写文件 EIO，报错指向磁盘，
+	//     3060 上就是这么误诊了两天；
+	//   - Solaris / AIX / plan9 / js / wasip1 连 syscall.Flock 都没有，
+	//     而 build tag 写的是 !windows，交叉编译直接失败；
+	//   - 它留下一个需要人理解的产物（instance.lock），每次出事都有人想
+	//     去删它，而删它对内核锁毫无作用。
+	//
+	// 端口不属于文件系统，上面这些分歧一个都不沾：绑定失败就是失败，
+	// 进程退出，内核回收，没有残留状态。
+	//
+	// 代价是它只在「两个实例用同一个端口」时生效。这是刻意的取舍：
+	// 单实例是默认路径（systemd、docker、手工启动都读同一份配置）；
+	// 「同一份 data 目录 + 两个不同端口」是明确要求抛掉保护的动作，
+	// 启动日志会把这个数据目录原原本本打出来。
+	//
+	// 必须在读 jwt.key / ui.passwd 之前占住：两个实例同时启动会争着生成
+	// 签名密钥与管理口令，谁先落盘谁说了算，另一个拿着自己刚生成的密钥
+	// 继续跑——同一个数据目录里就存在两套互不相认的身份体系。
+	blocks := FromConfig(listenBlocks(cfgFile))
+	if len(blocks) == 0 {
+		// 单端口模式恒开管理面（理由见 Start）
+		blocks = []ListenBlock{{Addr: cfg.Listen, Allow: []string{"*"}, WebUI: true}}
 	}
-	startupStage("instance lock acquired")
-	startupOK := false
-	defer func() {
-		// 半途失败时释放锁；成功路径的所有权交给 *Server。
-		// 不能每个 return 都手写一遍 unlock——漏一个就是永久死锁。
-		if startupOK {
-			return
+	var claimed []net.Listener
+	if cfg.ClaimListeners {
+		startupStage("claiming %d listen address(es)", len(blocks))
+		for _, blk := range blocks {
+			ln, lerr := net.Listen("tcp", blk.Addr)
+			if lerr != nil {
+				for _, l := range claimed {
+					_ = l.Close()
+				}
+				return nil, portClaimError(cfg.DataDir, blk.Addr, lerr)
+			}
+			claimed = append(claimed, ln)
 		}
-		_ = startupLock.Release()
-	}()
+		startupStage("listen address(es) claimed")
+	}
 
 	w, err := weights.Open(cfg.WeightsDir)
 	if err != nil {
@@ -608,9 +644,9 @@ func New(cfg Config) (*Server, error) {
 		passwords: pwStore,
 		grants:    auth.NewGrantStore(cfg.DataDir),
 		uiLimiter: newUILoginLimiter(),
-		lock:      startupLock,
 
-		listens:     FromConfig(listenBlocks(cfgFile)),
+		listens:     blocks,
+		claimed:     claimed,
 		fanouts:     newFanoutHub(),
 		resources:   newResourceHub(),
 		workSync:    newWorkSyncState(),
@@ -704,7 +740,6 @@ func New(cfg Config) (*Server, error) {
 		s.startDataPlane()
 	}
 
-	startupOK = true
 	return s, nil
 }
 
@@ -1048,7 +1083,7 @@ func (s *Server) Reload() error {
 // 有 put / sync 落到某条分支，发布出去的树是 t0 之前的快照——新内容会
 // 出现在索引里（写路径自己 AddWithTime）但不在树里，ls / log 就看不到它。
 //
-// 判据用脏层：有未折叠改动的分支才可能有这个偏差，重扫它一次即可。
+// 判据用工作层：有未折叠改动的分支才可能有这个偏差，重扫它一次即可。
 // 已折叠的写入必然已经进了 git 头，而扫描读的就是 git 头——
 // 那种情况最多差一个 commit 的时间窗，且下一次 checkExternalUpdates
 // 会按 head movement 自动追平。
@@ -1091,7 +1126,7 @@ func (s *Server) Start() error {
 		s.maintainDone = make(chan struct{})
 		go s.maintain(s.maintainDone)
 		// 后台对等同步与 maintain 同生命周期：它依赖提交先发生
-		//（脏层未折叠时 syncOnce 会跳过），两者必须一起跑。
+		//（工作层未折叠时 syncOnce 会跳过），两者必须一起跑。
 		cf := s.cfgFilePtr.Load()
 		disabled := cf != nil && cf.Sync.Disabled
 		if !disabled {
@@ -1111,14 +1146,21 @@ func (s *Server) Start() error {
 	}
 
 	var servers []*http.Server
-	for _, blk := range blocks {
-		ln, err := net.Listen("tcp", blk.Addr)
-		if err != nil {
-			// 先关掉已经起来的，避免半个服务在跑
-			for _, srv := range servers {
-				_ = srv.Close()
+	for i, blk := range blocks {
+		var ln net.Listener
+		if i < len(s.claimed) {
+			// 已经占住了（New 里绑的）。不再绑一次：那会失败。
+			ln = s.claimed[i]
+		} else {
+			var err error
+			ln, err = net.Listen("tcp", blk.Addr)
+			if err != nil {
+				// 先关掉已经起来的，避免半个服务在跑
+				for _, srv := range servers {
+					_ = srv.Close()
+				}
+				return portClaimError(s.cfg.DataDir, blk.Addr, err)
 			}
-			return fmt.Errorf("cannot listen on %s (port is probably in use; exiting immediately): %w", blk.Addr, err)
 		}
 		if len(servers) == 0 {
 			s.setListener(ln)
@@ -1291,7 +1333,7 @@ func (s *Server) Close() error {
 			lastErr = err
 		}
 	}
-	// Flush read-frequency state before releasing the instance lock.
+	// Flush read-frequency state before releasing the listen port.
 	//
 	// weights writes lazily (500ms after the last read). Closing without
 	// draining that timer drops the most recent reads, so a restart quietly
@@ -1301,14 +1343,26 @@ func (s *Server) Close() error {
 			lastErr = err
 		}
 	}
-	// 释放实例锁要放在最后：仓库写者还没关完时放开锁，
+	// 释放监听面要放在最后：仓库写者还没关完时放开端口，
 	// 下一个进程就能在旧进程还在收尾时进来。
-	if s.lock != nil {
-		if err := s.lock.Release(); err != nil && lastErr == nil {
-			lastErr = err
-		}
+	// 已经在 Serve 的监听器由 srv.Close() 关；这里重复关一次是幂等的（错误忽略）。
+	for _, ln := range s.claimed {
+		_ = ln.Close()
 	}
 	return lastErr
+}
+
+// portClaimError 是「端口已被占」的报错。
+//
+// 这现在是实例互斥**唯一**的手段，所以报错必须回答两件事：
+// 是不是另一个 zero-memcp（而不是机器上随便一个程序），以及我到底应该
+// 停一个还是换一个数据目录。
+func portClaimError(dataDir, addr string, err error) error {
+	return fmt.Errorf("cannot listen on %s: %w\n"+
+		"  another zero-memcp is most likely already running on this machine.\n"+
+		"  if it serves %s, stop it first: two instances must not write one data directory.\n"+
+		"  if you meant to run a second instance, give it its own data directory and its own port.",
+		addr, err, dataDir)
 }
 
 // Addr 返回实际监听的地址。

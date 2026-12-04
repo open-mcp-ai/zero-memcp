@@ -7,7 +7,7 @@ import (
 	"github.com/open-mcp-ai/zero-memcp/internal/auth"
 )
 
-// 新分支的第一次 put 在 commit 前只存在脏层，branch 列表也必须可见。
+// 新分支的第一次 put 在 commit 前只存在工作层，branch 列表也必须可见。
 func TestBranchListsDirtyOnlyBranch(t *testing.T) {
 	srv, dataDir := setupMountServer(t)
 	tok := mintRestricted(t, dataDir, auth.Claims{Sub: "zero", Cap: "rwx"})

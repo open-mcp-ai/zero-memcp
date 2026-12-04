@@ -54,7 +54,7 @@ func TestBigBranchSnapshotScenario(t *testing.T) {
 	}
 	t.Logf("造 %d 条耗时 %s", N, time.Since(t0).Round(time.Millisecond))
 
-	// dst 先写一条脏层（未提交），必须在首次拉取之前。
+	// dst 先写一条工作层（未提交），必须在首次拉取之前。
 	repoDstEarly, err := dst.projects.Ensure("blackegg/me")
 	if err != nil {
 		t.Fatal(err)
@@ -87,7 +87,7 @@ func TestBigBranchSnapshotScenario(t *testing.T) {
 
 	// ② 关键：dst 在**首次拉取之前**就有一条未提交的写入。
 	//
-	// 这样它的 have_tree = 对端快照 + 自己那条脏层，是一棵 src 永远
+	// 这样它的 have_tree = 对端快照 + 自己那条工作层，是一棵 src 永远
 	// 没有的树——正是生产上 `weft@main.record` 每写一笔就变一次的形状。
 	// 放在首次拉取之后是不行的：那时 dst 已与 src 一致，have_tree 就是
 	// src 认得的那棵树，测不出问题（第一版测试就是这么假绿的）。
@@ -125,6 +125,6 @@ func TestBigBranchSnapshotScenario(t *testing.T) {
 		t.Fatalf("真实变化只有 1 条，却落地了 %d 条——退成整树快照了", res.Applied)
 	}
 	if len(res.Kept) != 0 {
-		t.Fatalf("本端脏层不该被算成「保留」：%d 条", len(res.Kept))
+		t.Fatalf("本端工作层不该被算成「保留」：%d 条", len(res.Kept))
 	}
 }

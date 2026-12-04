@@ -13,14 +13,14 @@ import (
 // 拉这个对象，而不是在这里造一个空文件顶上。
 var ErrBlobMissing = errors.New("blob is not present in this repository")
 
-// ApplyChange 把一条工作层变更直接落到脏层，**不提交**。
+// ApplyChange 把一条工作层变更直接落到工作层，**不提交**。
 //
 // 与 Write 的区别：Write 收的是正文，自己算 blob；这里收的是**已经
 // 存在的 blob 哈希**。工作层同步正是这个形态——对端给的是一条
 // 「某路径指向某 blob」的事实，内容本身按需再拉。
 //
-// 为什么必须先确认 blob 存在：脏层只记 (mode, sha)，正文在 objects/ 里。
-// 若放行一个不存在的 sha，脏层会指向空气——读的时候才炸，而且爆在
+// 为什么必须先确认 blob 存在：工作层只记 (mode, sha)，正文在 objects/ 里。
+// 若放行一个不存在的 sha，工作层会指向空气——读的时候才炸，而且爆在
 // 完全无关的地方（比如某次 recall）。
 func (r *Repo) ApplyChange(ref string, path string, mode Mode, sha string, deleted bool) error {
 	normRef := normalizeRef(ref)
@@ -43,9 +43,6 @@ func (r *Repo) ApplyChange(ref string, path string, mode Mode, sha string, delet
 	}
 
 	dir, name := splitDirName(path)
-
-	unlockDirty := r.rlockDirty()
-	defer unlockDirty()
 
 	unlock, lerr := r.lockDirtyFile(normRef, dir)
 	if lerr != nil {

@@ -188,7 +188,7 @@ func (s *Server) writeNoteGit(kind, text, session, source string, c Caller, expl
 	//
 	// 语义是「树被写了」而不是「树被折叠了」：commit 是底层动作，
 	// 不是语义事件。早先广播只挂在 commit 上，于是「写一条、等它自己
-	// 折叠」这条最常见的用法根本不触发唤醒——数据进了脏层，索引也更新了，
+	// 折叠」这条最常见的用法根本不触发唤醒——数据进了工作层，索引也更新了，
 	// 但订阅者收不到任何东西。
 	//
 	// 命令流也在这里记：早先只有 execPut 那一层调 noteWriteOp，而本函数
@@ -288,9 +288,9 @@ func (s *Server) checkWriteBranch(project, branch string) (newBranch bool, err e
 		// 仓库还不存在：首次写入，写入路径自己会把仓库建出来。
 		return false, nil
 	}
-	// 分支要从两处合并：已提交的 refs，以及**只有脏层的分支**。
+	// 分支要从两处合并：已提交的 refs，以及**只有工作层的分支**。
 	//
-	// 只用 Branches() 会漏掉刚写、还没提交过的分支（它们只活在脏层里，
+	// 只用 Branches() 会漏掉刚写、还没提交过的分支（它们只活在工作层里，
 	// 没有 ref）——实测：先 put 到 zero，再 put 到 zeroo（多打一个 o），
 	// Branches() 还是空的，于是被当成 bootstrap 放行，拼错的分支就又
 	// 建出来了。typo 检测必须看得见「我刚写的那些分支」。

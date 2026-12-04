@@ -57,7 +57,7 @@ mode  = "rwx------"
 	if _, err := callMCP(t, srv, tok, "put notes -- 端口标记 ZMPORTSCOPE"); err != nil {
 		t.Fatal(err)
 	}
-	// 索引是提交后重建的，先折叠脏层。
+	// 索引是提交后重建的，先折叠工作层。
 	if _, err := callMCP(t, srv, tok, "commit daily@zero"); err != nil {
 		t.Fatal(err)
 	}

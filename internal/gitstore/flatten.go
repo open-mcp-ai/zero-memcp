@@ -13,7 +13,7 @@ import (
 // 历史层的「整树同步」只是其中一种批量命令。这里提供两个方向的原语：
 //
 //	FlattenBranch  一棵已提交的树 → 一批 (path, mode, sha) 条目
-//	ReadPathSHA    读某路径当前指向的 blob（脏层优先）
+//	ReadPathSHA    读某路径当前指向的 blob（工作层优先）
 //
 // 两者都不产生新对象、不改 ref：它们只是把「树」翻译成「命令」。
 
@@ -26,7 +26,7 @@ type FlatEntry struct {
 
 // FlattenBranch 把一条分支**当前生效的整棵树**摊平成条目列表。
 //
-// 「当前生效」= 已提交的树叠加未提交的脏层。这一点很关键：整树同步
+// 「当前生效」= 已提交的树叠加未提交的工作层。这一点很关键：整树同步
 // 若只导已提交部分，对端拿到的就不是你眼前这棵树——你刚写的东西
 // 会凭空消失，而两边都不报错。
 //
@@ -35,9 +35,19 @@ func (r *Repo) FlattenBranch(ref string) ([]FlatEntry, error) {
 	if err := r.syncDirtyWriter(); err != nil {
 		return nil, fmt.Errorf("process dirty write queue: %w", err)
 	}
+	release, rerr := r.beginWorkLayerRead()
+	if rerr != nil {
+		return nil, rerr
+	}
+	defer release()
 	normRef := normalizeRef(ref)
 
-	// ① 干净层：已提交的整棵树。
+	// ① 历史层：已提交的整棵树。
+	//
+	// 「历史层 + 工作层」必须是同一时刻的两半：回收正在删文件时读到的
+	// 老 base 配上一份已经变薄的工作层，会算出一棵**比实际内容少**的树。
+	// 那棵树是对端算差分的输入，也是本端内容树的指纹——错一次就等于
+	// 让两边对同一批内容各说一套。所以整段读都在同一个窗口里。
 	base := map[string]Entry{}
 	if c, err := r.commitOf(normRef); err == nil && c.Tree != "" {
 		if err := r.loadTree(c.Tree, "", base); err != nil {
@@ -45,10 +55,10 @@ func (r *Repo) FlattenBranch(ref string) ([]FlatEntry, error) {
 		}
 	}
 
-	// ② 脏层叠加：set 覆盖，del 摘除。
+	// ② 工作层叠加：set 覆盖，del 摘除。
 	//
 	// 复用 DirtyChanges（它已经处理了目录层级与排序），不另写一份
-	// 遍历逻辑——两份「脏层怎么读」迟早会分叉。
+	// 遍历逻辑——两份「工作层怎么读」迟早会分叉。
 	changes, err := r.DirtyChanges(normRef)
 	if err != nil {
 		return nil, err
@@ -80,18 +90,21 @@ func (r *Repo) FlattenBranch(ref string) ([]FlatEntry, error) {
 
 // ReadPathSHA 报告某条路径当前指向的 blob 哈希与模式。
 //
-// 第二个返回值表示路径是否存在。脏层里的墓碑算「不存在」——
+// 第二个返回值表示路径是否存在。工作层里的墓碑算「不存在」——
 // 这与 Read 的行为一致：被删的内容读不到，也就不该被同步出去。
 func (r *Repo) ReadPathSHA(ref, path string) (FlatEntry, bool, error) {
 	if err := r.syncDirtyWriter(); err != nil {
 		return FlatEntry{}, false, err
 	}
+	release, rerr := r.beginWorkLayerRead()
+	if rerr != nil {
+		return FlatEntry{}, false, rerr
+	}
+	defer release()
 	normRef := normalizeRef(ref)
 	dir, name := splitDirName(path)
 
-	unlockDirty := r.rlockDirty()
 	n, err := r.loadDirtyNode(normRef, dir)
-	unlockDirty()
 	if err != nil {
 		return FlatEntry{}, false, err
 	}

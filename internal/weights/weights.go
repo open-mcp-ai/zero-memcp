@@ -349,7 +349,7 @@ func (s *Store) scheduleFlush() {
 	})
 }
 
-// Flush 把所有脏分片写盘。每个分片独立原子写（tmp + rename），
+// Flush 把所有工作层分片写盘。每个分片独立原子写（tmp + rename），
 // 单个项目的写入不再牵动其他项目。
 func (s *Store) Flush() error {
 	if s.dir == "" {

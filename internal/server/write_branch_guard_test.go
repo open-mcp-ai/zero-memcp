@@ -75,12 +75,12 @@ func TestGenuinelyNewBranchIsAllowedButAnnounced(t *testing.T) {
 
 // 拼错检测必须看得见「刚写、还没提交」的分支。
 //
-// 只用 repo.Branches() 会漏掉它们（没有 ref，只活在脏层里）——
+// 只用 repo.Branches() 会漏掉它们（没有 ref，只活在工作层里）——
 // 实测就是这么漏的：先 put 到某条分支，再 put 到它的近似拼写，
 // Branches() 里没有那条分支，于是被当成首次写入放行。
 //
 // 用 onlydirty 这种「不可能被脚手架预建」的名字：如果拿 zero 来测，
-// 而 zero 恰好在建项目时就存在，脏层被遮住，测试会假绿。
+// 而 zero 恰好在建项目时就存在，工作层被遮住，测试会假绿。
 func TestTypoCheckSeesUncommittedBranches(t *testing.T) {
 	srv, dataDir := setupMountServer(t)
 	tok := mintRestricted(t, dataDir, auth.Claims{
@@ -92,14 +92,14 @@ func TestTypoCheckSeesUncommittedBranches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 只写不提交：这条分支只存在于脏层。
+	// 只写不提交：这条分支只存在于工作层。
 	if _, err := callMCP(t, srv, tok, "put blackegg/me@onlydirty -- 未提交的第一条"); err != nil {
 		t.Fatal(err)
 	}
 	// 先确认这条分支确实不在 refs 里（否则这个测试测不到东西）。
 	for _, b := range repo.Branches() {
 		if b == "onlydirty" {
-			t.Fatalf("onlydirty 已进 refs，这个测试测不到「脏层分支」的情况")
+			t.Fatalf("onlydirty 已进 refs，这个测试测不到「工作层分支」的情况")
 		}
 	}
 	pending := false
@@ -113,7 +113,7 @@ func TestTypoCheckSeesUncommittedBranches(t *testing.T) {
 	}
 
 	if _, err := callMCP(t, srv, tok, "put blackegg/me@onlydirt -- 打错"); err == nil {
-		t.Fatal("脏层里的分支也要参与拼错检测，实际放行了——内容会进一条没有 ref、不同步的分支")
+		t.Fatal("工作层里的分支也要参与拼错检测，实际放行了——内容会进一条没有 ref、不同步的分支")
 	}
 }
 
@@ -175,7 +175,7 @@ func TestEveryWritePathRefusesMisspelledBranch(t *testing.T) {
 	}
 	for _, b := range repo.PendingRefs() {
 		if b == "zeroo" {
-			t.Fatal("拼错的分支被建进脏层了")
+			t.Fatal("拼错的分支被建进工作层了")
 		}
 	}
 	_ = out

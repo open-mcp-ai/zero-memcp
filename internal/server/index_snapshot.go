@@ -116,7 +116,7 @@ func (s *Server) tryLoadIndexSnapshot(defaultBranch string) bool {
 	// 这里**不再**因为「head 变了」整份弃用。
 	//
 	// 踩过的坑：早先的判据是「所有分支的 head 必须与快照一致」。
-	// 但这是个活的系统——后台每 30 秒折叠一次脏层、语义索引每 30 秒
+	// 但这是个活的系统——后台每 30 秒折叠一次工作层、语义索引每 30 秒
 	// 追平、分身随时在写。11 条分支全部一步没动过的概率接近零，
 	// 于是快照几乎永远被拒，一次都没生效过（实测两次启动都是
 	// 「main.dev moved since the snapshot; full rebuild」）。

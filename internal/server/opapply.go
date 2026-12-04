@@ -76,7 +76,7 @@ type opContext struct {
 	// 令牌，同步直接超时——而真实变更只有几百条。
 	touched map[string]bool
 	// clean 是已提交树里的路径表：判断「本地已有同样内容」时要用，
-	// 否则一条远端命令只要本地脏层没记录就会被当成新改动重放。
+	// 否则一条远端命令只要本地工作层没记录就会被当成新改动重放。
 	clean map[string]gitstore.Entry
 }
 
@@ -116,7 +116,7 @@ func (s *Server) newOpContext(project, branch string) (*opContext, error) {
 	return ctx, nil
 }
 
-// currentSHA 报告某路径当前生效的 blob（含脏层），不存在则空。
+// currentSHA 报告某路径当前生效的 blob（含工作层），不存在则空。
 func (ctx *opContext) currentSHA(path string) (string, bool) {
 	if ch, ok := ctx.local[path]; ok {
 		if ch.Deleted {
@@ -295,7 +295,7 @@ func (s *Server) applyOp(project, branch, peerNode string, ctx *opContext, op tr
 				project, branch, op.Path, shortSHA(lch.SHA), shortSHA(op.SHA), peerNode)
 			return "", nil
 		}
-		// 已与本地一致（含已提交层）：跳过，不重写、不重刷、不重广播。
+		// 已与本地一致（含已提交的部分）：跳过，不重写、不重刷、不重广播。
 		if cur, ok := ctx.currentSHA(op.Path); ok && cur == op.SHA {
 			if _, dirty := ctx.local[op.Path]; !dirty {
 				return "", nil

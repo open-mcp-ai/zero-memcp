@@ -32,7 +32,7 @@ import (
 //
 // # 三条铁律（与手动动词同源）
 //
-//   - 不隐式提交：有脏层就跳过这个项目的同步，如实报数量
+//   - 不隐式提交：有工作层就跳过这个项目的同步，如实报数量
 //   - 不强推：只接受快进，历史改写一律拒绝
 //   - 冲突不静默：进队列、进状态输出、常驻直到人工处理
 //
@@ -107,7 +107,7 @@ func (s *Server) syncOnce(project string, rm config.Remote, onlyPending bool) {
 	// 架构定位：节点间流动的是命令流，工作层是唯一日常状态；
 	// Git commit 不是本地要维护的对象，而是「把当前工作层快照给外部
 	// Git 仓库看」时随手折出来的书签。所以这里不再要求调用方先手动
-	// commit——有脏层就当场折叠，折完接着推。
+	// commit——有工作层就当场折叠，折完接着推。
 	//
 	// 必须走 commitRepo 而不是直接 repo.Commit：它会把新 head 记进
 	// lastCommits。不记的话，下一轮 checkExternalUpdates 会把**自己**
@@ -578,7 +578,7 @@ func (s *Server) syncWorkWithRemote(project string, rm config.Remote, repo *gits
 
 	// 同步走命令流：推与拉都是「位点之后的命令 + 按需补对象」。
 	//
-	// 这里不再读取脏层快照——脏层只是命令流在本机的一种落点，
+	// 这里不再读取工作层快照——工作层只是命令流在本机的一种落点，
 	// 不是同步的数据源。两个方向共用 applyOps / commitOpsLocal，
 	// 因此「对端推给我」和「我主动拉」的落地行为完全一致。
 	return s.syncOpsWithRemote(client, configRemote{

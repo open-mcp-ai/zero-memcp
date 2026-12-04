@@ -249,7 +249,7 @@ func validateWatchAddr(project, branch, path string) error {
 // agent 停机期间对端写进来的东西会被当场抹平——status 永远报「没变化」，
 // 唤醒链就断在最需要它的那一刻。
 func (h *TreeWatchHub) Add(identity string, w TreeWatch, reanchor bool) error {
-	// 兜底校验放在唯一入口：不管哪个动词写关注，都不可能落下脏记录。
+	// 兜底校验放在唯一入口：不管哪个动词写关注，都不可能落下不完整的记录。
 	if err := validateWatchAddr(w.Project, w.Branch, w.Path); err != nil {
 		return err
 	}

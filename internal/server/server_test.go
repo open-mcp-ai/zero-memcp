@@ -53,7 +53,7 @@ mode = "rwxr-xr-x"
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	// 仓库的脏层写者是后台 goroutine：不关就会在 TempDir 清理时
+	// 仓库的工作层写者是后台 goroutine：不关就会在 TempDir 清理时
 	// 继续往仓库目录写文件，撞上 RemoveAll。Close 幂等，测试里
 	// 显式再关一次也无害。
 	t.Cleanup(func() { _ = srv.Close() })
@@ -452,7 +452,7 @@ mode  = "rwx------"
 
 	tok := mintToken(t, dataDir, "zero")
 
-	// put 只进脏层，不自动推进分支。
+	// put 只进工作层，不自动推进分支。
 	_, _ = callMCP(t, srv, tok, "put -- 1")
 	_, _ = callMCP(t, srv, tok, "put -- 2")
 	if n := repo.Pending("zero"); n != 2 {

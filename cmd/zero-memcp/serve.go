@@ -149,6 +149,11 @@ func runServe(args []string) int {
 	if *listen != "" {
 		cfg.Listen = *listen
 	}
+	// 端口即实例互斥：让 New 在碰数据目录之前把监听面占住。
+	//
+	// 只在这里打开：库用户与测试会同时存在几十个实例（各自临时目录），
+	// 而端口是机器级资源——默认去绑 1729 会和正在跑的服务打架。
+	cfg.ClaimListeners = true
 
 	// 尽早打启动时钟：冷启动的分段耗时从这里开始算。
 	server.StartStartupClock()

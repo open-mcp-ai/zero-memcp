@@ -272,7 +272,7 @@ func (s *Server) semanticDelta(cached *vecindex.Index, prints map[string]string)
 			// 旁路：blob hash 与上一轮相同 → 内容一定没变 → 不必读盘。
 			//
 			// 判据只需要三件事同时成立，缺一不可：
-			//   1. 这个块有 blob hash（脏层也有，写的时候就算过）
+			//   1. 这个块有 blob hash（工作层也有，写的时候就算过）
 			//   2. 与上一轮记下的 hash 相同
 			//   3. 指纹表里有它，且当前缓存里确实有这条向量
 			//

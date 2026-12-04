@@ -47,15 +47,14 @@ func (r *Repo) MergeInto(branch, other string) (MergeResult, error) {
 	}
 	defer release()
 
-	unlockDirty := r.lockDirty()
-	defer unlockDirty()
-
-	// 脏层里还有未提交的东西时拒绝合并。
+	// 工作层里还有未提交的东西时拒绝合并。
 	//
-	// 理由：合并会推进分支指针，而脏层是「相对旧指针的改动」。
-	// 先提交再合并，脏层的语义才清晰；否则合并后的树里，
-	// 脏层的改动会以「未提交」的形态漂浮在一个新基线上。
-	dirs, err := r.listDirtyDirs(normRef)
+	// 理由：合并会推进分支指针，而工作层是「相对旧指针的改动」。
+	// 先提交再合并，工作层的语义才清晰；否则合并后的树里，
+	// 工作层的改动会以「未提交」的形态漂浮在一个新基线上。
+	// 判据是「还没折叠的改动」，不是「工作层非空」：折叠之后工作层文件
+	// 仍然在（书签不消费主体），那种状态是可以合并的。
+	dirs, err := r.unsealedDirs(normRef)
 	if err != nil {
 		return MergeResult{}, err
 	}

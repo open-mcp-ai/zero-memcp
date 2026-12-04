@@ -67,14 +67,42 @@ ZERO_MEMCP_CONFIG=~/.zero-memcp/zero-memcp.test.toml \
 docker compose up -d
 ```
 
-四者必须一起换：只换端口不换数据目录，两份会抢同一个 `instance.lock`
-（第二份直接拒绝启动）。
+四者必须一起换：只换端口不换数据目录，两份会写同一份 `data/` 而没有任何东西拦着。
 
-## 迁移已有宿主机进程到容器
+## 实例互斥是怎么做的
 
-若宿主机上正在跑原生 `zero-memcp serve`：两者共用同一份 `data/` 与 `instance.lock`，必须先停宿主机进程再起容器：
+**抢占监听端口**，不是锁文件。`serve` 在碰数据目录之前先把每个 `[[listen]]` 绑住，
+绑不上就退出——端口随进程消失，内核回收，没有需要人清理的残留状态。
 
-```bash
-pkill -f 'zero-memcp serve' && sleep 3
-docker compose up -d
+所以另一份已经在跑时，报错长这样：
+
 ```
+cannot listen on 0.0.0.0:1729: listen tcp 0.0.0.0:1729: bind: address already in use
+  another zero-memcp is most likely already running on this machine.
+  if it serves /data, stop it first: two instances must not write one data directory.
+  if you meant to run a second instance, give it its own data directory and its own port.
+```
+
+先找它，不要动文件：
+
+```powershell
+tasklist /FI "IMAGENAME eq zero-memcp.exe"     # 宿主上还有一份在跑？
+netstat -ano | findstr :1729                   # 最后一列是占着端口的 PID
+```
+
+停掉它（它是服务就 `sc stop <服务名>`，不是就 `taskkill /PID <PID>`），再起容器。
+Linux/macOS 上是 `pkill -f 'zero-memcp serve'`。
+
+### 为什么不用数据目录上的文件锁
+
+早先用的就是 `<data>/system/instance.lock` 上的内核文件锁，拆掉是因为它修不好：
+
+- **Windows 的 `LockFileEx` 不跨 Docker Desktop 的 bind mount**。宿主的强制锁传不到
+  容器里的 `flock`：容器 flock 成功、truncate 成功，写 PID 那一步才被宿主拒掉，
+  报 `write /data/system/instance.lock: input/output error`——指向磁盘，实际是并发写者。
+- Solaris / AIX / plan9 / js / wasip1 没有 `syscall.Flock`，而 build tag 是 `!windows`。
+- 它留下一个每次出事都有人想去删的产物，而删它对内核锁毫无作用。
+
+取舍说清楚：端口互斥只在「两个实例用同一个端口」时生效。「同一份 data 目录 + 两个
+不同端口」是有意去掉保护的动作，没有东西会拦你——启动日志会原原本本打出数据目录路径。
+

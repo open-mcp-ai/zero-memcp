@@ -8,11 +8,11 @@ import (
 
 // 内容树缓存不许改变答案。
 //
-// 缓存键取「已提交树 + 脏层指纹」，所以任何一次改动都必须换键。
+// 缓存键取「已提交树 + 工作层指纹」，所以任何一次改动都必须换键。
 // 这里把四类改动逐条走一遍，每次都与「绕开缓存直接算」的结果比对。
 //
-// 第 ② 条是重点：把一个已有路径改成新内容，脏层**条数不变**——
-// 只记「脏层有几条」的实现会在这里静默给出过期答案，而这正是
+// 第 ② 条是重点：把一个已有路径改成新内容，工作层**条数不变**——
+// 只记「工作层有几条」的实现会在这里静默给出过期答案，而这正是
 // 「靠失效逻辑」那条路会踩的坑，所以键取的是内容指纹。
 func TestContentTreeCacheNeverChangesTheAnswer(t *testing.T) {
 	srv, _ := setupMountServer(t)
@@ -39,7 +39,7 @@ func TestContentTreeCacheNeverChangesTheAnswer(t *testing.T) {
 
 	check("空分支")
 
-	// ① 新写（脏层多一条）
+	// ① 新写（工作层多一条）
 	if err := repo.Write(branch, "a.md", []byte("一"), gitstore.ModeContent); err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestContentTreeCacheNeverChangesTheAnswer(t *testing.T) {
 	}
 	check("再写一条")
 
-	// ② 改已有路径的内容：脏层条数不变，树必须变
+	// ② 改已有路径的内容：工作层条数不变，树必须变
 	before, _ := srv.currentContentTree(project, branch)
 	if err := repo.Write(branch, "a.md", []byte("一改"), gitstore.ModeContent); err != nil {
 		t.Fatal(err)
@@ -59,7 +59,7 @@ func TestContentTreeCacheNeverChangesTheAnswer(t *testing.T) {
 		t.Fatal("改了内容但内容树没变——缓存给了过期答案")
 	}
 
-	// ③ 提交（已提交树变，脏层清空）
+	// ③ 提交（已提交树变，工作层清空）
 	if _, err := repo.Commit(branch, "seed"); err != nil {
 		t.Fatal(err)
 	}

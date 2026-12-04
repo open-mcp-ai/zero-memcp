@@ -64,7 +64,7 @@ type Repo struct {
 	// Path 是仓库目录（通常以 .git 结尾）。
 	Path string
 
-	// dirtySyncPending 记录已写但未 fsync 的脏文件（见 SyncDirtyNow）。
+	// dirtySyncPending 记录已写但未 fsync 的工作层文件（见 SyncDirtyNow）。
 	dirtySyncPending sync.Map
 	// treeCache 按 tree SHA 缓存解析好的树条目（sha -> []treeItem）。
 	//
@@ -83,9 +83,9 @@ type Repo struct {
 	// treeCacheCount 记录已缓存的 tree 数量（sync.Map 没有 Len 的廉价版）。
 	treeCacheCount atomic.Int64
 
-	// dirtyCache 是脏层节点的进程内缓存（ref\x00dir -> *dirtyNode）。
+	// dirtyCache 是工作层节点的进程内缓存（ref\x00dir -> *dirtyNode）。
 	//
-	// 没有它，每次写入都要把整个脏文件读出来解析一遍算差量——
+	// 没有它，每次写入都要把整个工作层文件读出来解析一遍算差量——
 	// 实测 3000 条同目录写入，单条成本仍然从 0.24ms 涨到 1.15ms。
 	// 有了它，写入是纯内存改一个 map + append 一行。
 	dirtyCache sync.Map
@@ -106,7 +106,7 @@ type Repo struct {
 	// 倒排扫描的内层，于是一次查询要跑几千上万次，11 秒全耗在这个读文件上。
 	//
 	// 为什么可以缓存：锁只有本进程会改（LockBranch / UnlockBranch），
-	// 而数据目录由 instance.lock 保证单实例独占。两个失效点都在这两个
+	// 而数据目录由端口独占保证单实例（见 server.New）。两个失效点都在这两个
 	// 函数里，改完置 nil 即可。
 	//
 	// 存的是「整份锁表」而不是单个分支：首次访问走一次目录，之后全部
@@ -114,7 +114,10 @@ type Repo struct {
 	// 仍要回一次盘——而那恰好是最常见的情形。
 	lockCache atomic.Pointer[map[string]string]
 
-	// writer 是单线程脏层写者。Write/Delete 只把任务投递进队列就返回；
+	// reap 保护「回收删工作层文件」与「读者读文件」不重叠（见 dirty.go）。
+	reap reapGate
+
+	// writer 是单线程工作层写者。Write/Delete 只把任务投递进队列就返回；
 	// Read/List/Commit 会排一个 barrier，保证此前已接受的任务先处理完。
 	writerOnce sync.Once
 	writerCh   chan dirtyTask
@@ -166,7 +169,7 @@ func (r *Repo) lockWriter(what string) (func(), error) {
 	}
 }
 
-// dirtySyncPending 记录「已写但还没 fsync」的脏文件路径。
+// dirtySyncPending 记录「已写但还没 fsync」的工作层文件路径。
 //
 // 为什么不每次写都 fsync：绝大多数崩溃是进程崩溃而不是断电，
 // 页缓存还在，数据不会丢。真正需要防的是断电/内核崩，而那种情况
@@ -178,10 +181,10 @@ func (r *Repo) markDirtyForSync(path string) {
 	r.dirtySyncPending.Store(path, struct{}{})
 }
 
-// SyncDirtyNow 把所有待刷盘的脏文件 fsync 落盘，并清空待刷集合。
+// SyncDirtyNow 把所有待刷盘的工作层文件 fsync 落盘，并清空待刷集合。
 //
 // 调用时机：后台维护环每几秒一次，以及 Close 之前。
-// 目录项也要同步——新建的脏文件只有目录项落盘后才真的存在。
+// 目录项也要同步——新建的工作层文件只有目录项落盘后才真的存在。
 func (r *Repo) SyncDirtyNow() error {
 	var paths []string
 	r.dirtySyncPending.Range(func(k, _ any) bool {
@@ -217,7 +220,7 @@ func (r *Repo) SyncDirtyNow() error {
 // 必须用 os.O_WRONLY 打开，不能用 os.Open（只读）。Windows 的
 // FlushFileBuffers 要求句柄带 GENERIC_WRITE，只读句柄直接返回
 // ERROR_ACCESS_DENIED；而在 Unix 上只读 fd 也能 fsync。
-// 如果用只读打开，Windows 上的脏层批量刷盘会报：
+// 如果用只读打开，Windows 上的工作层批量刷盘会报：
 //
 //	dirty sync <proj>: sync …\@.dirty: Access is denied.
 //
@@ -258,8 +261,6 @@ func (r *Repo) Locker() Locker {
 	return r.lockerBox.Load().locker
 }
 
-func (r *Repo) rlockDirty() func() { return r.Locker().RLockDirty() }
-func (r *Repo) lockDirty() func()  { return r.Locker().LockDirty() }
 func (r *Repo) lockNode(ref, dir string) (func(), error) {
 	return r.Locker().LockNode(ref, dir)
 }
@@ -318,9 +319,9 @@ func OpenWith(path string, storage FS, locker Locker) (*Repo, error) {
 	if locker != nil {
 		r.lockerBox.Store(&lockerHolder{locker: locker})
 	}
-	// 脏层本身就是持久层，重启后直接生效；这里只清掉孤儿脏层
+	// 工作层本身就是持久层，重启后直接生效；这里只清掉孤儿工作层
 	// （所属分支已不存在）并统计还有多少改动等着折叠。
-	// 失败不影响打开：脏层文件读不出来最多让那个目录退回干净层。
+	// 失败不影响打开：工作层文件读不出来最多让那个目录退回历史层。
 	_, _ = r.Recover()
 	return r, nil
 }
@@ -595,18 +596,23 @@ func (r *Repo) TreeOfCommit(sha string) (string, error) {
 	return c.Tree, nil
 }
 
-// List 列出某个分支下的全部条目（干净树 + 脏层覆盖）。
+// List 列出某个分支下的全部条目（干净树 + 工作层覆盖）。
 func (r *Repo) List(ref string) ([]Entry, error) {
 	if err := r.syncDirtyWriter(); err != nil {
 		return nil, fmt.Errorf("process dirty write queue: %w", err)
 	}
+	release, rerr := r.beginWorkLayerRead()
+	if rerr != nil {
+		return nil, rerr
+	}
+	defer release()
 	c, err := r.commitOf(ref)
 	if err != nil {
 		return nil, err
 	}
 	baseTree := c.Tree
 
-	// 干净层：分支可能还没有任何提交，那就从空树开始。
+	// 历史层：分支可能还没有任何提交，那就从空树开始。
 	out := map[string]Entry{}
 	if baseTree != "" {
 		if err := r.loadTree(baseTree, "", out); err != nil {
@@ -614,26 +620,21 @@ func (r *Repo) List(ref string) ([]Entry, error) {
 		}
 	}
 
-	// 脏层：把每个被改过的目录覆盖上去。
+	// 工作层：把每个被改过的目录覆盖上去。
 	//
-	// 只在目录粒度做覆盖，不展开成路径 map：脏文件里存的是
-	// 「这个目录下的哪些名字被换成了什么」，与干净层一一对应。
-	unlockDirty := r.rlockDirty()
-	dirs, err := r.listDirtyDirs(ref)
+	// 只在目录粒度做覆盖，不展开成路径 map：工作层文件里存的是
+	// 「这个目录下的哪些名字被换成了什么」，与历史层一一对应。
+	nodes, err := r.listDirtyNodes(ref)
 	if err != nil {
-		unlockDirty()
 		return nil, err
 	}
-	for _, dir := range dirs {
-		n, err := r.loadDirtyNode(ref, dir)
-		if err != nil || n == nil {
-			continue
-		}
+	for _, dir := range sortedDirNames(nodes) {
+		n := nodes[dir]
 		prefix := ""
 		if dir != "" {
 			prefix = dir + "/"
 		}
-		// 目录被整体替换时，先把干净层里该目录下的旧条目清掉。
+		// 目录被整体替换时，先把历史层里该目录下的旧条目清掉。
 		for name := range n.set {
 			delete(out, prefix+name)
 		}
@@ -650,7 +651,6 @@ func (r *Repo) List(ref string) ([]Entry, error) {
 			delete(out, prefix+name)
 		}
 	}
-	unlockDirty()
 
 	list := make([]Entry, 0, len(out))
 	for _, e := range out {
@@ -671,29 +671,30 @@ func (r *Repo) List(ref string) ([]Entry, error) {
 	return list, nil
 }
 
-// Read 读出一个文件的全部内容（脏层优先）。
+// Read 读出一个文件的全部内容（工作层优先）。
 func (r *Repo) Read(ref, path string) ([]byte, error) {
 	if err := r.syncDirtyWriter(); err != nil {
 		return nil, fmt.Errorf("process dirty write queue: %w", err)
 	}
+	release, rerr := r.beginWorkLayerRead()
+	if rerr != nil {
+		return nil, rerr
+	}
+	defer release()
 	normRef := normalizeRef(ref)
 	dir, name := splitDirName(path)
 
-	// ① 脏层优先：刚投递的内容也必须读得到。
+	// ① 工作层优先：刚投递的内容也必须读得到。
 	//    记忆服务最常见的动作就是「写一条，马上读回来确认」。
-	unlockDirty := r.rlockDirty()
 	n, err := r.loadDirtyNode(normRef, dir)
 	if err != nil {
-		unlockDirty()
 		return nil, err
 	}
 	if n != nil {
 		if gone := n.del[name]; gone {
-			unlockDirty()
 			return nil, fmt.Errorf("%s does not exist (deleted, not yet committed)", path)
 		}
 		if e, ok := n.set[name]; ok && e.Mode != "40000" {
-			unlockDirty()
 			typ, body, err := r.readObject(e.SHA)
 			if err != nil {
 				return nil, err
@@ -704,9 +705,8 @@ func (r *Repo) Read(ref, path string) ([]byte, error) {
 			return body, nil
 		}
 	}
-	unlockDirty()
 
-	// ② 干净层
+	// ② 历史层
 	c, err := r.commitOf(ref)
 	if err != nil {
 		return nil, err
@@ -743,25 +743,26 @@ func (r *Repo) Stat(ref, path string) (Entry, bool, error) {
 	if err := r.syncDirtyWriter(); err != nil {
 		return Entry{}, false, fmt.Errorf("process dirty write queue: %w", err)
 	}
+	release, rerr := r.beginWorkLayerRead()
+	if rerr != nil {
+		return Entry{}, false, rerr
+	}
+	defer release()
 	normRef := normalizeRef(ref)
 	dir, name := splitDirName(path)
 
 	e := Entry{Path: strings.Trim(path, "/")}
 
-	// ① 脏层优先：刚写入还没提交的文件也必须能 stat 到。
-	unlockDirty := r.rlockDirty()
+	// ① 工作层优先：刚写入还没提交的文件也必须能 stat 到。
 	n, err := r.loadDirtyNode(normRef, dir)
 	if err != nil {
-		unlockDirty()
 		return Entry{}, false, err
 	}
 	if n != nil {
 		if gone := n.del[name]; gone {
-			unlockDirty()
 			return Entry{}, false, nil
 		}
 		if it, ok := n.set[name]; ok && it.Mode != "40000" {
-			unlockDirty()
 			e.Mode = it.Mode
 			e.Hash = it.SHA
 			if typ, body, rerr := r.readObject(it.SHA); rerr == nil && typ == "blob" {
@@ -771,9 +772,8 @@ func (r *Repo) Stat(ref, path string) (Entry, bool, error) {
 			return e, true, nil
 		}
 	}
-	unlockDirty()
 
-	// ② 干净层
+	// ② 历史层
 	c, err := r.commitOf(normRef)
 	if err != nil {
 		return Entry{}, false, err
@@ -888,7 +888,7 @@ func (r *Repo) dirtyWorker() {
 	}
 }
 
-// Barrier 等待脏写入队列排空：返回时，此前投递的写入都已经落进脏层。
+// Barrier 等待工作层写入队列排空：返回时，此前投递的写入都已经落进工作层。
 //
 // 为什么需要它：Write 只承诺「已投递」（见其注释），而调用方往往要在
 // 回包里写「ok」。只投递就回 ok 的后果实测过——put 回了 ok、路径也对，
@@ -909,7 +909,7 @@ func (r *Repo) syncDirtyWriter() error {
 		if down != nil {
 			<-down
 		}
-		// 已关闭的 worker 已经把队列排空了，磁盘脏层可直接读取；
+		// 已关闭的 worker 已经把队列排空了，磁盘工作层可直接读取；
 		// 关闭时的异步错误由 Close 返回，不重复污染只读操作。
 		return nil
 	}
@@ -947,7 +947,7 @@ func (r *Repo) Close() error {
 	close(r.writerCh)
 	release()
 	<-down
-	// 关停前把待刷盘的脏文件落盘：正常停机不该丢掉最后几条写入。
+	// 关停前把待刷盘的工作层文件落盘：正常停机不该丢掉最后几条写入。
 	if err := r.SyncDirtyNow(); err != nil && r.writerErr == nil {
 		r.writerErr = err
 	}
@@ -956,12 +956,12 @@ func (r *Repo) Close() error {
 	return r.writerErr
 }
 
-// Write 把内容投递进脏写入队列。
+// Write 把内容投递进工作层写入队列。
 //
 // 语义：只承诺「已投递」。不等待落盘，不等待提交，返回即表示
 // 已进入单写者队列。若队列已满则报错拒绝（调用方知晓未被采纳）。
 func (r *Repo) Write(ref, path string, data []byte, mode Mode) error {
-	// 分支名在这里就要拦：脏层目录同样按它拼路径（dirty/<branch>/），
+	// 分支名在这里就要拦：工作层目录同样按它拼路径（dirty/<branch>/），
 	// 越界写入不经过 ref 文件，updateRef 的校验管不到。
 	if err := ValidateBranch(normalizeRef(ref)); err != nil {
 		return err
@@ -1044,9 +1044,6 @@ func (r *Repo) applyDirtyWrite(ref, path string, data []byte, mode Mode) error {
 		return err
 	}
 
-	unlockDirty := r.rlockDirty()
-	defer unlockDirty()
-
 	unlock, lerr := r.lockDirtyFile(normRef, dir)
 	if lerr != nil {
 		return lerr
@@ -1080,9 +1077,6 @@ func (r *Repo) applyDirtyDelete(ref, path string) error {
 	normRef := normalizeRef(ref)
 	dir, name := splitDirName(path)
 
-	unlockDirty := r.rlockDirty()
-	defer unlockDirty()
-
 	unlock, lerr := r.lockDirtyFile(normRef, dir)
 	if lerr != nil {
 		return lerr
@@ -1111,70 +1105,73 @@ func (r *Repo) applyDirtyDelete(ref, path string) error {
 	return r.saveDirtyNode(normRef, dir, n)
 }
 
-// Flush 等待当前排队的全部脏写入完成落盘。
+// Flush 等待当前排队的全部写入完成落盘。
 func (r *Repo) Flush() error {
 	return r.syncDirtyWriter()
 }
 
 // Pending 返回某分支（或全部分支）待提交的条数。
 //
-// 「条数」= 脏层里被改动过的名字总数（含墓碑）。它是判断
-// 「有没有东西等着被折叠」的唯一依据——不再有第二份内存账本。
+// 「待提交」= 内容还没进 base 提交的那些（含墓碑），不是「工作层里有什么」——
+// commit 之后工作层文件仍在，但水位认得出它们已折叠，不计入这里。
+// 它是判断「要不要折叠」的唯一依据，不再有第二份内存账本。
 func (r *Repo) Pending(ref ...string) int {
 	_ = r.syncDirtyWriter()
-	unlockDirty := r.rlockDirty()
-	defer unlockDirty()
+	release, rerr := r.beginWorkLayerRead()
+	if rerr != nil {
+		return 0
+	}
+	defer release()
 	return r.pendingOnDisk(ref...)
 }
 
-// pendingOnDisk 在已持 dirtyMu 的前提下统计脏层条目数。
+// pendingOnDisk 统计「还没折叠」的条目数。
+//
+// 只扫一遍：早先是「先 unsealedRefs 挑出分支，再对每个分支 unsealedDirs」，
+// 同一批目录被 walk 两次、节点被 load 三次。
 func (r *Repo) pendingOnDisk(ref ...string) int {
-
 	count := func(name string) int {
-		dirs, err := r.listDirtyDirs(name)
+		nodes, err := r.unsealedNodes(name)
 		if err != nil {
 			return 0
 		}
 		total := 0
-		for _, d := range dirs {
-			n, err := r.loadDirtyNode(name, d)
-			if err != nil || n == nil {
-				continue
-			}
+		for _, n := range nodes {
 			total += n.count()
 		}
 		return total
 	}
-
 	if len(ref) > 0 && ref[0] != "" {
 		return count(normalizeRef(ref[0]))
 	}
-	refs, err := r.dirtyRefs()
+	branches, err := r.workLayerBranches()
 	if err != nil {
 		return 0
 	}
 	total := 0
-	for _, name := range refs {
+	for _, name := range branches {
 		total += count(name)
 	}
 	return total
 }
 
-// Commit 把脏层折叠成 Git 对象并推进 ref。
+// Commit 把工作层折叠成 Git 对象并推进 ref。
 //
-// 全程持全局写锁：折叠必须看到一份不动的脏层，否则
-// 「读一半的脏节点 + 改了一半的脏节点」会写出一个从未存在过的树。
+// 提交是一枚**书签**，不是一次搬运：它把工作层描述的内容折成对象、
+// 推进 ref，然后记下「折了哪些文件、当时是什么内容」。工作层文件不动，
+// 读的人因此不需要与写的人互斥（见 docs/DESIGN-WORKLAYER.md 第十二节）。
 //
 // 顺序（任一步崩溃都可重试，因为对象是内容寻址的）：
 //
-//	① 每个脏目录 → 一个 tree 对象
+//	① 每个工作层目录 → 一个 tree 对象
 //	② 自底向上把新 tree 挂进祖先目录
 //	③ 写 commit 对象
 //	④ 原子替换 ref          ← 唯一的提交点
-//	⑤ 删脏层
+//	⑤ 记折叠水位
 //
-// ④ 之后 ⑤ 之前崩溃：ref 已前进但脏文件还在。下次 Commit 会发现
-// 脏层描述的内容已经在 ref 里（折叠是幂等的），于是直接清掉它。
+// ④ 之后 ⑤ 之前崩溃：ref 已前进但水位没落。工作层文件照旧在，于是它
+// 仍被算作待提交——下次 Commit 认出「内容已经在 ref 里」，只补水位、
+// 不再造一个空提交。回收是独立动作，晚一点发生没有正确性代价。
 func (r *Repo) Commit(ref, message string) (string, error) {
 	normRef := normalizeRef(ref)
 	// 折叠要读 dirty/<branch>/ 并推进 refs/heads/<branch>，两处都拼路径。
@@ -1191,10 +1188,20 @@ func (r *Repo) Commit(ref, message string) (string, error) {
 	}
 	defer release()
 
-	unlockDirty := r.lockDirty()
-	defer unlockDirty()
+	// 用磁盘内容折叠，不信缓存。
+	//
+	// 这里丢掉该分支的节点缓存有两条理由：
+	//   - barrier 已经把本进程的写队列排空，磁盘是权威状态；
+	//   - 同一进程里可能存在**另一个** Repo 对象指向同一个仓库目录
+	//     （测试、以及任何绕过 ProjectStore 直接 Init 的代码），
+	//     它的写入不会通知这里的缓存。迁移前这个问题被「提交后
+	//     RemoveAll + dropDirtyCache」掩盖着；现在文件留在原地，
+	//     陈旧的缓存会让折叠漏掉内容，而漏掉的内容再也不会被折进去。
+	r.dropDirtyCache(normRef)
 
-	dirs, err := r.listDirtyDirs(normRef)
+	// 只折叠「还没折叠」的目录：内容与水位一致的目录已经进了 base，
+	// 再折一次结果相同，但会把水位算乱、把提交时间浪费在没变的东西上。
+	dirs, err := r.unsealedDirs(normRef)
 	if err != nil {
 		return "", err
 	}
@@ -1215,10 +1222,10 @@ func (r *Repo) Commit(ref, message string) (string, error) {
 		baseTree = old.Tree
 	}
 
-	// 折叠：脏目录 + 它们的全部祖先，按深度降序（先算最深的子目录，
+	// 折叠：工作层目录 + 它们的全部祖先，按深度降序（先算最深的子目录，
 	// 再算它的父目录），逐层把新 tree SHA 挂上去。
 	//
-	// 为什么必须包含祖先：写 a/b/c.md 只会让 a/b 变脏，但 a 和根
+	// 为什么必须包含祖先：写 a/b/c.md 只会让 a/b 变成待提交，但 a 和根
 	// 的 tree 指针也得跟着换，否则新内容在历史上隐形。
 	needed := map[string]bool{}
 	for _, dir := range dirs {
@@ -1239,6 +1246,9 @@ func (r *Repo) Commit(ref, message string) (string, error) {
 	sortDirtyDirsDeepFirst(toFold)
 
 	patched := map[string]string{}
+	// folded 记录这一次折叠消费的节点：折叠成功后按它们落水位。
+	// 只记「有事实」的节点（count>0），空节点没有标水位的意义。
+	folded := map[string]*dirtyNode{}
 	for _, dir := range toFold {
 		items, cerr := r.cleanItemsAt(baseTree, dir)
 		if cerr != nil {
@@ -1247,6 +1257,9 @@ func (r *Repo) Commit(ref, message string) (string, error) {
 		n, lerr := r.loadDirtyNode(normRef, dir)
 		if lerr != nil {
 			return "", lerr
+		}
+		if n != nil && n.count() > 0 {
+			folded[dir] = n
 		}
 		items = applyDirty(items, n)
 		// 子目录已经算出新 SHA，最后叠上：新内容不能被子目录里的
@@ -1264,14 +1277,15 @@ func (r *Repo) Commit(ref, message string) (string, error) {
 		rootSHA = baseTree
 	}
 
-	// 折叠结果与当前树一模一样时，不要写空提交。
+	// 折叠结果与当前树一模一样时，不要写空提交，只补水位。
 	//
-	// 这个分支不是理论情况：④ 之后、⑤ 之前崩溃（或清理脏层失败）
-	// 会留下「ref 已前进、脏文件还在」的形态。注释一直声称下次
-	// Commit 会认出「已经折叠过」并直接清掉——但代码里没有这个判定，
-	// 于是每次重试都多一个内容相同的 commit，脏层却永远清不掉。
+	// 这不是理论情况：④ 之后、⑤ 之前崩溃（或被拒的写入在重试时被折叠）
+	// 会留下「ref 已前进、水位没落」的形态，此时工作层仍被算作待提交。
+	// 没有这条判定，每次重试都多一个内容相同的 commit，而 Pending 永不为零。
 	if rootSHA == baseTree && oldCommit != "" {
-		_ = r.clearDirtyRef(normRef)
+		// 内容已经在 base 里（上一次折叠成功但水位没落，或清理没跑）。
+		// 落水位即可让回收接管；工作层本身一个字节都不动。
+		_ = r.sealFolded(normRef, oldCommit, folded)
 		return oldCommit, nil
 	}
 
@@ -1290,10 +1304,13 @@ func (r *Repo) Commit(ref, message string) (string, error) {
 		return "", fmt.Errorf("update ref: %w", err)
 	}
 
-	// ⑤ 清脏层。失败不算提交失败：内容已经在 ref 里了，
-	//    残留的脏文件会在下一次 Commit 时被上面的「折叠结果与当前树
-	//    相同」判定识别为已折叠并清掉。
-	_ = r.clearDirtyRef(normRef)
+	// ⑤ 记折叠水位（不是删工作层）。
+	//
+	// 书签不消费主体：commit 只承诺「此刻的内容已经进了历史层」，
+	// 工作层保留原样。回收是独立的、按预算触发的动作（ReapSealedWorkLayer），
+	// 而且只删「内容与水位一致」的文件，所以这里失败也不会有任何数据问题——
+	// 最坏情况是工作层暂时不缩，下一次折叠重标一次水位。
+	_ = r.sealFolded(normRef, commitSHA, folded)
 	return commitSHA, nil
 }
 
@@ -1349,7 +1366,7 @@ func (r *Repo) writeTreeItems(items []treeItem) (string, error) {
 
 // rebuildAncestors 从 patched 出发自底向上重建祖先目录，返回新的根 tree。
 //
-// 只处理「被脏节点触及的目录」的祖先链，深度通常 2~4 层，
+// 只处理「被工作层节点触及的目录」的祖先链，深度通常 2~4 层，
 // 与树的规模无关。
 func (r *Repo) rebuildAncestors(baseTree string, patched map[string]string) (string, error) {
 	if sha, ok := patched[""]; ok {
@@ -1597,12 +1614,10 @@ func (r *Repo) Fork(from, to string) error {
 	if sha == "" {
 		return fmt.Errorf("branch %s does not exist", from)
 	}
-	// 重置/分叉时把目标分支的脏层清掉：重置就是放弃所有未提交状态，
+	// 重置/分叉时把目标分支的工作层清掉：重置就是放弃所有未提交状态，
 	// 继承源分支的纯净快照。不清掉的话，之前没提交的写入会叠加在
 	// 新快照上，看起来像「没重置干净」。
-	unlockDirty := r.lockDirty()
 	_ = r.clearDirtyRef(normTo)
-	unlockDirty()
 	return r.updateRef("refs/heads/"+normTo, sha)
 }
 
@@ -1722,73 +1737,59 @@ func normalizeRef(ref string) string {
 	return strings.TrimPrefix(ref, "refs/heads/")
 }
 
-// ── 脏层恢复 ──────────────────────────────────────────────────
+// ── 工作层恢复 ──────────────────────────────────────────────────
 //
-// 脏层本身就是持久层：每个被改过的目录一个文件，改了就原子替换。
+// 工作层本身就是持久层：每个被改过的目录一个文件，改了就原子替换。
 // 于是「恢复」不需要任何日志格式——扫一遍 dirty/<branch>/ 就够了，
 // 每个文件的内容就是那个目录的当前覆盖。
 //
 // 这与旧版 WAL 的差别值得记下来：WAL 记的是「发生过什么」（事件流），
-// 恢复要重放、要校验 CRC、要在坏行处截断。脏文件记的是「现在是什么」
+// 恢复要重放、要校验 CRC、要在坏行处截断。工作层文件记的是「现在是什么」
 // （状态快照），恢复只是读，没有重放，也没有「半行毒化后续记录」
-// 这类问题——一个坏文件最多让那个目录退回干净层。
+// 这类问题——一个坏文件最多让那个目录退回历史层。
 
 // RecoveryResult 报告一次启动恢复的概况。
 type RecoveryResult struct {
 	// Refs 是仍有未提交内容的逻辑分支名。
 	Refs []string
-	// Dirs 是恢复出来的脏目录数。
+	// Dirs 是恢复出来的工作层目录数。
 	Dirs int
-	// Entries 是脏层里被改动过的名字总数（含墓碑）。
+	// Entries 是工作层里被改动过的名字总数（含墓碑）。
 	Entries int
 }
 
-// Recover 扫描脏层，报告还有哪些分支有待折叠的改动。
+// Recover 扫描工作层，报告还有哪些分支有待折叠的改动。
 //
-// 它不改任何东西：脏文件已经是权威状态，重启后直接生效。
-// 唯一做的是清理「孤儿脏文件」——那些所属分支连 ref 都不存在的目录
+// 它不改任何东西：工作层文件已经是权威状态，重启后直接生效。
+// 唯一做的是清理「孤儿工作层文件」——那些所属分支连 ref 都不存在的目录
 // （比如分支被 archive 掉了），留着只会让 Pending 永远不为零。
 func (r *Repo) Recover() (RecoveryResult, error) {
 	var res RecoveryResult
 
-	refs, err := r.dirtyRefs()
+	branches, err := r.workLayerBranches()
 	if err != nil {
 		return res, err
 	}
 
-	unlockDirty := r.lockDirty()
-	defer unlockDirty()
-
-	for _, name := range refs {
-		dirs, derr := r.listDirtyDirs(name)
-		if derr != nil {
+	for _, name := range branches {
+		nodes, derr := r.unsealedNodes(name)
+		if derr != nil || len(nodes) == 0 {
 			continue
 		}
-		if len(dirs) == 0 {
-			continue
-		}
-		// 分支已不存在时保留脏层：它可能是有意的「暂存分支」，
+		// 分支已不存在时保留工作层：它可能是有意的「暂存分支」，
 		// 仅凭没有 ref 不足以判定数据是孤儿。archive/reset 会显式清理。
 		entries := 0
-		for _, d := range dirs {
-			n, lerr := r.loadDirtyNode(name, d)
-			if lerr != nil || n == nil {
-				continue
-			}
+		for _, n := range nodes {
 			entries += n.count()
 		}
-		if entries == 0 {
-			_ = r.clearDirtyRef(name)
-			continue
-		}
 		res.Refs = append(res.Refs, name)
-		res.Dirs += len(dirs)
+		res.Dirs += len(nodes)
 		res.Entries += entries
 	}
 	return res, nil
 }
 
-// Delete 把删除动作投递进脏写入队列。
+// Delete 把删除动作投递进工作层写入队列。
 func (r *Repo) Delete(ref, path string) error {
 	path = filepath.ToSlash(path)
 	// 与 Write 同理：墓碑写在 dirty/<branch>/ 里。
@@ -1808,19 +1809,19 @@ func (r *Repo) Deleted(ref string) []string {
 	if err := r.syncDirtyWriter(); err != nil {
 		return nil
 	}
-	unlockDirty := r.rlockDirty()
-	defer unlockDirty()
+	release, rerr := r.beginWorkLayerRead()
+	if rerr != nil {
+		return nil
+	}
+	defer release()
 	normRef := normalizeRef(ref)
-	dirs, err := r.listDirtyDirs(normRef)
+	nodes, err := r.listDirtyNodes(normRef)
 	if err != nil {
 		return nil
 	}
 	var out []string
-	for _, dir := range dirs {
-		n, err := r.loadDirtyNode(normRef, dir)
-		if err != nil || n == nil {
-			continue
-		}
+	for _, dir := range sortedDirNames(nodes) {
+		n := nodes[dir]
 		for name := range n.del {
 			path := name
 			if dir != "" {
@@ -2031,7 +2032,7 @@ type Change struct {
 // 纯哈希比较：同一个 SHA 必然同内容，不需要读任何 blob。
 //
 // from 为空串表示「和空树比」，即列出 to 的全部文件——
-// 第一次扫某个脏流分支时就是这个用法。
+// 第一次扫某个工作层流分支时就是这个用法。
 func (r *Repo) Diff(from, to string) ([]Change, error) {
 	// 两个参数可以是分支名，也可以是 40 位 commit SHA。
 	//
@@ -2212,20 +2213,18 @@ func (r *Repo) Branches() []string {
 	return out
 }
 
-// PendingRefs 列出脏层里有待折叠改动的分支名。
+// PendingRefs 列出工作层里有待折叠改动的分支名。
 // 先等写入队列排空，确保看到最新状态。
 func (r *Repo) PendingRefs() []string {
 	_ = r.syncDirtyWriter()
-	unlockDirty := r.rlockDirty()
-	defer unlockDirty()
-	refs, _ := r.dirtyRefs()
+	refs, _ := r.unsealedRefs()
 	return refs
 }
 
-// listAtCommit 列出一个具体 commit 的树（不进脏层）。
+// listAtCommit 列出一个具体 commit 的树（不进工作层）。
 //
-// 与 List 的区别：List 是「这条分支现在有什么」（含未折叠的脏层），
-// 这里问的是「那个 commit 当时有什么」——历史快照，不该被脏层污染。
+// 与 List 的区别：List 是「这条分支现在有什么」（含未折叠的工作层），
+// 这里问的是「那个 commit 当时有什么」——历史快照，不该被工作层污染。
 func (r *Repo) listAtCommit(sha string) ([]Entry, error) {
 	if err := validSHA(sha); err != nil {
 		return nil, err
@@ -2288,7 +2287,7 @@ func (r *Repo) BackpressureCount() int64 {
 // 两个数量级，全部花在重复的树遍历上。
 //
 // 调用方必须确认 SHA 属于当前分支：扫描时它来自 List(ref) 的同一份
-// 条目，天然成立。这条路径**不做权限判断、不看脏层**，它只是「按哈希
+// 条目，天然成立。这条路径**不做权限判断、不看工作层**，它只是「按哈希
 // 取内容」——内容寻址存储本来就是这个语义。
 func (r *Repo) ReadBlob(sha string) ([]byte, error) {
 	if sha == "" {

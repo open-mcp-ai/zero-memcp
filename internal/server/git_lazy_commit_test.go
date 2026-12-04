@@ -18,7 +18,7 @@ import (
 // 本地要维护的对象，而是「给外部 Git 仓库看」那一刻的产物。
 //
 // 这个测试把自动 commit 彻底关掉（interval=0 count=0），写一条记忆
-// 让它躺在脏层里，然后对 Git 远端跑一轮 sync：必须当场折叠并推上去，
+// 让它躺在工作层里，然后对 Git 远端跑一轮 sync：必须当场折叠并推上去，
 // 而不是报「N uncommitted change(s); commit before syncing」。
 func TestGitPushSnapshotsDirtyWorkLayer(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
@@ -82,12 +82,12 @@ auto_sync = true
 	}
 	t.Cleanup(func() { _ = srv.Close() })
 
-	// 写一条记忆，**不 commit**——它就躺在脏层里。
+	// 写一条记忆，**不 commit**——它就躺在工作层里。
 	if err := repo.Write("main.record", "uncommitted.md", []byte("还没说出口\n"), gitstore.ModeContent); err != nil {
 		t.Fatal(err)
 	}
 	if got := repo.Pending(); got == 0 {
-		t.Fatal("测试前提：此时必须有未提交的脏层")
+		t.Fatal("测试前提：此时必须有未提交的工作层")
 	}
 
 	// 对 Git 远端跑一轮同步。
@@ -98,9 +98,9 @@ auto_sync = true
 	rm := cf.Remotes[0]
 	srv.syncOnce("daily", rm, false)
 
-	// ① 本地脏层被折成了 commit。
+	// ① 本地工作层被折成了 commit。
 	if got := repo.Pending(); got != 0 {
-		t.Fatalf("同步后脏层应被折叠，仍有 %d 条未提交", got)
+		t.Fatalf("同步后工作层应被折叠，仍有 %d 条未提交", got)
 	}
 
 	// ② 远端真的收到了这条记忆的内容。
@@ -119,7 +119,7 @@ auto_sync = true
 
 // 推送时折叠出的 commit 必须被记住，不能被当成「外部 push」。
 //
-// 实测故障（2026-11-23）：syncOnce 直接调 repo.Commit 折叠脏层后，没把
+// 实测故障（2026-11-23）：syncOnce 直接调 repo.Commit 折叠工作层后，没把
 // 新 head 记进 lastCommits。下一轮 checkExternalUpdates 看到 head 变了，
 // 判定为外部推进，于是 refreshBranches 全量重扫那条分支——
 // weft@main.record 有 17,781 个路径，重扫期间写入请求全被堵住，
@@ -193,7 +193,7 @@ auto_sync = true
 
 	// 写一条不 commit 的记忆——**走服务端自己的写入路径**。
 	//
-	// 不能用测试自己的 repo 句柄写：句柄各自缓存脏层视图，服务端看不到
+	// 不能用测试自己的 repo 句柄写：句柄各自缓存工作层视图，服务端看不到
 	// 另一个句柄写的文件（生产里只有一个句柄，不存在这个问题）。
 	// 这条测试要验证的是服务端的行为，所以写入也必须经过服务端。
 	tok := mintRestricted(t, dataDir, auth.Claims{Sub: "zero", Cap: "rwx"})

@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/open-mcp-ai/zero-memcp/internal/config"
 )
@@ -341,9 +340,12 @@ func unmanagedBlock(text string) string {
 	return strings.Join(out, "\n")
 }
 
-// settingsMu 串行化写回。
+// settingsTok 串行化写回。
 //
 // 两个管理员同时点保存时，后一个会基于前一个的旧内容做行级定位——
 // 那正是「读到旧内容、写回整个文件」造成丢失的经典场景。
-// 这一层用包级互斥，因为配置文件是进程级的单一份。
-var settingsMu sync.Mutex
+// 这一层用包级令牌，因为配置文件是进程级的单一份。
+//
+// 用一槽 channel + 超时而不是 sync.Mutex：持有期间要读整个 toml、
+// 改行、写回，全是磁盘 I/O；Mutex 的后来者会无限期挂着（全局无锁门禁禁它）。
+var settingsTok = make(chan struct{}, 1)

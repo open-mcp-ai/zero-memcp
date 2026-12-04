@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -30,8 +29,10 @@ func TestSemanticLongDocDoesNotFailItsBatch(t *testing.T) {
 	const contextChars = maxEmbedChars
 
 	var (
-		mu        sync.Mutex
-		longestIn int // 后端实际收到过的最长输入（字符数）
+		// 后端实际收到过的最长输入（字符数）。
+		// 用 atomic 的 CAS 更新最大值，不用互斥锁：门禁禁全部 Mutex/RWMutex
+		// （internal/guard），而 httptest 的 handler 与测试主体是两个协程。
+		longestIn atomic.Int64
 		calls     atomic.Int64
 	)
 
@@ -45,11 +46,12 @@ func TestSemanticLongDocDoesNotFailItsBatch(t *testing.T) {
 		// 任何一条超长 → 整批 413，和 Ollama 的行为一致
 		for _, s := range req.Input {
 			n := len([]rune(s))
-			mu.Lock()
-			if n > longestIn {
-				longestIn = n
+			for {
+				cur := longestIn.Load()
+				if int64(n) <= cur || longestIn.CompareAndSwap(cur, int64(n)) {
+					break
+				}
 			}
-			mu.Unlock()
 			if n > contextChars {
 				w.WriteHeader(http.StatusRequestEntityTooLarge)
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -118,11 +120,9 @@ func TestSemanticLongDocDoesNotFailItsBatch(t *testing.T) {
 		t.Fatalf("应有 3 条向量（长文档截断后也应成功），实际 %d", got)
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
 	// 后端应当既收到过超限的原文（第一次尝试），也收到过截断后的合法长度。
 	// 只断言「最终不超过上限」是测不出截断的：上限内本来就会成功。
-	if longestIn <= contextChars {
+	if longestIn.Load() <= int64(contextChars) {
 		t.Fatalf("后端从未收到超过 %d 字符的输入，说明这片根本没超限，测试没测到截断", contextChars)
 	}
 	if calls.Load() < 3 {

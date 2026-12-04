@@ -54,7 +54,7 @@ func TestTreeReplaceRefreshesOnlyChangedPaths(t *testing.T) {
 			t.Fatalf("dst 写 %s: %v", p, err)
 		}
 	}
-	// 两边都封箱：落进干净层，applyOp 才会走「已与本地一致 → 跳过」。
+	// 两边都封箱：落进历史层，applyOp 才会走「已与本地一致 → 跳过」。
 	for _, s := range []*Server{src, dst} {
 		tok := srcToken
 		if s == dst {

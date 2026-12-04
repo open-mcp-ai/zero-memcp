@@ -25,7 +25,7 @@ func TestSemanticDeltaSkipsReadsWhenHashUnchanged(t *testing.T) {
 		proj = "blackegg/me"
 		br   = "fact"
 	)
-	// 必须 commit，否则块只在脏层，语义索引看不到它们。
+	// 必须 commit，否则块只在工作层，语义索引看不到它们。
 	for i := 0; i < 6; i++ {
 		if _, err := callMCP(t, srv, tok,
 			fmt.Sprintf("put %s@%s/fact/seed%d -- zzz-semantic-hash-seed-%d body", proj, br, i, i)); err != nil {

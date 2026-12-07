@@ -33,22 +33,34 @@ import (
 // 「这个路径的内容」。找不到任何条目就返回 nil——调用方据此回落成
 // 「文件不存在」，与不存在的文件走同一条路。
 func (s *Server) dirEntries(repo *gitstore.Repo, branch, dir string) ([]string, error) {
-	entries, err := repo.List(branch)
+	// ListUnder 而不是 List：后者为了填 Size 会把全库每个 blob 解压一遍
+	// （实测 15,809 条目 25 秒），而这里只要名字。read 一个轮次目录
+	// 曾经因此超时，而 read 其中的文件是 200ms。
+	paths, err := repo.ListUnder(branch, dir)
 	if err != nil {
-		return nil, err
-	}
-	prefix := strings.Trim(dir, "/") + "/"
-	var out []string
-	for _, e := range entries {
-		if strings.HasPrefix(e.Path, prefix) {
-			out = append(out, e.Path)
+		// 工作层整棵子树被替换时 ListUnder 拒绝回答（展开它正是它要
+		// 避开的开销）。这时退回全量，正确优先于快。
+		entries, lerr := repo.List(branch)
+		if lerr != nil {
+			return nil, lerr
 		}
+		prefix := strings.Trim(dir, "/") + "/"
+		out := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if strings.HasPrefix(e.Path, prefix) {
+				out = append(out, e.Path)
+			}
+		}
+		if len(out) == 0 {
+			return nil, nil
+		}
+		sort.Strings(out)
+		return out, nil
 	}
-	if len(out) == 0 {
+	if len(paths) == 0 {
 		return nil, nil
 	}
-	sort.Strings(out)
-	return out, nil
+	return paths, nil
 }
 
 // renderRound 把一轮渲染成一个可读单元。

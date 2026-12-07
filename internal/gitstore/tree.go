@@ -107,6 +107,95 @@ func (r *Repo) treeItems(sha string) ([]treeItem, error) {
 	return items, nil
 }
 
+// ListUnder 只回答「这个目录前缀下有哪些文件路径」。
+//
+// # 为什么它必须与 List 分开
+//
+// List 会为了填 Entry.Size 把每个 blob 都解压一遍，并算一遍 fileTimes。
+// 实测（2026-12-07，weft 15,809 条目）：这样走一遍 25 秒。
+//
+// 而 read 一个轮次目录只想知道「这底下有哪几个名字」——那 4 个文件读出来
+// 才有内容。先解压全库再丢掉，等于为读 4 个文件付 15,809 次的代价，
+// 于是 read <轮次目录> 超时，而 read <其中的文件> 是 200ms。
+// 同一个动词、差一个斜杠，快慢差两个数量级。
+//
+// 树对象走 treeCache（内容寻址，SHA 就是身份，不需要失效），
+// 所以只解压相对于该目录的那几层。
+func (r *Repo) ListUnder(ref, dir string) ([]string, error) {
+	if err := r.syncDirtyWriter(); err != nil {
+		return nil, fmt.Errorf("process dirty write queue: %w", err)
+	}
+	release, rerr := r.beginWorkLayerRead()
+	if rerr != nil {
+		return nil, rerr
+	}
+	defer release()
+
+	dir = strings.Trim(dir, "/")
+	set := map[string]bool{}
+
+	sha, err := r.TreeAt(ref, dir)
+	if err != nil {
+		return nil, err
+	}
+	if sha != "" {
+		var changes []Change
+		if err := r.collectTree(sha, dir, "content", &changes); err != nil {
+			return nil, err
+		}
+		for _, c := range changes {
+			set[strings.TrimPrefix(c.Path, "/")] = true
+		}
+	}
+
+	// 工作层：刚写入、还没折叠的内容也要读得到（「写一条马上读回来」
+	// 是记忆服务最常见的动作）。
+	nodes, err := r.listDirtyNodes(normalizeRef(ref))
+	if err != nil {
+		return nil, err
+	}
+	prefix := dir
+	if prefix != "" {
+		prefix += "/"
+	}
+	for _, n := range nodes {
+		for name := range n.set {
+			// 工作层里出现目录条目意味着整棵子树被替换。展开它要走
+			// loadTree，而那正是这里要避开的东西——退回全量 List，
+			// 正确优先于快。
+			if n.set[name].Mode == "40000" {
+				return nil, errListUnderFallback
+			}
+		}
+	}
+	for _, nd := range sortedDirNames(nodes) {
+		if nd != dir && !strings.HasPrefix(nd, prefix) {
+			continue
+		}
+		n := nodes[nd]
+		dp := ""
+		if nd != "" {
+			dp = nd + "/"
+		}
+		for name := range n.set {
+			set[dp+name] = true
+		}
+		for name := range n.del {
+			delete(set, dp+name)
+		}
+	}
+
+	out := make([]string, 0, len(set))
+	for p := range set {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// errListUnderFallback 让调用方退回全量 List。只在工作层整棵子树被替换时出现。
+var errListUnderFallback = fmt.Errorf("list under: working layer replaces a subtree; use List")
+
 // SubtreeChanged 报告两棵树在同一路径上的 SHA 是否不同。
 //
 // 两边都取不到（路径不存在）时算未变化：从无到有会被 Get 判定为

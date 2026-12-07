@@ -26,3 +26,9 @@ bin/
 /assets/*.so
 /assets/*.dll
 dist/
+
+# 本地分析/构建临时产物
+/.tmp-analysis/
+/.buildstage/
+/cmds.json
+/serve.log

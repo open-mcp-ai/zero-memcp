@@ -2682,14 +2682,31 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			// `recall 目录结构 日期优先` 仍然回三条、覆盖率 0.8、带整段正文——
 			// 读的人会以为「这就是那条设计记录」。真相是只命中了 目录/结构。
 			missKey := h.KeyTerm != "" && !h.KeyMatched
+			// 首条永远给正文。
+			//
+			// previewCut 已经这么承诺了（「否则一次查询可能一条正文都没有，
+			// 那等于没回答」），但 weak / missKey 绕过了它：实测 20 条真实
+			// 查询里有 5 条首条只给地址，调用方拿到的是一串路径加一句
+			// 「不肯定」，反而比没搜到更难用。
+			//
+			// 为什么警告仍然保留：它们说的不是「这一条没用」，是「小心，
+			// 它可能没答上」。警告就在头一行，正文不会再变成误导。
+			shareBody := i == 0 || (!brief && !weak && !missKey)
 			sb.WriteString(fmt.Sprintf("%s (%.2f)", virt, h.Score))
 			switch {
 			case missKey:
+				// 「只命中了到处都有的词」是一句容易说错的话。
+				//
+				// 它想表达的是「查询里最能分辨的那个词没出现」，而实测
+				// 被命中的常常是 折叠 这类真词，只是不那么稀——把它们
+				// 叫 everywhere 就是假话，而假话会让读的人去怀疑自己，
+				// 而不是怀疑这条命中。
 				sb.WriteString(fmt.Sprintf(
-					" [no %q - address only: this block only matched words that are everywhere]", h.KeyTerm))
+					" [no %q - the most distinctive query word is absent: matched %d of %d]",
+					h.KeyTerm, h.MatchedN, h.QueryN))
 			case weak:
 				sb.WriteString(fmt.Sprintf(
-					" [weak match - address only: %d of %d query words, below %.0f%%]",
+					" [weak match: %d of %d query words, below %.0f%%]",
 					h.MatchedN, h.QueryN, tn.MinCoverage*100))
 			case brief:
 				sb.WriteString(" [low relevance - address only]")
@@ -2732,16 +2749,21 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 					}
 				}
 			}
-			if !brief && !weak && !missKey && snip != "" {
+			if shareBody && snip != "" {
 				for _, line := range strings.Split(snip, "\n") {
 					sb.WriteString("    " + line + "\n")
 				}
 			}
+			// preview 必须与文本的判据一致。
+			//
+			// 早先它是 !brief——只看分数线。而文本在 weak / missKey 时也
+			// 收正文，于是 --json 的消费者读到 preview:true、snippet 有值，
+			// 人读的文本却没有那一段。两句话指向两个事实。
 			entry := map[string]any{
 				"addr":     virt,
 				"score":    h.Score,
 				"snippet":  snip,
-				"preview":  !brief,
+				"preview":  shareBody,
 				"coverage": h.Coverage,
 				"matched":  h.MatchedN,
 				"queryN":   h.QueryN,

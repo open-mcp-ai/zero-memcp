@@ -333,6 +333,31 @@ func OpenWith(path string, storage FS, locker Locker) (*Repo, error) {
 // git 协议广告里的 symref。它不是身份，也不该被当成权限判据。
 const DefaultBranch = "zero"
 
+// HeadBranch 读仓库 HEAD 指向的分支名。
+//
+// 为什么需要它：不带 @branch 的地址（read <轮次目录>）要落到一条分支上，
+// 而服务端此前一律用配置里的默认分支名。那个名字对新建仓库是对的，
+// 对**迁移过来的仓库**不一定——weft 迁移后只有 main，而默认分支常量是
+// "zero"，于是 read 报 not found，同一秒 ls / log 却都能列出这一轮
+// （它们遍历全部树，不解析分支）。
+//
+// 那种不一致最难查：数据在、权限对、地址没打错，只有一个动词说没有。
+//
+// 读不到 HEAD（分离头、文件缺失）时返回空串，由调用方兜底到
+// 配置的默认分支——保持旧行为，不因为读不到文件就报错。
+func (r *Repo) HeadBranch() string {
+	raw, err := r.FS().ReadFile(filepath.Join(r.Path, "HEAD"))
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(raw))
+	const pfx = "ref: refs/heads/"
+	if !strings.HasPrefix(line, pfx) {
+		return ""
+	}
+	return strings.TrimPrefix(line, pfx)
+}
+
 func Init(path string) (*Repo, error) {
 	return InitWith(path, nil, nil)
 }
@@ -1326,10 +1351,20 @@ func (r *Repo) Commit(ref, message string) (string, error) {
 	}
 
 	// ③ 写 commit
+	//
+	// **无父提交**：每次折叠都顶掉旧 commit，而不是接在它后面。
+	//
+	// 为什么可以不要历史：同步靠工作层实时进行，commit 只是
+	// 「此刻内容的一个可达名字」（见 docs/DESIGN-WORKLAYER.md：
+	// commit 从同步前提降级为历史书签）。既然只是书签，就不该越积越多。
+	//
+	// 代价是实测过的：每 3 小时一个父提交，每个分支一年就是 2,920 个
+	// commit，树对象跟着涨，pack 里旧 blob 永远删不掉。实测 2026-12-05
+	// 全库 164 MB pack 里，去重后只剩 110 MB——那 54 MB 就是历史。
+	//
+	// 需要历史时（推 GitHub、对外展示）用 git 自己那套：
+	// 在那里临时 commit / amend，本地存储不参与。
 	var parents []string
-	if oldCommit != "" {
-		parents = []string{oldCommit}
-	}
 	commitSHA, err := r.writeCommit(rootSHA, parents, message, time.Now())
 	if err != nil {
 		return "", err

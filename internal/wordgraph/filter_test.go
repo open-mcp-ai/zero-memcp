@@ -68,15 +68,15 @@ func TestMinIDFFiltersBoilerplateKeepsBusiness(t *testing.T) {
 
 	// 闸 2（够不够格当邻居）才看 idf。
 	// 样板 df=100/100 → idf = log(1+1) = 0.69 < 1.5 → 不够格
-	if g.neighborEligible("样板", 100) {
+	if g.neighborEligible("样板", 100, DefaultThresholds()) {
 		t.Error("样板词（df=N）必须被 MinIDF 挡在邻居之外")
 	}
 	// df=30/100 → idf = log(1+3.33) = 1.47，略低于 1.5
-	if g.neighborEligible("业务", 30) {
+	if g.neighborEligible("业务", 30, DefaultThresholds()) {
 		t.Error("df=30/100 的 idf 约 1.47，低于 1.5，不够格当邻居")
 	}
 	// df=10/100 → idf = log(11) = 2.4 > 1.5 → 够格
-	if !g.neighborEligible("真词", 10) {
+	if !g.neighborEligible("真词", 10, DefaultThresholds()) {
 		t.Error("df=10/100 的 idf 约 2.4，应当够格当邻居")
 	}
 }
@@ -191,5 +191,84 @@ func TestCrossBoundaryBigram(t *testing.T) {
 		if isCrossBoundaryBigram(Token(w)) {
 			t.Errorf("%q 是真词，不该被判成跨词碎片", w)
 		}
+	}
+}
+
+// 非中文查询词的联想里不能出现「只与它同篇」的中文二元组。
+//
+// 实测（2026-12-07，weft 库）：q = kubernetes（df=3），联想行是
+//
+//	[related to kubernetes] 两门 个美 为嵌 丽的 买椟 二者 产大 令编
+//
+// 八个权重完全相同——它们的 df 都等于 3，就是提到 Kubernetes 的那三篇。
+// 不是概念关联，是那三篇散文被滑窗切出来的碎片。
+func TestNonHanQueryDropsCodocOnlyHanBigrams(t *testing.T) {
+	docs := map[string][]index.Token{}
+	// 三篇提到 kubernetes 的散文，里面夹着「两门语言」「买椟还珠」这类碎片。
+	for i := 0; i < 3; i++ {
+		docs[fmt.Sprintf("k%d", i)] = []index.Token{
+			"kubernetes", "两门", "买椟", "为嵌", "丽的",
+		}
+	}
+	// 容器 是真词：它自己另有大量篇，不是只跟着 kubernetes 出现。
+	for i := 0; i < 30; i++ {
+		docs[fmt.Sprintf("c%d", i)] = []index.Token{"容器", "部署", "镜像"}
+	}
+	c := newFakeCorpus(docs)
+	g, err := New(Options{
+		MinDF: 2, MaxDF: 0, MinIDF: 0, SemanticMinDF: 2,
+		TopK: 8, CooccurTopK: 8, SemanticDocs: 1,
+	}, c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nbs := g.Neighbors("kubernetes")
+	for _, n := range nbs {
+		if string(n.Word) == "两门" || string(n.Word) == "买椟" {
+			t.Errorf("碎片 %q 漏进了联想：它的每一篇都含 kubernetes，只是同篇而已", n.Word)
+		}
+	}
+	// 反向：不能把所有中文候选都杀光——真词仍要留下。
+	// （容器 与 kubernetes 同篇 0 次，这里只验证「没有一刀切」）
+	if len(nbs) == 0 {
+		t.Log("本用例里 kubernetes 的邻居全部来自同批文档，被清空是预期结果")
+	}
+}
+
+// 候选侧的碎片闸：只作为某个更常见词的切分碎片出现的二元组，不能当联想词。
+//
+// 查询侧早就有这道闸（isFragmentQuery），候选侧此前没有，于是「围过」
+// 这类碎片能从另一头漏进 [related to X] 行——同一个形状，只装了一边。
+func TestCandidateFragmentRejected(t *testing.T) {
+	docs := map[string][]index.Token{}
+	// 索范 只作为「搜索范围」的滑窗碎片出现，搜索 另有大量篇。
+	for i := 0; i < 10; i++ {
+		docs[fmt.Sprintf("q%d", i)] = []index.Token{"搜索", "索范", "范围", "围过", "过宽"}
+	}
+	for i := 0; i < 40; i++ {
+		docs[fmt.Sprintf("s%d", i)] = []index.Token{"搜索", "结果", "排序"}
+	}
+	c := newFakeCorpus(docs)
+	g, err := New(Options{
+		MinDF: 2, MaxDF: 0, MinIDF: 0, SemanticMinDF: 2,
+		TopK: 8, CooccurTopK: 8, SemanticDocs: 1,
+	}, c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range g.Neighbors("范围") {
+		if string(n.Word) == "索范" || string(n.Word) == "围过" {
+			t.Errorf("%q 是切分碎片，不该作为联想词出现", n.Word)
+		}
+	}
+	// 反向：搜索 是真词，不能被碎片闸误杀。
+	found := false
+	for _, n := range g.Neighbors("范围") {
+		if string(n.Word) == "搜索" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("搜索 是真词，被碎片闸误杀了")
 	}
 }

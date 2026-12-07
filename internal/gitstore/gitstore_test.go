@@ -295,8 +295,11 @@ func TestLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(log) != 3 {
-		t.Fatalf("应有 3 条提交，得到 %d", len(log))
+	// 折叠不再累积历史：commit 只是「此刻内容的一个可达名字」，
+	// 每次折叠顶掉旧的（见 Commit 里的说明与 DESIGN-WORKLAYER.md）。
+	// 所以写三次只留 1 条，而内容是最新那份。
+	if len(log) != 1 {
+		t.Fatalf("历史应恒为 1 条，得到 %d", len(log))
 	}
 }
 

@@ -66,9 +66,17 @@ func TestUploadPackHaveDiffAndStreaming(t *testing.T) {
 		t.Fatalf("incremental pack failed: %v", err)
 	}
 
-	// 增量必须显著小于全量：c1 相关对象（blob + 旧 tree + c1 commit）被剪掉
-	if len(respIncr) >= len(respFull) {
-		t.Fatalf("have 未生效：增量包大小 %d 应当小于全量包 %d", len(respIncr), len(respFull))
+	// have 靠**祖先关系**判断「客户端已有哪些对象」。无父提交之后
+	// 历史恒为 1（见 Commit 的说明），c1 不是 c2 的祖先，差集算不出来，
+	// 于是只能发全包。
+	//
+	// 这是有意的代价，不是 bug：节点间同步走 op-sync 的 tree diff
+	// （internal/server/opsync.go），不走 git fetch；真去 clone 一个
+	// 新仓库本来也是全量。要恢复增量，就得让分支重新有祖先链。
+	if len(respIncr) < len(respFull) {
+		t.Fatalf("历史恒为 1 时 have 应当无法剪枝（增量 %d 反而小于全量 %d）——"+
+			"若这里变了，说明有人重新引入了祖先链，本注释与该断言都该跟着改",
+			len(respIncr), len(respFull))
 	}
 
 	// 场景 C：流式直写产生的字节与一次性版本必须一致

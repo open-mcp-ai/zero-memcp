@@ -14,6 +14,14 @@ import (
 // 语义权重是 0..1 的余弦。拿它们比大小等于拿米和公斤比。
 // 所以先各自**按内部排名**归一化再合并，见 mergeRanked。
 func (g *Graph) Neighbors(tok Token) []Neighbor {
+	return g.NeighborsWith(tok, g.Thresholds())
+}
+
+// NeighborsWith 用调用方给的门槛算邻居。
+//
+// 门槛是参数而不是图上的状态：同一个图会被不同 role 的调用并发查，
+// 「谁最后设的谁生效」那种共享状态会让结果取决于时序。
+func (g *Graph) NeighborsWith(tok Token, th Thresholds) []Neighbor {
 	// 预热表优先：它是冷启动时算好的，命中即 O(1)。
 	if nb, ok := g.warmed(tok); ok {
 		return nb
@@ -24,16 +32,16 @@ func (g *Graph) Neighbors(tok Token) []Neighbor {
 			return v
 		}
 	}
-	out := g.computeNeighbors(tok)
+	out := g.computeNeighbors(tok, th)
 	if g.cache != nil {
 		g.cache.put(tok, gen, out)
 	}
 	return out
 }
 
-func (g *Graph) computeNeighbors(tok Token) []Neighbor {
-	co := g.cooccurNeighbors(tok)
-	se := g.semanticNeighbors(tok)
+func (g *Graph) computeNeighbors(tok Token, th Thresholds) []Neighbor {
+	co := g.cooccurNeighbors(tok, th)
+	se := g.semanticNeighbors(tok, th)
 	if len(co) == 0 && len(se) == 0 {
 		return nil
 	}
@@ -126,7 +134,7 @@ func mergeRanked(a, b []Neighbor, limit int) []Neighbor {
 //
 // 所以 MaxDF 不只是质量问题也是性能闸门：超过它直接不算。
 // 那些词的邻居本来也全是样板词，算了没用。
-func (g *Graph) cooccurNeighbors(tok Token) []Neighbor {
+func (g *Graph) cooccurNeighbors(tok Token, th Thresholds) []Neighbor {
 	if g.opts.CooccurTopK <= 0 {
 		return nil
 	}
@@ -171,7 +179,7 @@ func (g *Graph) cooccurNeighbors(tok Token) []Neighbor {
 			return v, v.idf > 0
 		}
 		dfw := g.corp.DocFreq(tk)
-		if !g.neighborEligible(tk, dfw) {
+		if !g.neighborEligible(tk, dfw, th) {
 			memo[tk] = cand{}
 			return cand{}, false
 		}
@@ -222,7 +230,7 @@ func (g *Graph) cooccurNeighbors(tok Token) []Neighbor {
 		// 闸 3：切分碎片。记忆体 → 记忆 + 忆体，而 忆体 的 df 只有 3、
 		// 这三篇全都含 记忆，于是它的 idf 高得离谱、共现占比还是 1.0——
 		// 前两道闸看着它完全合法，只有形态+统计联合起来才认得出它是碎片。
-		if isDependentMorpheme(tok, tk, a.count, a.df) {
+		if isDependentMorphemeWith(tok, tk, a.count, a.df, th.MinIndependentLife) {
 			continue
 		}
 		all = append(all, scored{tok: tk, w: a.weight, c: a.count})

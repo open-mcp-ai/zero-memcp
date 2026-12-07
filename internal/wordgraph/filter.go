@@ -1,6 +1,9 @@
 package wordgraph
 
-import "unicode"
+import (
+	"unicode"
+	"unicode/utf8"
+)
 
 // 闸 3：碎片与封闭类词。
 //
@@ -36,6 +39,41 @@ func siblingBigram(a, b Token) bool {
 	return ra[0] == rb[1] || ra[1] == rb[0]
 }
 
+// siblingBigramAny 判断一对二元组是不是 sliding-window 的相邻产物，
+// 且两边都是纯汉字。与 siblingBigram 同义，但不分配 []rune。
+//
+// 为什么需要这个版本：查询侧闸门要把一个词的每个邻居（每个文档约 300 个
+// 词）都过一遍 sibling 判定，分配一旦落在这条路上就是每次查询上万次
+// 堆分配。这里只解码两次，其余都是整数比较。
+func siblingBigramAny(a, b Token) bool {
+	a1, a2, ok := twoHan(a)
+	if !ok {
+		return false
+	}
+	b1, b2, ok := twoHan(b)
+	if !ok {
+		return false
+	}
+	return a1 == b2 || a2 == b1
+}
+
+// twoHan 把一个「恰好两个汉字」的词解码成两个 rune。
+func twoHan(t Token) (r1, r2 rune, ok bool) {
+	s := string(t)
+	r1, n1 := utf8.DecodeRuneInString(s)
+	if n1 == 0 || !isHan(r1) {
+		return 0, 0, false
+	}
+	r2, n2 := utf8.DecodeRuneInString(s[n1:])
+	if n2 == 0 || !isHan(r2) {
+		return 0, 0, false
+	}
+	if s[n1+n2:] != "" {
+		return 0, 0, false
+	}
+	return r1, r2, true
+}
+
 func isHan(r rune) bool { return unicode.Is(unicode.Han, r) }
 
 // dependentRatio 是「共现次数 / 邻居自身 df」的阈值。
@@ -61,13 +99,70 @@ const dependentRatio = 0.9
 // cooc 是两词同篇的次数，dfcand 是 cand 自己的文档频次。
 // cooc 恒 <= dfcand（同篇的篇数不可能超过 cand 出现的篇数）。
 func isDependentMorpheme(q, cand Token, cooc, dfcand int) bool {
+	return isDependentMorphemeWith(q, cand, cooc, dfcand, minIndependentLife)
+}
+
+// isDependentMorphemeWith 是同一条判据，独立生命力门槛由调用方给。
+func isDependentMorphemeWith(q, cand Token, cooc, dfcand int, minLife int) bool {
 	if dfcand <= 0 || cooc <= 0 {
 		return false
 	}
-	if !siblingBigram(q, cand) {
-		return false
+	if siblingBigram(q, cand) {
+		return float64(cooc) >= dependentRatio*float64(dfcand)
 	}
-	return float64(cooc) >= dependentRatio*float64(dfcand)
+	// q 不是汉字二元组时，sibling 判据永远不成立，于是「只在 q 的篇里出现」的
+	// 中文二元组全部漏成了联想词。
+	//
+	// 实测（2026-12-07，weft 库 15,795 文件）：q = kubernetes（df=3），联想行是
+	//
+	//	[related to kubernetes] 两门(100%) 个美(100%) 为嵌(100%) 丽的(100%)
+	//	                        买椟(100%) 二者(100%) 产大(100%) 令编(100%)
+	//
+	// 八个权重完全相同（204.14922）——因为它们的 df 都等于 3，就是提到
+	// Kubernetes 的那三篇同一批文档。它们不是概念，是那三篇散文里被滑窗
+	// 切出来的碎片（两门语言 / 买个美丽 / 为嵌入 / 买椟还珠 / 二者 / 产生大
+	// / 令人编）。读者拿「两门」去搜下一步，只会得到它自己。
+	//
+	// 为什么不能直接去掉 sibling 要求、只留统计判据：那会误杀 rock64 /
+	// armbian（df 都是 5，五篇都在讲同一件事，占比 1.0），而它们是两个真词。
+	//
+	// 区别在形态：拉丁词自我界定边界，出现即是一个词；中文二元组是滑窗的
+	// 产物，只在少量同批文档里出现时无法自证是词。所以这条只对「中文二元组
+	// 作为候选、q 不是中文二元组」成立——前者需要证据，后者不需要。
+	if !isHanBigram(q) && isHanBigram(cand) {
+		// 判据换成「这个候选有没有独立生命力」：它在 q 之外的篇里还剩多少。
+		//
+		// df(cand) - cooc 就是「不含 q 的篇里，它出现过多少篇」。这是
+		// 一个有绝对含义的量，不像占比那样要凑阈值：
+		//
+		//	容器   df=30 cooc=1  → 29 篇自己的天下 → 真词
+		//	会彻   df=4  cooc=3  → 1 篇           → 只是那三篇散文的碎片
+		//
+		// 上一版用占比（cooc >= 0.9*df）挡不住 会彻：4 篇里 3 篇含
+		// kubernetes，占比 0.75，没过线，于是照样漏出来。
+		//
+		// 门槛取 MinDF 本身：一个词要在联想里出现，它至少得够上「参与
+		// 连边」的资格。这不是新阈值，是同一个阈值用在同一个问题上。
+		return dfcand-cooc < minLife
+	}
+	return false
+}
+
+// minIndependentLife 是候选词「不含查询词时仍出现的篇数」下限。
+//
+// 与 Options.MinDF 的默认值一致（3）：低于这个数，一个词的邻居统计本来
+// 就不连边。放在这里作为兜底，避免为了传一个参数把函数签名改成方法。
+//
+// 只用在「候选是中文二元组」这一支上。拉丁词不适用：rock64 / armbian
+// 的 df 都是 5、cooc 也是 5，按这个判据会被当成碎片，而它们是两个真词
+// ——拉丁词自我界定边界，出现即是一个词；中文二元组是滑窗的产物，只在
+// 少量同批文档里出现时无法自证是词。
+const minIndependentLife = 3
+
+// isHanBigram 判断一个词是不是「恰好两个汉字」——滑窗切分的产物形状。
+func isHanBigram(t Token) bool {
+	_, _, ok := twoHan(t)
+	return ok
 }
 
 // leadingFunctionChars 是「放在二元组第一位就几乎不可能是词」的单字虚词。
@@ -98,13 +193,50 @@ var leadingFunctionChars = map[rune]bool{
 	'吧': true, '吗': true, '啊': true,
 }
 
+// neverInitialChars 是「只会出现在词尾」的字：它一旦排在二元组第一位，
+// 这个二元组就是跨词边界的。
+//
+// # 为什么要单独一张表（实测，2026-12-07，weft 库）
+//
+// 滑窗二元组在词边界上会吐出纯粹的垃圾：
+//
+//	么正  ← 为什么正常            （df=2，两篇都是接缝）
+//	么配  ← 怎么配
+//	么样  ← 怎么样 / 什么样
+//
+// 么 只做词尾（什么/怎么/那么/多么/这么），所以「么 + 任何字」
+// 必然是两块拼起来的。这是形态事实，不依赖频率。
+//
+// 与 leadingFunctionChars 的分工：那个管的是「只会做词首」的字
+// （的/了/是/在…），方向相反——用同一张表会把 为什（为什么 的
+// 前半）判成 OK，而它正是碎片。
+var neverInitialChars = map[rune]bool{
+	'么': true, // 什么 怎么 那么 多么 这么
+}
+
+// neverFinalChars 是「只会出现在词首」的字：它一旦排在二元组第二位，
+// 这个二元组就是跨词边界的。
+//
+//	为什  ← 为什么
+//	怎配  ← 怎么配（若切出）
+var neverFinalChars = map[rune]bool{
+	'什': true, // 什么 什么样
+	'怎': true, // 怎么 怎样 怎能
+}
+
 // isCrossBoundaryBigram 判断一个中文二元组是不是跨词边界的碎片。
 func isCrossBoundaryBigram(tok Token) bool {
 	rs := []rune(string(tok))
 	if len(rs) != 2 || !isHan(rs[0]) || !isHan(rs[1]) {
 		return false
 	}
-	return leadingFunctionChars[rs[0]]
+	if leadingFunctionChars[rs[0]] {
+		return true
+	}
+	if neverInitialChars[rs[0]] || neverFinalChars[rs[1]] {
+		return true
+	}
+	return false
 }
 
 // functionWords 是封闭类虚词表。

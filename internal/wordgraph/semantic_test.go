@@ -71,7 +71,7 @@ func TestSemanticCandidatesRespectSemanticMinDF(t *testing.T) {
 	}
 
 	var words []string
-	for _, n := range g.semanticNeighbors("记忆") {
+	for _, n := range g.semanticNeighbors("记忆", DefaultThresholds()) {
 		words = append(words, string(n.Word))
 	}
 	for _, w := range words {
@@ -90,7 +90,7 @@ func TestSemanticCandidatesRespectSemanticMinDF(t *testing.T) {
 	}
 
 	// 查询侧的老闸不能因为这次改动被绕开：长尾词自己也没有语义边。
-	if nb := g.semanticNeighbors("尾巴"); len(nb) != 0 {
+	if nb := g.semanticNeighbors("尾巴", DefaultThresholds()); len(nb) != 0 {
 		t.Fatalf("df=3 的词自己也不该有语义边，得到 %v", nb)
 	}
 }

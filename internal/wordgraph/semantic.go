@@ -34,7 +34,7 @@ import (
 // 而是：词向量 → 最相似的文档 → 那些文档里的词（按 idf 与
 // 相似度加权）。这样每查一个词只要扫一遍文档向量（6.7 万 × 1024，
 // 实测约 30ms），且命中词天然是「讲同一件事的篇里用到的词」。
-func (g *Graph) semanticNeighbors(tok Token) []Neighbor {
+func (g *Graph) semanticNeighbors(tok Token, th Thresholds) []Neighbor {
 	if !g.HasSemantic() || g.opts.SemanticTopK <= 0 {
 		return nil
 	}
@@ -89,7 +89,7 @@ func (g *Graph) semanticNeighbors(tok Token) []Neighbor {
 			if odf < g.opts.SemanticMinDF {
 				continue
 			}
-			if !g.neighborEligible(tk, odf) {
+			if !g.neighborEligible(tk, odf, th) {
 				continue
 			}
 			w := float64(h.cos) * g.idf(odf)

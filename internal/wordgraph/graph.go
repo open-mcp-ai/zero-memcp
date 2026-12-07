@@ -227,6 +227,12 @@ type Graph struct {
 	corp Corpus
 	vs   VectorSearch
 
+	// thr 是碎片判据的数值门槛，可运行时替换（Thresholds）。
+	//
+	// 用 atomic.Pointer 而不是普通字段：改门槛要走 MCP 动词，那条路径
+	// 与 recall 并发，而 recall 在几万个词的循环里反复读它。
+	thr atomic.Pointer[Thresholds]
+
 	// gen 在每次写入后递增，用于让缓存整体失效。
 	//
 	// 为什么用「整体代数」而不是「按词作废」：一篇新文档会影响
@@ -259,6 +265,8 @@ func New(opts Options, corpus Corpus, vs VectorSearch) (*Graph, error) {
 		return nil, errBadOption("corpus is required")
 	}
 	g := &Graph{opts: opts, corp: corpus, vs: vs}
+	def := DefaultThresholds()
+	g.thr.Store(&def)
 	if opts.CacheSize > 0 {
 		g.cache = newNeighborCache(opts.CacheSize)
 	}
@@ -321,14 +329,37 @@ func (g *Graph) eligible(df int) bool {
 // 前两轮修复把它们散在三个调用点：cooccurNeighbors 里连着调
 // neighborEligible 与 eligibleWord，semanticNeighbors 里又各调一遍，
 // 于是任何一处漏掉都会让两条边给出不同答案。收进这里之后只有一份。
-func (g *Graph) neighborEligible(tok Token, df int) bool {
+func (g *Graph) neighborEligible(tok Token, df int, th Thresholds) bool {
 	if !g.eligible(df) || !eligibleWord(tok) || isFunctionWord(tok) || isCrossBoundaryBigram(tok) {
 		return false
 	}
 	if g.opts.MinIDF > 0 && g.idf(df) < g.opts.MinIDF {
 		return false
 	}
-	return true
+	return !g.isFragmentCandidate(tok, df, th)
+}
+
+// isFragmentCandidate 判断一个候选词是不是「别人的切分碎片」。
+//
+// # 与查询侧 isFragmentQuery 同一条判据，方向相反
+//
+// 查询侧问的是「我要查的这个词是不是碎片」（围过 ⊂ 搜索范围过宽）；
+// 候选侧问的是「我要推荐的这个词是不是碎片」。同一个形状，同一个答案，
+// 只是它此前只装在查询侧，于是候选侧漏出了一批。
+//
+// 实测（2026-12-07，weft 库）：q = 范围 的联想里曾出现 索范 / 围过，
+// 它们是「搜索范围过宽」的滑窗碎片，而 搜索 另有大量篇——兄弟更常见，
+// 判据成立。查询侧早就会判掉它们，候选侧没有这一道，于是从另一头漏进来。
+//
+// # 已知边界：兄弟一样常见的挡不住
+//
+// 云厂 与 厂商 的文档集合完全相同（都是提到「云厂商」的那 6 篇），谁也不
+// 比谁常见，判据要求「兄弟更常见」故不成立。它们其实都只是「云厂商」的
+// 半截，但统计上无法与「锁匙 / 匙孔」这类真词对区分（见
+// TestFragmentQueryNeedsBothConditions）——误杀真词对的代价比漏掉一个碎片
+// 更高，所以这里不做。
+func (g *Graph) isFragmentCandidate(tok Token, df int, th Thresholds) bool {
+	return g.isFragmentQueryWith(tok, df, th)
 }
 
 // eligibleWord 在 eligible 之上再加一层词形过滤。

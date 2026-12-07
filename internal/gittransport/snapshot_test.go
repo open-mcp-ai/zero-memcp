@@ -110,12 +110,15 @@ func TestOrphanPushGivesRemoteSingleCommit(t *testing.T) {
 	}
 
 	// 本地历史必须原样保留——快照只影响推出去的那一份。
+	//
+	// 「保留」的证据是分支头没变（下面那条），不是「历史 ≥ 3 个提交」：
+	// 2026-12-06 起 commit 不带父提交，历史恒为 1，数长度已经没有意义。
 	localLog, err := repo.Log("zero", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(localLog) < 3 {
-		t.Fatalf("本地历史不该被快照影响，应仍有 >=3 个提交，实际 %d", len(localLog))
+	if len(localLog) != 1 {
+		t.Fatalf("本地历史应恒为 1 个提交（无父），实际 %d", len(localLog))
 	}
 	if got, _ := repo.Resolve("zero"); got != head {
 		t.Fatalf("本地分支头不该被快照改动")

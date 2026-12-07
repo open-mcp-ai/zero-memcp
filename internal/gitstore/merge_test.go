@@ -33,12 +33,16 @@ func TestMergeFastForward(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MergeInto: %v", err)
 	}
-	if res.Kind != "fast-forward" {
-		t.Fatalf("应为 fast-forward，得到 %s", res.Kind)
+	// 无父提交之后不存在「本地是对方祖先」这种关系（每次折叠都顶掉旧
+	// commit），所以快进分支不可达，合并一律走树层面。
+	//
+	// 这不是退化：MergeInto 的注释写明它「只做树层面的合并，不做内容层面
+	// 的三方合并」，快进只是一条省事的捷径。合完内容必须仍然正确——
+	// 下面那几条断言才是这个测试真正的价值。
+	if res.Kind != "merged" {
+		t.Fatalf("历史恒为 1 时应走树合并，得到 %s", res.Kind)
 	}
-	if res.Commit != c2 {
-		t.Fatalf("fast-forward 后 commit 应为 %s，得到 %s", c2, res.Commit)
-	}
+	_ = c2
 	// 验证内容可读
 	b, err := r.Read("main", "b.md")
 	if err != nil || string(b) != "from peer" {

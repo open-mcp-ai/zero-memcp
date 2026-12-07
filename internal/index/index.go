@@ -522,6 +522,27 @@ type Hit struct {
 	Score float64
 	// Matched 是命中的词，按贡献降序，用于解释「为什么它被选中」。
 	Matched []Token
+	// Coverage 是这条命中覆盖了查询的多少比例（0~1，按唯一词计）。
+	//
+	// 它必须露出来，因为「分数低」本身不足以判断该不该信：BM25 的绝对
+	// 分数随语料规模、词频分布、文档长度一起漂，换一个库就是另一个量纲。
+	// 而覆盖率是有界的比例——库里根本没有这个概念时，最相关的那条也只能
+	// 覆盖查询里的虚词碎片，覆盖率自然低。
+	Coverage float64
+	// MatchedN / QueryN 是覆盖率的分子分母，供调用方解释「为什么它不算」。
+	MatchedN int
+	QueryN   int
+	// KeyTerm 是查询里**最能分辨**的那个真词（语料里 df 最小的那个）。
+	//
+	// 为什么需要它：「覆盖率达标」与「答上了」不是一回事。查询「目录结构
+	// 日期优先」在库里根本没有后者时，命中仍然能靠 目录/结构 这两个到处
+	// 都有的词把覆盖率抬到 0.8——于是返回三条看起来像答案的记录。
+	//
+	// 判据用 df，不新增阈值：最稀的词由语料自己定。命中里没有它，
+	// 就说明这些命中只是被常见词拉进来的。
+	KeyTerm string
+	// KeyMatched 表示这条命中里到底有没有 KeyTerm。
+	KeyMatched bool
 }
 
 // Search 返回与 query 最相关的块。
@@ -563,6 +584,28 @@ func (ix *Index) SearchWeightedFiltered(query string, limit int, idfFloor float6
 	return ix.SearchCovered(query, limit, idfFloor, 0, wf, filter)
 }
 
+// RealWordFunc 判断一个查询词是不是「真词」——可以当覆盖率分母的。
+//
+// # 为什么需要它
+//
+// 覆盖率的分母是查询切出的唯一词数，而中文二元切分会在词边界上
+// 产生碎片：`为什么备份要证明没丢数据` 切成
+//
+//	为什 什么 么备 备份 份要 要证 证明 明没 没丢 丢数 数据
+//
+// 其中 为什/份要/要证/明没/没丢/丢数 是跨词边界的产物，**没有任何
+// 文档能匹配它们**。它们却都进了分母（11 个），而真正可命中的只有
+// 备份/证明/数据（3 个）——覆盖率的上限就是 3/11 = 0.27，
+// 永远低于 0.5 的门槛。
+//
+// 实测（2026-12-07，weft 库）：`recall 为什么备份要证明没丢数据`
+// 三条命中全部被标 `[weak match - address only: 5 of 11 query words]`，
+// 正文一条都不给。而这条查询的意思很清楚，库里也有对应内容——
+// 不是查询的问题，是分母把不可命中的碎片算进了「应该命中多少」。
+//
+// 传 nil 表示不区分（退回旧行为：分母是全部唯一词）。
+type RealWordFunc func(Token) bool
+
 // SearchCovered 增加了最小查询词覆盖率（minCoverage）。
 //
 // 为什么需要它：中日韩文字按二元组（bigram）分词，任何较长的中文查询
@@ -575,6 +618,12 @@ func (ix *Index) SearchWeightedFiltered(query string, limit int, idfFloor float6
 // 阈值 0.5 意味着至少一半的查询词必须出现在文档里才算命中；
 // 0 表示关掉覆盖率检查，保持纯 BM25 行为。
 func (ix *Index) SearchCovered(query string, limit int, idfFloor, minCoverage float64, wf WeightFunc, filter FilterFunc) []Hit {
+	return ix.SearchCoveredReal(query, limit, idfFloor, minCoverage, wf, filter, nil)
+}
+
+// SearchCoveredReal 与 SearchCovered 相同，但把覆盖率的分母限制在
+// real 认作真词的查询词上。real 为 nil 时行为完全等同于 SearchCovered。
+func (ix *Index) SearchCoveredReal(query string, limit int, idfFloor, minCoverage float64, wf WeightFunc, filter FilterFunc, real RealWordFunc) []Hit {
 	qtokens := Tokenize(query)
 	total := ix.totalDocs.Load()
 	if len(qtokens) == 0 || total == 0 {
@@ -612,6 +661,11 @@ func (ix *Index) SearchCovered(query string, limit int, idfFloor, minCoverage fl
 	scores := make(map[string]float64)
 	matched := make(map[string][]Token)
 
+	// keyTok 跟踪查询里最有分辨力的真词（df 最小）。从查得的 postings
+	// 里定，不从「猜的常见度」里定。
+	keyTok := Token("")
+	keyDF := 0
+
 	for _, tok := range uniq {
 		v, ok := ix.postings.Load(tok)
 		if !ok {
@@ -626,6 +680,13 @@ func (ix *Index) SearchCovered(query string, limit int, idfFloor, minCoverage fl
 			continue
 		}
 		df := len(entries)
+		// 只让真词参加关键判定：碎片（跨词边界切出来的片）df 天然极小，
+		// 拿它当关键会把全部命中都判成「没答上」。
+		if real == nil || real(tok) {
+			if keyTok == "" || df < keyDF {
+				keyTok, keyDF = tok, df
+			}
+		}
 		idf := math.Log(1 + (float64(total)-float64(df)+0.5)/(float64(df)+0.5))
 		if idfFloor > 0 && idf > idfFloor {
 			idf = idfFloor
@@ -657,7 +718,31 @@ func (ix *Index) SearchCovered(query string, limit int, idfFloor, minCoverage fl
 	}
 
 	hits := make([]Hit, 0, len(scores))
+	// 分母只数真词（见 RealWordFunc）。全被过滤掉时退回全部唯一词——
+	// 分母为 0 会让每个候选的覆盖率都变成 NaN/0，反而把全部命中标成 weak。
 	totalQueryTerms := float64(len(uniq))
+	if real != nil {
+		n := 0
+		for _, t := range uniq {
+			if real(t) {
+				n++
+			}
+		}
+		if n > 0 {
+			totalQueryTerms = float64(n)
+		}
+	}
+	covOf := make(map[string]float64, len(scores))
+	matchedN := make(map[string]int, len(scores))
+	keyMatched := make(map[string]bool, len(scores))
+	for addr, mTokens := range matched {
+		for _, t := range mTokens {
+			if keyTok != "" && t == keyTok {
+				keyMatched[addr] = true
+				break
+			}
+		}
+	}
 	for addr, s := range scores {
 		// 覆盖率不达标**不丢**，只降权。
 		//
@@ -682,12 +767,19 @@ func (ix *Index) SearchCovered(query string, limit int, idfFloor, minCoverage fl
 			mTokens := matched[addr]
 			seenM := make(map[Token]bool, len(mTokens))
 			for _, t := range mTokens {
+				// 分子必须和分母口径一致，否则覆盖率会大于 1，
+				// 折减系数变成负数、分数被反号。
+				if real != nil && !real(t) {
+					continue
+				}
 				seenM[t] = true
 			}
 			coverage := float64(len(seenM)) / totalQueryTerms
 			if coverage < minCoverage {
 				covPenalty = 0.5 + 0.5*(coverage/minCoverage)
 			}
+			covOf[addr] = coverage
+			matchedN[addr] = len(seenM)
 		}
 
 		// 时间增益：距离最新条目越近，给 1.0 ~ 1.25x 的乘数
@@ -711,7 +803,19 @@ func (ix *Index) SearchCovered(query string, limit int, idfFloor, minCoverage fl
 				}
 			}
 		}
-		hits = append(hits, Hit{Addr: addr, Score: s * boost * freqBoost * covPenalty, Matched: matched[addr]})
+		hits = append(hits, Hit{
+			Addr:     addr,
+			Score:    s * boost * freqBoost * covPenalty,
+			Matched:  matched[addr],
+			Coverage: covOf[addr],
+			MatchedN: matchedN[addr],
+			// QueryN 是覆盖率的**分母**，必须与计算时用的那个一致，
+			// 否则渲染出的「3 of 11」和 coverage 对不上，读的人会
+			// 以为分母是 11、覆盖率却按 3 算——两句话互相矛盾。
+			QueryN:     int(totalQueryTerms),
+			KeyTerm:    string(keyTok),
+			KeyMatched: keyMatched[addr],
+		})
 	}
 	sort.Slice(hits, func(i, j int) bool {
 		if hits[i].Score != hits[j].Score {

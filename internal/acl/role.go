@@ -64,10 +64,31 @@ type Role struct {
 	Entries []RoleEntry `json:"entries"`
 	// BoundTo 是允许使用这个 role 的凭证身份（claims.name）。
 	BoundTo []string `json:"bound_to,omitempty"`
+	// Tuning 是这个 role 自己的数值门槛（覆盖率、碎片判据、席位……）。
+	//
+	// 放在 role 上而不是另起一份配置：role 已经是「这一次调用按什么口径
+	// 看」的载体，门槛是同一件事的延伸。不写就是「用服务端默认」。
+	Tuning *RoleTuning `json:"tuning,omitempty"`
 	// Note 给人看：半年后没人记得这条为什么这么窄。
 	Note string `json:"note,omitempty"`
 	// UpdatedAt 是最后一次改动时间（unix 秒）。
 	UpdatedAt int64 `json:"updated_at,omitempty"`
+}
+
+// RoleTuning 是一个 role 的数值门槛覆盖。
+//
+// 零值 = 不覆盖，用服务端默认。这样只写关心的一两档就行，
+// 其余不会因为升级默认值而被钉死在旧数上。
+type RoleTuning struct {
+	RecallTop      int     `json:"recall_top,omitempty"`
+	RecallPool     int     `json:"recall_pool,omitempty"`
+	MinCoverage    float64 `json:"min_coverage,omitempty"`
+	PreviewRatio   float64 `json:"preview_ratio,omitempty"`
+	RelatedPerWord int     `json:"related_per_word,omitempty"`
+	FragRatio      float64 `json:"frag_ratio,omitempty"`
+	FragSample     int     `json:"frag_sample,omitempty"`
+	FragMinDocFreq int     `json:"frag_min_docfreq,omitempty"`
+	FragMinLife    int     `json:"frag_min_life,omitempty"`
 }
 
 // Copy 返回一份深拷贝，避免调用方改到 store 里的条目。
@@ -75,6 +96,10 @@ func (r Role) Copy() Role {
 	out := r
 	out.Entries = append([]RoleEntry(nil), r.Entries...)
 	out.BoundTo = append([]string(nil), r.BoundTo...)
+	if r.Tuning != nil {
+		t := *r.Tuning
+		out.Tuning = &t
+	}
 	return out
 }
 
@@ -108,9 +133,26 @@ func (r Role) Allows(project, branch, path string, perm uint8) bool {
 			}
 		}
 		if !strings.Contains(e.Perm, bit) {
-			// 这条边界覆盖了这个位置但不给这个位：直接拒绝，
-			// 不再看后面更宽的条目——否则一个宽的条目会把明确的
-			// 「只读」重新变成「可写」。
+			// 这条边界覆盖了这个位置但不给这个位。
+			//
+			// 路径级：直接拒绝，不再看后面更宽的条目——否则一个宽的
+			// 条目会把明确的「只读」重新变成「可写」。
+			//
+			// 分支级：继续看。分支级问的是「这个 role 在这条分支上
+			// 到底给不给这个位」，不是「第一条子树的权限是什么」。
+			//
+			// 这条分支是 2026-12-06 补的。当时一条混合 role 是
+			//
+			//	[{law, r}, {round, r}, {"", rw}]
+			//
+			// 意图是「规则和轮次只读，其余可写」。但分支级判定只看
+			// 第一条（law, 不给 w）就返回 false，于是**整条分支的写
+			// 全部被拒**——而 path 参数为空时路径过滤器是不生效的，
+			// 子树的条目在分支级全都算「匹配」。结果是这份配置把
+			// 它本来允许的那部分也一起禁掉了。
+			if branchLevel {
+				continue
+			}
 			return false
 		}
 		return true

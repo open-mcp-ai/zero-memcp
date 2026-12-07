@@ -42,6 +42,9 @@ func (g *Graph) Warm(ctx context.Context, workers int) (WarmStats, error) {
 	if workers > 64 {
 		workers = 64
 	}
+	// 预热用当前生效的门槛：热表一旦算出就固定下来，
+	// 后来改门槛只影响惰性算的那些词（下次写入后整代失效）。
+	th := g.Thresholds()
 
 	// 收集合格词。一次遍历 54 万词表很快（约 0.1s），
 	// 不值得为它加复杂的在线发现逻辑。
@@ -107,7 +110,7 @@ func (g *Graph) Warm(ctx context.Context, workers int) (WarmStats, error) {
 				if ctx.Err() != nil {
 					return
 				}
-				nb := g.cooccurNeighbors(jobs[idx].tok)
+				nb := g.cooccurNeighbors(jobs[idx].tok, th)
 				out[idx] = result{tok: jobs[idx].tok, nb: nb}
 				done.Add(1)
 			}

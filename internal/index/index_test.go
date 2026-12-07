@@ -121,3 +121,56 @@ func TestRemoveIsExact(t *testing.T) {
 		t.Fatal("second remove should be a no-op")
 	}
 }
+
+// 覆盖率的分母只数真词。
+//
+// 实测（2026-12-07，weft 库，11,471 篇）：`recall 为什么备份要证明没丢数据`
+// 切成 11 个词，其中 为什/份要/要证/明没/没丢/丢数 是跨词边界的碎片，
+// 没有任何文档能匹配。它们却都进了分母，于是覆盖率上限只有 3/11=0.27，
+// 三条命中全被标 [weak match - address only]，正文一条都不给。
+//
+// 分母换成「真词数」之后，同一条查询的分母是 3，覆盖率回到 1.0。
+func TestCoverageDenominatorCountsRealWordsOnly(t *testing.T) {
+	ix := New()
+	// 三个真词各一篇；碎片词也塞进索引，模拟它们在语料里真实存在。
+	ix.Add("a/备份", "备份 数据 证明")
+	ix.Add("b/无关", "容器 编排 部署")
+	ix.Add("c/碎片", "为什 份要 要证 明没 没丢 丢数")
+
+	real := func(t Token) bool {
+		switch string(t) {
+		case "为什", "份要", "要证", "明没", "没丢", "丢数", "么备":
+			return false // 跨词边界的碎片
+		case "什么":
+			return false // 虚词（真实代码里 wordgraph.TopicFuncWord 也会拒绝）
+		}
+		return true
+	}
+	q := "为什么备份要证明没丢数据"
+	hits := ix.SearchCoveredReal(q, 3, 0, 0.5, nil, nil, real)
+	if len(hits) == 0 {
+		t.Fatal("应当命中 a/备份")
+	}
+	top := hits[0]
+	if top.Addr != "a/备份" {
+		t.Fatalf("首条应为 a/备份，实际 %s", top.Addr)
+	}
+	if top.Coverage < 0.99 {
+		t.Errorf("覆盖率应为 1.0（分母只数真词），实际 %.2f (%d/%d)",
+			top.Coverage, top.MatchedN, top.QueryN)
+	}
+	// 分子也必须用同一口径：否则覆盖率会超过 1。
+	for _, h := range hits {
+		if h.Coverage > 1.0001 {
+			t.Errorf("%s 覆盖率 %.2f > 1，分子分母口径不一致", h.Addr, h.Coverage)
+		}
+	}
+	// real 为 nil 时退回旧行为（分母是全部唯一词），覆盖率必然更低。
+	old := ix.SearchCovered(q, 3, 0, 0.5, nil, nil)
+	if len(old) == 0 {
+		t.Fatal("旧口径也应当命中")
+	}
+	if old[0].Coverage >= top.Coverage {
+		t.Errorf("旧口径覆盖率 %.2f 不应高于新口径 %.2f", old[0].Coverage, top.Coverage)
+	}
+}

@@ -132,7 +132,34 @@ const (
 )
 
 func encodePayload(value string) string {
+	// 已经是原子就不再包一层。
+	//
+	// 为什么要这一步：正文走两段路进来——替换表（vars/args）与
+	// reconstructCmd 的 payload 槽。前者编码之后，后者会再编一次，
+	// 于是动词 restorePayload 只还原一层，拿到的是**原子字符串本身**
+	// 而不是正文。症状很隐蔽：内容能写进去、能读出来，只是写进去的
+	// 是 `~ZMEMARG~…~END~` 这串字符，而判重键也跟着按原子算——
+	// 同一段正文换个 at: 就成了两条，实测正是这个。
+	if isPayloadAtom(value) {
+		return value
+	}
 	return payloadPrefix + base64.RawURLEncoding.EncodeToString([]byte(value)) + payloadSuffix
+}
+
+// isPayloadAtom 判断一个词是不是完整的载荷原子。
+//
+// 内层必须是合法 base64：只看前后缀的话，一段恰好以 ~ZMEMARG~ 开头、
+// 以 ~END~ 结尾的正文会被误认成原子而不再编码。
+func isPayloadAtom(v string) bool {
+	if !strings.HasPrefix(v, payloadPrefix) || !strings.HasSuffix(v, payloadSuffix) {
+		return false
+	}
+	inner := v[len(payloadPrefix) : len(v)-len(payloadSuffix)]
+	if inner == "" {
+		return false
+	}
+	_, err := base64.RawURLEncoding.DecodeString(inner)
+	return err == nil
 }
 
 // restorePayload 把原子正文槽还原成原始字节。

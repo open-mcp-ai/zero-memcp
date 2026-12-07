@@ -55,8 +55,32 @@ func normalizeTermInput(cmd string, vars map[string]string, args []string) (stri
 		Pos:   append([]string(nil), args...),
 	}
 	for k, v := range vars {
-		sub.Named[k] = v
+		sub.Named[k] = encodeDataWord(v)
 	}
+	// 位置参数是**数据通道**：值从这里进来，就不该再被当成语法读。
+	//
+	// 为什么必须在这里动手：termcp 替换完引用之后，拍平层拿到的
+	// 只剩一串裸词，`grep $1` + args=["--at"] 与 `grep --at`
+	// 长得一模一样——而前者是数据、后者是开关写错了。
+	// 这个区别只在**替换表**里还活着，出了这张表就永久丢了。
+	//
+	// 所以值一旦以 - 开头，就先编码成惰性原子；动词用
+	// restorePayload 还原。`grep -z foo` 里的 -z 是调用方直接写在
+	// cmd 里的，不经过这张表，仍然会被报成未知开关——那是对的。
+	for i := range sub.Pos {
+		sub.Pos[i] = encodeDataWord(sub.Pos[i])
+	}
+
+	// `--` 之后全是字面量（POSIX 约定）。
+	//
+	// 为什么由这里做而不是改 termcp 语法：`--` 是**调用方**的约定，
+	// 语法层不需要知道它。放到语法层等于让每个动词重新学一遍
+	// 「这句的 -- 是不是数据」，而它本来就该是「到此为止，后面全是数据」。
+	//
+	// 实测症状（2026-12-07）：库内容一大半是命令行开关，
+	// `grep -- "--at"` 却报「a reference fills a VALUE」——调用方要搜的
+	// 恰好是语法自己。库最常存的东西，工具最搜不了。
+	cmd, sub.Pos = dashDashToArgs(cmd, sub.Pos)
 
 	if err := validateReferences(cmd, vars, args); err != nil {
 		return "", term.Subst{}, err
@@ -345,4 +369,93 @@ func statementOperators(cmd string) []string {
 		}
 	}
 	return ops
+}
+
+// dashDashToArgs 把每个分句里 ` -- ` 之后的词变成**惰性原子**。
+//
+// 语义取 POSIX：`--` 是「选项到此为止」，后面每个词都是数据。
+//
+// 为什么是编码成原子，而不是变成位置参数 $N：
+// 位置参数在拍平回一行（reconstructCmd）之后仍然是个普通词，
+// 下游的 strings.Fields / splitScopes 会把它当语法再读一遍——
+// `grep -- "--at"` 于是变成「未知开关 --at」或「搜不到」。
+// 数据一旦有机会被第二次解析，它就迟早会被误读。
+//
+// 编码成 ~ZMEMARG~…~END~ 之后，它在任何一层都不含空白、引号、
+// 也不以 - 开头：语法层看不到它，下游用 restorePayload 一次还原。
+// 这条通道本来就是给正文用的（put/write 的 payload），这里复用。
+//
+// 不动的两种情况：
+//   - payload 动词（put/write/...）：它们的 `--` 是「正文」的旧写法，
+//     由 stripStrayDashBeforeRef 剥掉，不是选项终止符；
+//   - `--` 后面紧跟的是引用（$1 / $NAME）：那是调用方在显式传值，
+//     保持引用原样（它已经在 vars/args 里有定义）。
+func dashDashToArgs(cmd string, pos []string) (string, []string) {
+	if !strings.Contains(cmd, "--") {
+		return cmd, pos
+	}
+	var out []string
+	changed := false
+	for _, raw := range splitStatements(cmd) {
+		// splitWords 而不是 strings.Fields：引号要在这里剥掉，
+		// 因为它只是调用方表达「这是数据」的传输格式，不是数据本身。
+		fields := splitWords(raw)
+		if len(fields) == 0 || payloadVerbs[fields[0]] {
+			out = append(out, raw)
+			continue
+		}
+		at := -1
+		for i, f := range fields {
+			if f == "--" && i > 0 {
+				at = i
+				break
+			}
+		}
+		if at < 0 {
+			out = append(out, raw)
+			continue
+		}
+		kept := append([]string(nil), fields[:at]...)
+		for _, f := range fields[at+1:] {
+			if isWholeReference(f) {
+				kept = append(kept, f)
+				continue
+			}
+			// 一个词一个原子：grep 只收一个 pattern，多给几个是调用方的错，
+			// 由动词自己报错，比在这里猜「它们是不是该连起来」诚实。
+			kept = append(kept, encodePayload(f))
+		}
+		changed = true
+		out = append(out, strings.Join(kept, " "))
+	}
+	if !changed {
+		return cmd, pos
+	}
+	return joinWithOperators(cmd, out), pos
+}
+
+// isWholeReference 判断一个词是不是完整的引用（$1 / $NAME），而不是一段含 $ 的文本。
+func isWholeReference(w string) bool {
+	if len(w) < 2 || w[0] != '$' {
+		return false
+	}
+	for i := 1; i < len(w); i++ {
+		c := w[i]
+		if !(c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			return false
+		}
+	}
+	return true
+}
+
+// encodeDataWord 把「以 - 开头的数据值」变成惰性原子。
+//
+// 只编码这种值：其余的普通词（路径、日期、项目名）在拍平与切词
+// 过程中不会被误读，编码反而会让每个动词都要记得还原一次。
+// 以 - 开头的才是唯一会被语法层抢走的形状。
+func encodeDataWord(v string) string {
+	if !strings.HasPrefix(v, "-") {
+		return v
+	}
+	return encodePayload(v)
 }

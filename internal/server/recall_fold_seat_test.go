@@ -36,7 +36,7 @@ func TestFoldHitsSeatIndexSurvivesContentFold(t *testing.T) {
 		return "同一段正文"
 	}
 	// 不能 panic 是这条测试的主要目的。
-	kept, _, groups := foldHits(hits, 3, false, snip)
+	kept, _, groups, turnGrps := foldHits(hits, 3, false, snip)
 	if len(kept) != 2 {
 		t.Fatalf("应有 2 席（A/B 内容相同合一，C 另占一席），实际 %d 席", len(kept))
 	}
@@ -48,8 +48,21 @@ func TestFoldHitsSeatIndexSurvivesContentFold(t *testing.T) {
 	for _, g := range groups {
 		folded += len(g)
 	}
+	for _, g := range turnGrps {
+		folded += len(g)
+	}
 	if folded != len(hits)-len(kept) {
 		t.Errorf("折叠数 %d，应为 %d（总数 %d - 席位数 %d）",
 			folded, len(hits)-len(kept), len(hits), len(kept))
+	}
+	// 两种折叠必须分开记：turnB/t000 与 turnA/t000 内容相同（groups），
+	// 而 turnB/t001 只是同一轮（turnGrps）。混在一起就等于
+	// 对调用方说「t/108 和 t/059 内容相同」——而它们是两片不同的推理。
+	turnFolded := 0
+	for _, g := range turnGrps {
+		turnFolded += len(g)
+	}
+	if turnFolded != 1 {
+		t.Errorf("同轮折叠应为 1 条（turnB/t001），实际 %d", turnFolded)
 	}
 }

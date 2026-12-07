@@ -2542,12 +2542,13 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		// s.mu.Lock() 里把它整体换掉。在锁外调用等于读一份随时会
 		// 被替换的切片——-race 能稳定复现（TestRecallConcurrentWithReload）。
 		var (
-			kept   []index.Hit
-			groups [][]index.Hit
-			snips  []string
-			provs  = map[string]string{} // 地址 -> 出处一行（正文之外的独立字段）
+			kept     []index.Hit
+			groups   [][]index.Hit
+			turnGrps [][]index.Hit
+			snips    []string
+			provs    = map[string]string{} // 地址 -> 出处一行（正文之外的独立字段）
 		)
-		kept, snips, groups = foldHits(hits, tn.RecallTop, roleFilter != nil, func(h index.Hit) string {
+		kept, snips, groups, turnGrps = foldHits(hits, tn.RecallTop, roleFilter != nil, func(h index.Hit) string {
 			body, prov := s.snippetWithProvenance(h.Addr, query, 240)
 			if prov != "" {
 				provs[h.Addr] = prov
@@ -2754,19 +2755,20 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			}
 			// 同内容副本：正文只给一份，其余只给地址。数据没丢，只是折起来了。
 			if len(groups[i]) > 0 {
-				copies := make([]string, 0, len(groups[i]))
-				for _, d := range groups[i] {
-					_, dbr, _, okD := memory.SplitID(d.Addr)
-					if !okD {
-						dbr = s.defaultBranch
-					}
-					if dv := s.addrToVirtual(d.Addr, dbr, c); dv != "" {
-						copies = append(copies, dv)
-					}
-				}
+				copies := s.virtualAddrs(groups[i], c)
 				if len(copies) > 0 {
 					sb.WriteString(fmt.Sprintf("    ↳ same content x%d: %s\n", len(copies), strings.Join(copies, ", ")))
 					entry["duplicates"] = copies
+				}
+			}
+			// 同一轮的其他部件：**内容不同**，折它们不是因为重复，
+			// 而是因为一轮只该占一席。标成「same content」就是假话——
+			// t/108 和 t/059 是两片不同的推理。
+			if len(turnGrps[i]) > 0 {
+				parts := s.virtualAddrs(turnGrps[i], c)
+				if len(parts) > 0 {
+					sb.WriteString(fmt.Sprintf("    ↳ same turn x%d: %s\n", len(parts), strings.Join(parts, ", ")))
+					entry["same_turn"] = parts
 				}
 			}
 			sb.WriteString("\n")
@@ -2849,7 +2851,7 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			// 「没联想」与「我们没查」，否则它会把两者当成同一件事。
 			structured["related_skipped"] = skippedTopics
 		}
-		if n := foldedCount(groups); n > 0 {
+		if n := foldedCount(groups, turnGrps); n > 0 {
 			structured["folded"] = n
 		}
 		if n := len(hits) - previewN; n > 0 {

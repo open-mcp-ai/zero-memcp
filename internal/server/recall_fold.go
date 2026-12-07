@@ -84,11 +84,19 @@ func foldKey(snippet string) string {
 // 留下的代表块：分数最高的那一片（它就是这次查询命中的东西），
 // 但它的 ↳ 同轮 指针会告诉调用方整轮在哪。不换成 q.md——
 // 换了就等于假装命中过问题，而实际命中是那片推理。
-func foldHits(hits []index.Hit, top int, roleFilterOn bool, snippet func(index.Hit) string) (kept []index.Hit, snips []string, groups [][]index.Hit) {
+func foldHits(hits []index.Hit, top int, roleFilterOn bool, snippet func(index.Hit) string) (kept []index.Hit, snips []string, groups [][]index.Hit, turnGroups [][]index.Hit) {
 	type seat struct {
 		hit  index.Hit
 		snip string
+		// dups 是**同内容**的副本（foldKey 相同）。
 		dups []index.Hit
+		// turn 是同一轮的其他部件。它们内容**不同**（问 / 答 / 思维链），
+		// 折它们不是因为重复，而是因为一轮只该占一席。
+		//
+		// 两者必须分开记：早先把它们塞进同一个列表，渲染时一律标
+		// 「same content xN」——而 t/108 与 t/059 是两片不同的推理，
+		// 于是输出在说假话（实测 2026-12-07，weft 库）。
+		turn []index.Hit
 	}
 	byKey := make(map[string]int, len(hits))
 	byTurn := make(map[string]int, len(hits))
@@ -114,7 +122,7 @@ func foldHits(hits []index.Hit, top int, roleFilterOn bool, snippet func(index.H
 		}
 		if turnKey != "" {
 			if i, ok := byTurn[turnKey]; ok {
-				seats[i].dups = append(seats[i].dups, h)
+				seats[i].turn = append(seats[i].turn, h)
 				continue
 			}
 		}
@@ -158,16 +166,20 @@ func foldHits(hits []index.Hit, top int, roleFilterOn bool, snippet func(index.H
 	kept = make([]index.Hit, len(seats))
 	snips = make([]string, len(seats))
 	groups = make([][]index.Hit, len(seats))
+	turnGroups = make([][]index.Hit, len(seats))
 	for i, s := range seats {
-		kept[i], snips[i], groups[i] = s.hit, s.snip, s.dups
+		kept[i], snips[i], groups[i], turnGroups[i] = s.hit, s.snip, s.dups, s.turn
 	}
-	return kept, snips, groups
+	return kept, snips, groups, turnGroups
 }
 
 // foldedCount 数一共折了几条（不含留下来的那一条）。
-func foldedCount(groups [][]index.Hit) int {
+func foldedCount(groups [][]index.Hit, turnGroups [][]index.Hit) int {
 	n := 0
 	for _, g := range groups {
+		n += len(g)
+	}
+	for _, g := range turnGroups {
 		n += len(g)
 	}
 	return n
@@ -188,4 +200,22 @@ func previewCut(hits []index.Hit, ratio float64) int {
 		}
 	}
 	return len(hits)
+}
+
+// virtualAddrs 把一组命中转成调用方看得见的地址（按它的挂载表改写）。
+//
+// 折起来的条目也要过这一层：它们同样受权限与挂载表约束，
+// 直接吐原始 ID 会把别的项目/分支的路径泄露给受限凭证。
+func (s *Server) virtualAddrs(hs []index.Hit, c Caller) []string {
+	out := make([]string, 0, len(hs))
+	for _, h := range hs {
+		_, br, _, ok := memory.SplitID(h.Addr)
+		if !ok {
+			br = s.defaultBranch
+		}
+		if v := s.addrToVirtual(h.Addr, br, c); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }

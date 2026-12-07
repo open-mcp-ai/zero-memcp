@@ -208,6 +208,9 @@ Example: read 记忆体@main:record/2026-11-25/062/102445.583660-1-laptop
 Three display rules keep excerpts from crowding out each other:
   ↳ same content xN                 the same text was written on several dates; the body is
                                     shown once and the other addresses are listed (nothing dropped)
+  ↳ same turn xN                    other pieces of the same turn (question / answer / reasoning).
+                                    The text differs — they are folded only because one turn takes
+                                    one seat, so the next turn gets a chance
   [low score - no excerpt]          this hit scores below 80% of the top hit; the address and score
                                     are still given, read it if you need the body
   [related skipped: X(stop word)]   that query word is not a concept (stop word, or a fragment

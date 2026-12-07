@@ -137,7 +137,7 @@ func TestSnapshotFingerprintOrderIndependent(t *testing.T) {
 	tree := func(branch string, n int) index.TreeSnapshot {
 		return index.TreeSnapshot{
 			Project: "zero", Branch: branch,
-			Blocks:  make([]index.BlockSnapshot, n),
+			Blocks: make([]index.BlockSnapshot, n),
 		}
 	}
 	mk := func(a, b index.TreeSnapshot) snapshotFingerprint {

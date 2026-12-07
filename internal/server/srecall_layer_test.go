@@ -116,7 +116,7 @@ func TestLayerOfAddrUsesPath(t *testing.T) {
 		"blackegg/daily@zero/2026-11-27/a.md": "",
 		"blackegg/daily@zero/a.md":            "",
 	}
-for addr, want := range cases {
+	for addr, want := range cases {
 		if got := layerOfAddr(addr); got != want {
 			t.Errorf("layerOfAddr(%q) = %q，应为 %q", addr, got, want)
 		}

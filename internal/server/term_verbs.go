@@ -16,7 +16,7 @@ import (
 //   - 参数与 payload 边界防护（PayloadVar 强制变量引用，杜绝注入）
 //   - 短路执行（208 已报告标记）
 //   - Slot 对齐与标准 HTTP 风格信封
-var zeroGrammar = term.NewGrammar([]term.Op{
+var zeroGrammar = term.NewGrammar(dataWordsAreTheCallers([]term.Op{
 	// ── 核心记忆存取 ──
 	// put: 写入记忆。必须通过变量引用传递正文，正文不在 DSL 语法行里，
 	// 杜绝分号/换行被误切为命令。支持通过 --ref 挂载已有切片引用。
@@ -93,7 +93,11 @@ var zeroGrammar = term.NewGrammar([]term.Op{
 		// 库内容一大半是命令行开关（--at / --as / --around），而
 		// 语法层默认「以 - 开头的词是开关」，于是 `grep --at` 报
 		// unknown flag——最该被搜到的东西，工具最搜不了。
-		// 声明成数据词之后，`grep --at` 与 `grep -- "--at"` 都能用。
+		//
+		// 声明成数据词只解决一半：`grep --at` 仍然是错的（--at 在
+		// 白名单外，还是开关拼错了），能用的写法只有两种：
+		// `grep -- "--at"` 和 `grep $1` + args=["--at"]。
+		// 实测（2026-12-07）：`grep --at` 报错，另两种都能搜到。
 		DataArgs: 1,
 		Usage:    "grep [-i] [-c | -l] <pattern> [--scope <tree>]",
 	},
@@ -432,7 +436,37 @@ var zeroGrammar = term.NewGrammar([]term.Op{
 		Kind:  term.KindFlags,
 		Usage: "initialize",
 	},
-})
+}))
+
+// dataWordsAreTheCallers 把每个动词的位置词都登记成「可以放引用」。
+//
+// termcp 默认拒绝引用落在位置词上，因为它的动词里位置词常常是
+// 「哪一种东西」——`read s:1 file /x` 的 file 决定读什么，让一个值
+// 变成它，等于让数据改命令的意思。zero-memcp 没有那一层：动词后面
+// 的词全是地址、日期、条数、查询词，本来就是调用方的数据，而它们
+// 只能从替换表里来，这正是「正文永不参与解析」同一条规矩。
+//
+// 放最大值而不是逐个声明：这个语言里没有「位置词是语法」的动词，
+// 逐个填只会多一张会漂的第二张表。termcp 自己给 resize 声明
+// DataArgs 2（`<rows> <cols>` 是两个数字）也是同一件事——
+// 区别只是它需要逐个判断，这里不需要。
+//
+// 实测（2026-12-07，dsh 里头一回真用）：`read $1` 被拒，理由是
+// 「a reference fills a VALUE」，而它建议的写法
+// `read <target> --raw $1` 又是错的（--raw 不收值）。调用方在记忆
+// 里翻出一个地址、想直接读它，却被告知要换一种写法——工具在教一件
+// 办不到的事。
+const dataArgsAll = 64
+
+func dataWordsAreTheCallers(ops []term.Op) []term.Op {
+	for i := range ops {
+		if ops[i].DataArgs > 0 {
+			continue // 已经声明的更紧，尊重它
+		}
+		ops[i].DataArgs = dataArgsAll
+	}
+	return ops
+}
 
 // termHandler 实现 termcp 的 term.Handler 接口。
 type termHandler struct {

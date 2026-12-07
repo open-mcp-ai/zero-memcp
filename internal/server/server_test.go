@@ -455,8 +455,10 @@ mode  = "rwx------"
 	// put 只进工作层，不自动推进分支。
 	_, _ = callMCP(t, srv, tok, "put -- 1")
 	_, _ = callMCP(t, srv, tok, "put -- 2")
-	if n := repo.Pending("zero"); n != 2 {
-		t.Fatalf("put 后 pending 应为 2，得到 %d", n)
+	// 一次写入落两个条目：正文（裸存放）+ 出处旁挂（同名 .meta）。
+	// 存储层如实报 4；面向用户的 pending/commit 会滤掉旁挂，报 2。
+	if n := repo.Pending("zero"); n != 4 {
+		t.Fatalf("put 后 pending 应为 4（2 条记忆 × 正文+旁挂），得到 %d", n)
 	}
 
 	// 显式 commit 之后分支才真正前进。
@@ -475,8 +477,20 @@ mode  = "rwx------"
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(log) != 2 {
-		t.Fatalf("2 次显式 commit 应产生 2 次提交，实际 %d 次", len(log))
+	// 历史恒为 1：commit 不带父提交（2026-12-06）。
+	//
+	// 所以「提交了几次」不能再数 log 长度。改数真正重要的事：
+	// 两次 commit 都把内容折进树了，分支头在推进，历史不堆叠。
+	if len(log) != 1 {
+		t.Fatalf("历史应恒为 1 个提交（无父），实际 %d 个", len(log))
+	}
+	// 两次 commit 都把内容折进了树：分支上能读到第三条。
+	entries, lerr := repo.List("zero")
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	if len(entries) < 3 {
+		t.Fatalf("两次 commit 后树上应至少 3 条，实际 %d 条", len(entries))
 	}
 
 	// 显式 commit 在没有待提交内容时不该造出空提交。

@@ -3,9 +3,10 @@ package server
 import (
 	"errors"
 	"fmt"
-	"github.com/open-mcp-ai/zero-memcp/internal/gitstore"
 	"strings"
+	"time"
 
+	"github.com/open-mcp-ai/zero-memcp/internal/gitstore"
 	"github.com/open-mcp-ai/zero-memcp/internal/memory"
 )
 
@@ -30,7 +31,7 @@ func (s *Server) execPut(rest string, c Caller) (TermResult, error) {
 		return TermResult{}, fmt.Errorf("credential lacks w capability")
 	}
 
-	head, body, hasBody := strings.Cut(rest, "--")
+	head, body, hasBody := cutPayload(rest)
 	head = strings.TrimSpace(head)
 	body = restorePayload(strings.TrimSpace(body))
 
@@ -39,6 +40,43 @@ func (s *Server) execPut(rest string, c Caller) (TermResult, error) {
 	if hasFlag(head, "--where", "--dry-run") {
 		isWhere = true
 		head = stripFlags(head, "--where", "--dry-run")
+	}
+
+	// --at <RFC3339>：这一次写入属于**哪一轮**。
+	//
+	// 为什么需要：一轮 = 1 问 + 1 答 + N 片思维链，它们是**分开的几次 put**。
+	// 没有 --at 时每次 put 各自取 time.Now()，于是：
+	//
+	//	put q  -> 071/113032.322562-1-3060/q.md
+	//	put a  -> 071/113032.401887-2-3060/a.md   <- 不同目录，一轮被拆成两次
+	//	put t  -> 071/113032.512004-3-3060/t/000.md
+	//
+	// 带上同一个 --at，三次写成同一个轮次 id、同一个目录，
+	// 而且**不再消耗序号**（由 --at 本身唯一定位），这才是「一轮」。
+	atRaw := ""
+	if v, ok := takeFlagValue(head, "--at"); ok {
+		head = v.rest
+		atRaw = v.val
+	}
+
+	// --as <相对路径>：这一片在轮次目录里的名字（q.md / a.md / t/000.md）。
+	//
+	// 为什么不直接用 head 里的 `<tree>/path`：那样路径会落在时间戳**之前**
+	// （tree/q.md/2026-11-11/071/...），而轮次目录必须是第一层隔间。
+	// --as 给的是轮次目录**之内**的相对名，服务端只管拼。
+	asPath := ""
+	if v, ok := takeFlagValue(head, "--as"); ok {
+		head = v.rest
+		// 必须以相对名给入：绝对路径会指到轮次目录之外，
+		// 「所有部件在同一目录」这条保证就被一个参数绕过去了。
+		// 不能靠 Trim 掉开头的 /——那只是静默接受。
+		if strings.HasPrefix(v.val, "/") {
+			return TermResult{}, fmt.Errorf("--as must be relative (no leading /), got %q", v.val)
+		}
+		asPath = strings.Trim(v.val, "/")
+		if asPath == "" || strings.HasPrefix(asPath, "../") || strings.Contains(asPath, "/../") || strings.HasSuffix(asPath, "/..") || asPath == ".." {
+			return TermResult{}, fmt.Errorf("--as needs a relative path inside the round dir, got %q", v.val)
+		}
 	}
 
 	// --ref <addr> 可以出现在头部（put tree --ref addr 会被 Cut 成 head="tree "）。
@@ -94,6 +132,22 @@ func (s *Server) execPut(rest string, c Caller) (TermResult, error) {
 
 	if isRef {
 		return s.putRef(target, refAddr, session, c)
+	}
+	if atRaw != "" {
+		at, perr := time.Parse(time.RFC3339Nano, atRaw)
+		if perr != nil {
+			at, perr = time.Parse(time.RFC3339, atRaw)
+		}
+		if perr != nil {
+			return TermResult{}, fmt.Errorf("--at must be RFC3339 (e.g. 2026-11-11T11:30:32.322+08:00): %w", perr)
+		}
+		// 转成本地时区再切片：轮次 id 与日期桶都是「当地几点」。
+		// 不转的后果：插件发 UTC（toISOString 默认就是 Z），
+		// 一条 11:30 的华东记忆会被切成 03:30，日期还可能跨天。
+		return s.putBodyAt(target, body, session, asPath, at.Local(), c)
+	}
+	if asPath != "" {
+		return TermResult{}, errors.New("--as requires --at (a piece needs a round to live in)")
 	}
 	return s.putBody(target, body, session, c)
 }
@@ -205,6 +259,13 @@ func (s *Server) parsePutSpec(target string, c Caller) putSpec {
 
 // putBody 写入一条正文。
 func (s *Server) putBody(target, body, session string, c Caller) (TermResult, error) {
+	return s.putBodyAt(target, body, session, "", time.Time{}, c)
+}
+
+// putBodyAt 是带轮次坐标的写入：asPath 是轮次目录内的相对名，at 是这一轮的时间。
+//
+// asPath 为空时行为与 putBody 完全相同（一个独立切片，路径由服务端生成）。
+func (s *Server) putBodyAt(target, body, session, asPath string, at time.Time, c Caller) (TermResult, error) {
 	spec := s.parsePutSpec(target, c)
 
 	// source 是审计标签：这条记忆从哪个设备/实例写进来。
@@ -214,7 +275,12 @@ func (s *Server) putBody(target, body, session string, c Caller) (TermResult, er
 		source = "mcp"
 	}
 
-	path, proj, branch, newBranch, err := s.writeNoteGit("", body, session, source, c, spec.Explicit, spec.TreePath)
+	var anchor *roundAnchor
+	if asPath != "" || !at.IsZero() {
+		anchor = &roundAnchor{At: at, Name: asPath}
+	}
+
+	path, proj, branch, newBranch, err := s.writeNoteGitAt("", body, session, source, c, spec.Explicit, spec.TreePath, anchor)
 	if err != nil {
 		return TermResult{}, err
 	}
@@ -418,7 +484,7 @@ func (s *Server) execRemind(rest string, c Caller) (TermResult, error) {
 	// 与其静默吞掉，不如当场告诉他该用哪个动词。
 	reanchor := false
 	addr := rest
-	if fields := strings.Fields(rest); len(fields) > 1 {
+	if fields := splitWords(rest); len(fields) > 1 {
 		kept := make([]string, 0, len(fields))
 		for _, f := range fields {
 			switch f {
@@ -609,13 +675,21 @@ func (s *Server) parseTreeAddress(addr string, c Caller) (project, branch, treeP
 		}
 	}
 	for _, p := range s.declaredProjects() {
+		// 不带 @branch 时落点取**这个项目自己的 HEAD**。
+		//
+		// 踩过的坑（2026-12-07，weftwork，狗粮）：这里是 `put weft <正文>`
+		// 的实际入口，而它返回 s.defaultBranch（服务端全局默认值 zero，
+		// zero 项目的历史命名）。weft 迁移后的 HEAD 是 main，于是正文
+		// 写进了**新建的 zero 分支**——写入报告 ok，而 list/read/recall
+		// 全落空。调用方找不回自己刚写的东西，且没有任何错误提示。
+		//
+		// 默认分支不能是全局常量：它已经写在每个仓库的 HEAD 里了，
+		// 再猜一次就会和仓库说的不一致。
 		if addr == p {
-			br := s.defaultBranch
-			return p, br, "", nil
+			return p, s.branchFor(p), "", nil
 		}
 		if strings.HasPrefix(addr, p+"/") {
-			br := s.defaultBranch
-			return p, br, strings.TrimPrefix(addr, p+"/"), nil
+			return p, s.branchFor(p), strings.TrimPrefix(addr, p+"/"), nil
 		}
 	}
 	p, br, _, e := s.writeTarget(c, s.defaultBranch)
@@ -656,7 +730,7 @@ func splitScope(rest string) (query, scope string) {
 func stripJSONFlag(rest string) (string, bool) {
 	want := false
 	out := make([]string, 0, 4)
-	for _, f := range strings.Fields(rest) {
+	for _, f := range splitWords(rest) {
 		if f == "--json" {
 			want = true
 			continue
@@ -667,34 +741,38 @@ func stripJSONFlag(rest string) (string, bool) {
 }
 
 func splitScopes(rest string) (query string, scopes []string) {
-	query = strings.TrimSpace(rest)
-	for {
-		i := strings.Index(query, "--scope")
-		if i < 0 {
-			break
+	// 先把词切出来（认引号），再按词判开关。
+	//
+	// 不能对着原串找 `--scope` 子串：`grep -- "--scope"` 要搜的是
+	// 字面量 --scope，而子串查找会把它当成开关、把 pattern 吃掉。
+	// 词切分 + 引号标志把「数据」与「语法」在这一层分开：
+	// 引号里的词永远是数据，未加引号的 --scope 才是开关。
+	ws := words(rest)
+	var q []string
+	for i := 0; i < len(ws); i++ {
+		w := ws[i]
+		if w.Quoted {
+			// 数据：原样进 query（引号已剥），不再当语法。
+			q = append(q, w.Text)
+			continue
 		}
-		before := strings.TrimSpace(query[:i])
-		after := strings.TrimSpace(query[i+len("--scope"):])
-		if after == "" {
-			query = before
-			break
-		}
-		// 取到第一个空白为止：scope 里不会有空格，但可能有 ||。
-		field := after
-		rest := ""
-		if j := strings.IndexAny(after, " \t\n"); j >= 0 {
-			field, rest = after[:j], strings.TrimSpace(after[j:])
-		}
-		// 逗号是折叠后的形状（protectLayeredScope 干的），竖线是原始写法。
-		for _, part := range strings.FieldsFunc(field, func(r rune) bool { return r == ',' || r == '|' }) {
-			part = strings.Trim(strings.TrimSpace(part), "/")
-			if part != "" {
-				scopes = append(scopes, part)
+		if w.Text == "--scope" {
+			if i+1 < len(ws) {
+				i++
+				// 逗号是折叠后的形状（protectLayeredScope 干的），竖线是原始写法。
+				for _, part := range strings.FieldsFunc(ws[i].Text, func(r rune) bool { return r == ',' || r == '|' }) {
+					if part = strings.Trim(strings.TrimSpace(part), "/"); part != "" {
+						scopes = append(scopes, part)
+					}
+				}
 			}
+			continue
 		}
-		query = strings.TrimSpace(before + " " + rest)
+		q = append(q, w.Text)
 	}
-	return query, scopes
+	// 原子在这里还原：query 是**数据**，出这一层之后它只被当字符串用，
+	// 不再被任何语法读。`grep -- "--at"` 的 pattern 就是从这里回到 --at 的。
+	return restorePayload(strings.Join(q, " ")), scopes
 }
 
 // matchAnyScope 判断地址是否落在任一 scope 内。
@@ -718,8 +796,32 @@ func matchAnyScope(addr string, scopes []string) bool {
 // 调用方会得出「库里没有」这个错误结论，而事实是参数写错了。
 // 静默比报错危险得多：报错会停下来，静默会接着往下推。
 // hasFlag 报告 rest 里是否包含某个选项。
+// cutPayload 把「头部」与「正文」切开。
+//
+// 不能用 strings.Cut(rest, "--")（切第一个）：头部里的选项本身就以 -- 开头，
+// `put tree --at … --as q.md -- <正文>` 会切成 head="tree ",
+// body="at … --as q.md -- …"——选项全部跑进正文里，而写入看起来成功了。
+//
+// 也不能切最后一个 ` -- `：正文是 base64url 原子，字母表里带 `-`，
+// 编码后可能出现连续两个 `-`。
+//
+// 所以按**正文原子本身**定位：原子前缀（~ZMEMARG~）是唯一的，
+// 它前面最后一个 `--` 就是分隔符。没有原子时退回旧行为。
+func cutPayload(rest string) (head, body string, ok bool) {
+	if i := strings.Index(rest, payloadPrefix); i >= 0 {
+		if j := strings.LastIndex(rest[:i], "--"); j >= 0 {
+			return strings.TrimSpace(rest[:j]), strings.TrimSpace(rest[j+2:]), true
+		}
+	}
+	return strings.Cut(rest, "--")
+}
+
 func hasFlag(rest string, flags ...string) bool {
-	for _, f := range strings.Fields(rest) {
+	protected := quotedWordSet(rest)
+	for _, f := range splitWords(rest) {
+		if protected[f] {
+			continue
+		}
 		for _, want := range flags {
 			if f == want {
 				return true
@@ -729,15 +831,44 @@ func hasFlag(rest string, flags ...string) bool {
 	return false
 }
 
+// takeFlagValue 取出一个带值的选项，并从 rest 里拿掉它。
+//
+// 两种写法都认：`--at 2026-11-11T…` 与 `--at=2026-11-11T…`。
+// 只认前一种会让调用方踩一个很坑的静默错误：`--at=x` 会被当成一个普通
+// 词写进目标路径（里面有 `=`、有 `:`，看起来像路径段），而没有任何报错。
+func takeFlagValue(rest, flag string) (res struct{ rest, val string }, ok bool) {
+	toks := splitWords(rest)
+	for i, t := range toks {
+		if t == flag {
+			if i+1 >= len(toks) {
+				return res, false
+			}
+			res.val = toks[i+1]
+			res.rest = strings.Join(append(append([]string{}, toks[:i]...), toks[i+2:]...), " ")
+			return res, true
+		}
+		if strings.HasPrefix(t, flag+"=") {
+			res.val = strings.TrimPrefix(t, flag+"=")
+			res.rest = strings.Join(append(append([]string{}, toks[:i]...), toks[i+1:]...), " ")
+			return res, true
+		}
+	}
+	return res, false
+}
+
 // stripFlags 从 rest 里剥掉给定的选项（完整 token 匹配）。
 func stripFlags(rest string, flags ...string) string {
 	drop := map[string]bool{}
 	for _, f := range flags {
 		drop[f] = true
 	}
+	// 保留的词原样拼回，**不要加引号**：加引号会把 `--scope`
+	// 也变成被保护的数据词，下游就再也认不出它是开关了
+	// （实测 `grep -i x --scope p` 因此搜不到）。
+	protected := quotedWordSet(rest)
 	var keep []string
-	for _, f := range strings.Fields(rest) {
-		if !drop[f] {
+	for _, f := range splitWords(rest) {
+		if !drop[f] || protected[f] {
 			keep = append(keep, f)
 		}
 	}
@@ -751,7 +882,13 @@ func stripFlags(rest string, flags ...string) string {
 // 调用方会得出「库里没有」这个错误结论，而事实是参数写错了。
 // 静默比报错危险得多：报错会停下来，静默会接着往下推。
 func unknownFlag(rest string) (string, bool) {
-	for _, f := range strings.Fields(rest) {
+	// 被引号包住的词是数据，不是开关：`grep "-i"` 要搜 -i，
+	// 而不是「不区分大小写」。
+	protected := quotedWordSet(rest)
+	for _, f := range splitWords(rest) {
+		if protected[f] {
+			continue
+		}
 		if !strings.HasPrefix(f, "-") {
 			continue
 		}
@@ -759,7 +896,17 @@ func unknownFlag(rest string) (string, bool) {
 		if f == "-" {
 			continue
 		}
-		if f == "--scope" || f == "--json" {
+		if f == "--scope" || f == "--json" || f == "--role" {
+			continue
+		}
+		// 带值的选项还有 `--flag=value` 写法，它不是这条白名单里的名字。
+		if strings.HasPrefix(f, "--role=") {
+			continue
+		}
+		if f == "--since" || f == "--until" || f == "--before" || f == "--after" || f == "--older-than" {
+			continue
+		}
+		if f == "--around" || f == "--session" || f == "--all" {
 			continue
 		}
 		return f, true
@@ -809,7 +956,7 @@ func addrUnderScope(addr, scope string) bool {
 // 子树 SHA 相同则直接返回空——没动过的子树代价是零，这条短路是
 // 「按树订阅」真正的性能来源。
 func (s *Server) execSince(rest string, c Caller) (TermResult, error) {
-	fields := strings.Fields(rest)
+	fields := splitWords(rest)
 	if len(fields) != 2 {
 		return TermResult{}, errors.New("since syntax: since <tree> <commit|empty>")
 	}
@@ -901,7 +1048,7 @@ func (s *Server) execRef(rest string, c Caller) (TermResult, error) {
 	}
 	var session string
 	var positional []string
-	for _, tok := range strings.Fields(rest) {
+	for _, tok := range splitWords(rest) {
 		if strings.HasPrefix(tok, "@") && !strings.Contains(tok, "/") {
 			session = strings.TrimPrefix(tok, "@")
 			continue

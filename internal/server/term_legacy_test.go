@@ -51,7 +51,17 @@ func legacyToNative(cmd string) (string, map[string]string, []string) {
 				// 正文本身就是一个引用：只去掉 `--`，不要把它挪进 args
 				st = head + " " + body
 			} else {
-				st = head + " " + next(body)
+				// 内联正文是一个值：剥掉它自己的引号再进 args。
+				//
+				// 不剥的话 `grep -- "--at"` 的搜索词会带着两个引号字符
+				// 成为 `"--at"`，正则永远匹配不到——而这正是脚手架要
+				// 模拟的真实调用形态（客户端发的是一个值）。
+				vals := splitWords(body)
+				if len(vals) == 1 {
+					st = head + " " + next(vals[0])
+				} else {
+					st = head + " " + next(body)
+				}
 			}
 		}
 

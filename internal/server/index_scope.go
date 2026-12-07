@@ -178,6 +178,22 @@ type indexCounters struct {
 // 返回 "inc=;exc="。两者语义完全相同（都是全量索引），却是两个
 // 不同的字符串——于是一个用 "all" 写的快照被一个用 "inc=;exc=" 的
 // 实例读到就会判「范围变了」，白白全量重建一次。
+// 指纹里必须带分类规则版本，不只是配置里的范围。
+//
+// 「哪些块进索引」由两件事共同决定：配置写的 include/exclude，和
+// classifyContent 里那套路径/分支判据。前者变了指纹会变，后者变了
+// ——在 2026-12-07 之前——指纹一个字都不变，于是旧快照被原样采用，
+// 新规则一行都没生效。
+//
+// 实测：让 meta.index 分支的块 Hidden=true 之后重启，日志是
+// "index snapshot unchanged, skipped"，那批索引清单继续留在检索结果里
+// （log 里每条记忆出现两次）。没有任何报错，只表现为「改了代码但行为没变」。
+//
+// 所以改 classifyContent 的判据时**必须**把这个版本号加一。
+// 代价是一次全量重建（这里 15,795 文件约 25 秒），换的是
+// 「改了就是改了」。
+const classifyVersion = "v4"
+
 func (s *Server) indexScopeFingerprint() string {
 	var inc, exc []string
 	if f := s.cfgFilePtr.Load(); f != nil {
@@ -186,5 +202,6 @@ func (s *Server) indexScopeFingerprint() string {
 	}
 	sort.Strings(inc)
 	sort.Strings(exc)
-	return "inc=" + strings.Join(inc, ",") + ";exc=" + strings.Join(exc, ",")
+	return "cls=" + classifyVersion +
+		";inc=" + strings.Join(inc, ",") + ";exc=" + strings.Join(exc, ",")
 }

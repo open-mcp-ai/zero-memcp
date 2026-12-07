@@ -3,6 +3,7 @@ package server
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -170,9 +171,12 @@ func TestLegacySnapshotWithoutIndexScopeIsAdopted(t *testing.T) {
 	}
 
 	// 空范围必须被当成「没限定范围」放行。
+	//
+	// 指纹带分类规则版本前缀（cls=v2;），比较时要去掉它——
+	// 老快照里连这个前缀都没有，而「有没有前缀」跟「限没限范围」是两回事。
 	srv := &Server{}
-	if srv.indexScopeFingerprint() != "inc=;exc=" {
-		t.Fatalf("没有配置文件时指纹应当是 inc=;exc=（全量），实际 %q", srv.indexScopeFingerprint())
+	if fp := srv.indexScopeFingerprint(); strings.TrimPrefix(fp, "cls="+classifyVersion+";") != "inc=;exc=" {
+		t.Fatalf("没有配置文件时指纹应当是 inc=;exc=（全量），实际 %q", fp)
 	}
 
 	// 用真实的判定函数验一遍：不能只测指纹字符串。

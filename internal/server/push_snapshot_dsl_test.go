@@ -121,8 +121,15 @@ func TestPushSnapshotViaDSL(t *testing.T) {
 	if localHead != headBefore {
 		t.Fatalf("本地分支头不该被改动")
 	}
+	// 本地分支头才是「历史没被改动」的证据，上面已经验过。
+	//
+	// 这里不再断言「历史 ≥ 3 个提交」：2026-12-06 起 commit 不带父提交，
+	// 历史恒为 1（动机：pack 不再随时间线性增长；代价是外部 git clone
+	// 退化为全量，而节点间同步走 op-sync 不走 git fetch）。
+	//
+	// 快照推送本身不受影响——它比的是 tree，不是祖先链。
 	localLog, _ := repo.Log("zero", 0)
-	if len(localLog) < 3 {
-		t.Fatalf("本地历史不该被缩减，实际 %d 个", len(localLog))
+	if len(localLog) != 1 {
+		t.Fatalf("本地历史恒为 1（无父提交），实际 %d 个", len(localLog))
 	}
 }

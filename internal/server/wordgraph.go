@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -189,25 +190,76 @@ func (s *Server) wordGraphNow() *wordgraph.Graph {
 	return s.wordGraph.Load()
 }
 
+// realWordFunc 把 wordgraph 的词类判据包成 index.RealWordFunc。
+//
+// 只用于覆盖率的分母：虚词与跨词边界的碎片没有任何文档能「命中」，
+// 把它们算进「这条查询应该命中几个词」会让长中文问句的覆盖率
+// 永远达不到门槛，于是正文被整段收走、只给地址。
+//
+// 图还没建好（启动早期）时返回 nil，索引退回旧口径——
+// 宁可短暂按旧行为走，也不要在这段时间里把所有查询都判成弱命中。
+func (s *Server) realWordFunc() index.RealWordFunc {
+	return s.realWordFuncFor(wordgraph.Thresholds{})
+}
+
+// realWordFuncFor 用调用方给的门槛判定真词。
+//
+// 门槛是参数而不是服务端字段：同一次调用里 recall 与联想层必须用
+// **同一套**门槛，否则覆盖率的分母按一套算、联想行按另一套滤，
+// 两边对「这是不是真词」给出不同答案。
+func (s *Server) realWordFuncFor(th wordgraph.Thresholds) index.RealWordFunc {
+	g := s.wordGraphNow()
+	if g == nil {
+		return nil
+	}
+	// 用 IsRealWord 而不是 TopicReject：后者对长尾词返回 OK（「不查联想」
+	// 不等于「不是词」），而这里要回答的是「能不能当答没答上的判据」。
+	return func(t index.Token) bool { return g.IsRealWord(t, th) }
+}
+
 // RelatedWords 返回若干词的联想词，供 recall / read 的读侧使用。
 //
 // limit 是「每个词取几个」，不是总数——调用方按命中词数乘。
 // 返回的 map 只含真正查到邻居的词，空结果不进 map（省得调用方
 // 还要判空切片）。
 func (s *Server) RelatedWords(tokens []string, limit int) map[string][]wordgraph.Neighbor {
+	return s.RelatedWordsFor(tokens, limit, wordgraph.Thresholds{})
+}
+
+// RelatedWordsFor 用调用方给的门槛取联想词。
+func (s *Server) RelatedWordsFor(tokens []string, limit int, th wordgraph.Thresholds) map[string][]wordgraph.Neighbor {
 	g := s.wordGraphNow()
 	if g == nil || limit <= 0 || len(tokens) == 0 {
 		return nil
 	}
 	out := make(map[string][]wordgraph.Neighbor, len(tokens))
+	// 邻居列表完全相同的查询词只留一个。
+	//
+	// 实测（2026-12-07，weft 库，query = 海马体和我的记忆体比咋样）：
+	// 海马体 被滑窗切成 海马/马体，两行联想逐字相同——
+	//
+	//	[related to 海马] 咋样(100%) score(99%) query(93%) …
+	//	[related to 马体] 咋样(100%) score(99%) query(93%) …
+	//
+	// 第二行一个字的新信息都没有，却占了整屏的一半。两片来自同一个
+	// 真实的词，邻居自然一样；判据就取这个「一样」本身，而不是
+	// 「它们是不是兄弟」——兄弟但联想不同（搜索/范围）时两行都有用。
+	//
+	// 留的是先出现的那个（调用方按查询词顺序传，第一个是更靠前的切分）。
+	sigs := make(map[string]bool, len(tokens))
 	for _, tk := range tokens {
-		nb := g.Neighbors(index.Token(tk))
+		nb := g.NeighborsWith(index.Token(tk), th)
 		if len(nb) == 0 {
 			continue
 		}
 		if len(nb) > limit {
 			nb = nb[:limit]
 		}
+		sig := neighborSig(nb)
+		if sig != "" && sigs[sig] {
+			continue
+		}
+		sigs[sig] = true
 		out[tk] = nb
 	}
 	if len(out) == 0 {
@@ -218,3 +270,16 @@ func (s *Server) RelatedWords(tokens []string, limit int) map[string][]wordgraph
 
 // wordGraphPtr 让 Server 结构体里只需要一行声明。
 type wordGraphPtr = atomic.Pointer[wordgraph.Graph]
+
+// neighborSig 把邻居列表归一成一行指纹，用于判两行联想是否逐字相同。
+//
+// 只取词名不取权重：两片来自同一个词时权重也相同，但把权重算进指纹
+// 会让「权重差一点点」的重复行漏网，而那种行同样是零信息。
+func neighborSig(nb []wordgraph.Neighbor) string {
+	var b strings.Builder
+	for _, n := range nb {
+		b.WriteString(string(n.Word))
+		b.WriteByte('')
+	}
+	return b.String()
+}

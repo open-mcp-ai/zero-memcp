@@ -43,7 +43,7 @@ func stripNoGraphFlag(s string) (rest string, noGraph bool) {
 	return strings.Join(out, " "), true
 }
 
-// queryTokens 从查询串里挑出「值得查联想」的词。
+// queryTokens 从查询串里挑出「值得查联想」的词，并报告被藏起来的词。
 //
 // 规则与索引的 Tokenize 保持一致（中文二元组、字母数字整词小写），
 // 但多滤两层：
@@ -54,8 +54,21 @@ func stripNoGraphFlag(s string) (rest string, noGraph bool) {
 // 为什么不复用 Tokenize 后再筛：Tokenize 会把整句话切成几十个
 // 二元组（「我被装鱼」→ 我被/被装/装鱼），其中真正是「概念」的
 // 只有少数几个。联想层只要那几个，全查一遍会把输出撑爆。
-func queryTokens(query string, limit int) []string {
+//
+// 第三层是词类闸（wordgraph.TopicReject）：虚词与切分碎片。
+// 实测它们会产出整屏看着像词的噪音——[related to 为什] 是/可能/关键，
+// [related to 围过] 仅不/儿包/尸字。判掉的词不静默消失：skipped
+// 带回「词 → 原因」，由调用方明说「这几条我藏了」。
+//
+// 闸门在 limit 之前：否则碎片会占掉 5 个名额里的 3 个，真词进不来。
+func (s *Server) queryTokens(query string, limit int) (tokens []string, skipped map[string]string) {
+	return s.queryTokensFor(query, limit, wordgraph.Thresholds{})
+}
+
+// queryTokensFor 用调用方给的门槛过滤查询词。
+func (s *Server) queryTokensFor(query string, limit int, th wordgraph.Thresholds) (tokens []string, skipped map[string]string) {
 	raw := index.Tokenize(query)
+	g := s.wordGraphNow()
 	out := make([]string, 0, len(raw))
 	seen := make(map[index.Token]bool, len(raw))
 	for _, t := range raw {
@@ -64,12 +77,21 @@ func queryTokens(query string, limit int) []string {
 			continue
 		}
 		seen[t] = true
+		if g != nil {
+			if why := g.TopicRejectWith(t, th); why != wordgraph.TopicOK {
+				if skipped == nil {
+					skipped = make(map[string]string, 2)
+				}
+				skipped[s] = why
+				continue
+			}
+		}
 		out = append(out, s)
 		if len(out) >= limit {
 			break
 		}
 	}
-	return out
+	return out, skipped
 }
 
 // worthQuerying 判断一个索引词值不值得去查联想。
@@ -118,6 +140,41 @@ func relatedKeys(m map[string][]wordgraph.Neighbor) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// relatedSkippedLine 把「被藏起来的查询词」渲染成一行。
+//
+// 为什么必须说出来：联想层是导航，藏掉一个词等于藏掉一条路。而
+// 「这个词没有联想」与「我们判定它不值得查」对调用方是两件不同的事——
+// 前者只能换个说法，后者说明这个说法本身切错了（围过 ⊂ 搜索范围过宽）。
+// 一行说清哪个词、为什么，比让读者对着一屏碎片邻居猜便宜得多。
+func relatedSkippedLine(skipped map[string]string) string {
+	if len(skipped) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(skipped))
+	for k := range skipped {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"("+topicRejectReason(skipped[k])+")")
+	}
+	return "[related skipped: " + strings.Join(parts, " ") + "]"
+}
+
+// topicRejectReason 把 wordgraph 的原因码翻成人话。
+func topicRejectReason(code string) string {
+	switch code {
+	case wordgraph.TopicFuncWord:
+		return "stop word"
+	case wordgraph.TopicCrossBoundary:
+		return "cross-boundary"
+	case wordgraph.TopicFragment:
+		return "fragment"
+	}
+	return code
 }
 
 // relatedLine 把一行的联想词渲染成「词(强度%)」。

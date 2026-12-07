@@ -51,23 +51,121 @@ const (
 // 与 semantic.go 的 isSemanticContent 保持同一套词：层是写在路径上的
 // （`record/YYYY-MM-DD/…`），不是写在正文里的——thought 切片正文里有
 // 一层 `layer: thought`，record 没有，只看正文会把 record 全归成空层。
+// layerOrder 是历史布局的层名，只在新结构判不出层时当兜底。
+//
+// 服务端曾经只能靠这几个词认层（写在路径上），于是**每加一种新布局就要改代码**，
+// 而改漏的后果是静默的：那一层的东西全部归为空层，在分层 RRF 里同台竞争。
+//
+// 现在主判据是结构而非词表（见 layerOfAddr）：磁盘上怎么摆，层就是什么。
+// 这里只留一层历史兼容，新布局不依赖它。
 var layerOrder = []string{"fact", "record", "review", "thought"}
 
 // layerOfAddr 从物理地址（project@branch/path）里判层。
 //
-// 判不出来返回 ""（根级切片、导入的旧数据）。它会被当成独立一层：
-// 无名层里也有自己的第 1 名，不会因为“不知道属于哪层”就被挤掉。
+// 「层」是分层 RRF 的维度：每层的第 1 名都拿 1/(k+1)，名次只在同层内比较。
+// 它的**唯一**要求是可从结构直接读出，不能是服务端记住的业务词表——
+//
+//	2026-12-06 布局从 `<桶>/<日期>/<文件>` 换成 `<日期>/<槽>/<轮次>/<部件>` 之后，
+//	旧白名单（thought/record/review/fact）一条也匹配不上，10 万篇静默归进同一个
+//	空层，分层 RRF 当场退化成「什么都不分」。
+//
+// 现在的判据只有一条规则：**轮次目录里的部件按文件名分，其余按第一段目录分。**
+//
+//	daily@zero/2026-11-11/069/113032.322562-local/q.md   -> "q"      （轮次部件）
+//	daily@zero/2026-11-11/069/113032.322562-local/t/000.md -> "t"    （轮次部件）
+//	daily@zero/thought/2026-11-27/101500.1-2-x.md        -> "thought"（旧布局的桶）
+//	daily@zero/law/00-who-speaks.md                      -> "law"    （文档型）
+//	daily@zero/2026-11-27/a.md                           -> ""       （根级切片，独立层）
+//
+// 为什么用「父目录名是不是轮次 id」而不是数路径段数：段数是布局的巧合，
+// 而轮次 id 的形状（HHMMSS.微秒-endpoint）是被写入侧钉死的语义。
 func layerOfAddr(addr string) string {
 	_, _, path, ok := memory.SplitID(addr)
 	if !ok {
 		return ""
 	}
-	for _, l := range layerOrder {
-		if path == l || strings.HasPrefix(path, l+"/") {
-			return l
+	dir, base := pathDirBase(path)
+
+	// 轮次部件：父目录是轮次 id（q.md / a.md），或祖父目录是（t/000.md）。
+	if isRoundDirName(dirBaseName(dir)) {
+		return trimExt(base)
+	}
+	gd, _ := pathDirBase(dir)
+	if isRoundDirName(dirBaseName(gd)) {
+		return dirBaseName(dir)
+	}
+	// 旧布局的桶 / 文档型的主题目录：第一段目录。
+	//
+	// 日期目录不算层：那是**时间**维度，不是种类维度。把它当层会让
+	// 分层 RRF 每天开一个新榜单，30 天 = 30 层 × 每层 8 条，
+	// top-N 全被日期占满，真正的种类反而摊平。
+	if i := strings.Index(path, "/"); i > 0 {
+		if looksLikeDate(path[:i]) {
+			return ""
 		}
+		return path[:i]
 	}
 	return ""
+}
+
+// looksLikeDate 判断一段路径是不是 YYYY-MM-DD。
+func looksLikeDate(s string) bool {
+	if len(s) != 10 || s[4] != '-' || s[7] != '-' {
+		return false
+	}
+	for i, r := range s {
+		if i == 4 || i == 7 {
+			continue
+		}
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// dirBaseName 取路径最后一段（自身若无 / 则原样返回）。
+func dirBaseName(p string) string {
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		return p[i+1:]
+	}
+	return p
+}
+
+// pathDirBase 拆出目录与文件名。
+func pathDirBase(p string) (dir, base string) {
+	i := strings.LastIndex(p, "/")
+	if i < 0 {
+		return "", p
+	}
+	return p[:i], p[i+1:]
+}
+
+// trimExt 去掉扩展名。
+func trimExt(s string) string {
+	if i := strings.LastIndex(s, "."); i > 0 {
+		return s[:i]
+	}
+	return s
+}
+
+// isRoundDirName 判断一个目录名是不是轮次 id（150405.123456-1-3060）。
+//
+// 判据是形状：6 位数字 + "." + 6 位数字 + "-" + 任意。写入侧由
+// writeNoteGitAt 生成，见 writenote.go 的 roundAnchor。
+func isRoundDirName(s string) bool {
+	if len(s) < 15 {
+		return false
+	}
+	digits := func(t string) bool {
+		for _, r := range t {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	return digits(s[0:6]) && s[6] == '.' && digits(s[7:13]) && s[13] == '-'
 }
 
 func (s *Server) execSRecall(rest string, c Caller) (TermResult, error) {
@@ -76,8 +174,17 @@ func (s *Server) execSRecall(rest string, c Caller) (TermResult, error) {
 	rest = restorePayload(rest)
 	// --json 先摘掉：它是返回形态，不是查询词。
 	rest, wantJSON := stripJSONFlag(rest)
+	// --role：只看问、只看答、或只看思维链。与 recall 同一套语义。
+	var roleFilter map[string]bool
+	if rv, ok := takeFlagValue(rest, "--role"); ok {
+		var rerr error
+		if roleFilter, rerr = parseRoleFilter(rv.val); rerr != nil {
+			return TermResult{}, rerr
+		}
+		rest = rv.rest
+	}
 	if bad, ok := unknownFlag(rest); ok {
-		return TermResult{}, fmt.Errorf("srecall: unknown flag %q (supported: --scope, --json)", bad)
+		return TermResult{}, fmt.Errorf("srecall: unknown flag %q (supported: --scope, --role, --json)", bad)
 	}
 	query, scope := splitScope(rest)
 	if query == "" {
@@ -122,8 +229,13 @@ func (s *Server) execSRecall(rest string, c Caller) (TermResult, error) {
 	// 过滤器按**分数降序**走，所以每层被放行的前 N 条就是该层
 	// 自己的 top-N——一次扫描就能拿到分层榜单，不必扫三遍。
 	layerQuota := map[string]int{}
-	bmHits := s.idxNow().SearchCovered(query, srecallLayerN*8, 0, recallMinCoverage, s.weightCount, func(addr string) bool {
+	bmHits := s.idxNow().SearchCoveredReal(query, srecallLayerN*8, 0, recallMinCoverage, s.weightCount, func(addr string) bool {
 		if !allowedHit(addr) || !scopeMatch(addr) {
+			return false
+		}
+		// --role 在打分之前收窄：放在打分之后等于「先取 top-N 再过滤」，
+		// 于是条件越窄结果越少，最后一条都留不下——而库里明明有。
+		if roleFilter != nil && !roleFilter[roleOfAddr(addr)] {
 			return false
 		}
 		l := layerOfAddr(addr)
@@ -132,7 +244,7 @@ func (s *Server) execSRecall(rest string, c Caller) (TermResult, error) {
 		}
 		layerQuota[l]++
 		return true
-	})
+	}, s.realWordFunc())
 
 	// 3) RRF 融合：按排名计分，与两路的原始分数尺度无关。
 	//
@@ -159,7 +271,9 @@ func (s *Server) execSRecall(rest string, c Caller) (TermResult, error) {
 		score     float64 // RRF 融合分
 		source    string  // "semantic" | "lexical" | "both"
 		snippet   string
-		companion string // 伴随切片地址（如 thought 带出同轮 record）
+		prov      string   // 出处一行（谁写的、哪天的）——独立字段，不参与去重
+		companion string   // 伴随切片地址（如 thought 带出同轮 record）
+		dups      []string // 同内容被折进来的地址
 	}
 
 	rrf := map[string]float64{}
@@ -186,6 +300,9 @@ func (s *Server) execSRecall(rest string, c Caller) (TermResult, error) {
 	vAddrs := make([]string, 0, len(vHits))
 	for _, vh := range vHits {
 		if !allowedHit(vh.ID) || !scopeMatch(vh.ID) {
+			continue
+		}
+		if roleFilter != nil && !roleFilter[roleOfAddr(vh.ID)] {
 			continue
 		}
 		vAddrs = append(vAddrs, vh.ID)
@@ -224,17 +341,24 @@ func (s *Server) execSRecall(rest string, c Caller) (TermResult, error) {
 		if virt == "" {
 			continue
 		}
-		snippet := s.snippet(r.addr, query, 240)
-		comp := ""
-		if r.src != "lexical" {
-			_, comp = s.companionRecord(r.addr)
-		}
+		snippet, prov := s.snippetWithProvenance(r.addr, query, 240)
+		// 词法命中也要带同轮问答。
+		//
+		// 早先只在语义命中的分支里算——理由是「读树要钱」。
+		// 但词法命中恰恰是**唯一还能用**的那路（embedder 一挂，语义就空），
+		// 于是「命中思维链带出结论」这个功能在故障时正好缺席，
+		// 而这正是用户最需要它的时候。
+		//
+		// 现在 blockExists 先问索引（O(1)），索引查不到才回落到树；
+		// 而且只对 top-N 的几条做。
+		_, comp := s.companionRecord(r.addr)
 		result = append(result, finalHit{
 			addr:      r.addr,
 			virt:      virt,
 			score:     r.rrf,
 			source:    r.src,
 			snippet:   snippet,
+			prov:      prov,
 			companion: comp,
 		})
 	}
@@ -250,18 +374,23 @@ func (s *Server) execSRecall(rest string, c Caller) (TermResult, error) {
 	// 2) 摘要指纹去重：分卷切片（part 1/2）或多分支镜像经常有
 	//    完全相同的开头 240 字节。正文摘要一模一样的只保留最高分一条。
 	var deduped []finalHit
-	consumed := map[string]bool{} // 被已保留条目的 companion 引用过的地址
-	seenSnippets := map[string]bool{}
+	consumed := map[string]bool{}    // 被已保留条目的 companion 引用过的地址
+	seenSnippets := map[string]int{} // 摘要指纹 -> deduped 里的下标
+	folded := 0
 	for _, h := range result {
 		if consumed[h.virt] || consumed[h.addr] {
 			continue
 		}
 		normSnip := strings.TrimSpace(h.snippet)
-		if normSnip != "" && seenSnippets[normSnip] {
-			continue
-		}
 		if normSnip != "" {
-			seenSnippets[normSnip] = true
+			if at, dup := seenSnippets[normSnip]; dup {
+				// 不静默消失：与 recall 的折叠同一口径——折掉的是哪几
+				// 条、折到谁名下，都留在输出里（地址仍然可以 read）。
+				deduped[at].dups = append(deduped[at].dups, h.virt)
+				folded++
+				continue
+			}
+			seenSnippets[normSnip] = len(deduped)
 		}
 		if h.companion != "" {
 			consumed[h.companion] = true
@@ -293,13 +422,21 @@ func (s *Server) execSRecall(rest string, c Caller) (TermResult, error) {
 			tag = " [semantic+keyword]"
 		}
 		sb.WriteString(fmt.Sprintf("%s (%.4f)%s\n", rh.virt, rh.score, tag))
+		// 出处紧跟地址，在正文之前：读者先看「谁写的、哪天的」再决定要不要读正文。
+		// 与 recall 同一位置、同一形态——两个召回动词的输出形状不该各是一套。
+		if rh.prov != "" {
+			sb.WriteString("    " + rh.prov + "\n")
+		}
 		if rh.snippet != "" {
 			for _, line := range strings.Split(rh.snippet, "\n") {
 				sb.WriteString("    " + line + "\n")
 			}
 		}
 		if rh.companion != "" {
-			sb.WriteString(fmt.Sprintf("    ↳ 同轮问答结论: %s\n", rh.companion))
+			sb.WriteString(fmt.Sprintf("    ↳ 同轮问答结论: %s\n", roundAddrOf(rh.companion)))
+		}
+		if len(rh.dups) > 0 {
+			sb.WriteString(fmt.Sprintf("    ↳ same content x%d: %s\n", len(rh.dups), strings.Join(rh.dups, ", ")))
 		}
 		sb.WriteString("\n")
 
@@ -309,8 +446,14 @@ func (s *Server) execSRecall(rest string, c Caller) (TermResult, error) {
 			"source":  rh.source,
 			"snippet": rh.snippet,
 		}
+		if rh.prov != "" {
+			m["provenance"] = rh.prov
+		}
 		if rh.companion != "" {
-			m["companion"] = rh.companion
+			m["companion"] = roundAddrOf(rh.companion)
+		}
+		if len(rh.dups) > 0 {
+			m["duplicates"] = rh.dups
 		}
 		structHits[i] = m
 	}
@@ -328,8 +471,16 @@ func (s *Server) execSRecall(rest string, c Caller) (TermResult, error) {
 		"query_zh_ratio": qLang.ZHRatio,
 		"semantic_route": s.semanticRouteLabel(),
 	}
+	if folded > 0 {
+		// 折掉的副本也要报：它们是同内容，不是不相关，读者该知道
+		// 「这条内容在库里有多份」——那是另一条信息，不是噪音。
+		structured["folded_same_content"] = folded
+	}
 	if wantJSON {
 		return TermResult{Text: jsonText(structured), Structured: structured}, nil
+	}
+	if folded > 0 {
+		sb.WriteString(fmt.Sprintf("[folded: %d same-content copies]\n", folded))
 	}
 	return TermResult{
 		Text:       strings.TrimRight(sb.String(), "\n"),

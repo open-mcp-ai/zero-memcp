@@ -89,16 +89,25 @@ func TestStoredSliceCarriesSessionForProvenance(t *testing.T) {
 	if addr == "" {
 		t.Fatalf("没从 put 返回里解析出地址: %s", out)
 	}
-	// --raw：这里断言的是**落盘**里的 session 行，不是呈现形态。
+	// --raw：断言的是**落盘正文**。正文必须是裸的——带任何元数据都会让
+	// 同一段内容算出不同的 blob 哈希，git 的内容寻址当场失效。
 	body, err := callMCP(t, srv, tok, "read "+addr+" --raw")
 	if err != nil {
 		t.Fatalf("读取失败: %v", err)
 	}
-	if !strings.Contains(body, "session: sess-X") {
-		t.Fatalf("落盘内容应带 session 溯源行，实际:\n%s", body)
+	if strings.Contains(body, "session:") || strings.HasPrefix(body, "---") {
+		t.Fatalf("落盘正文必须是裸的，实际带元数据:\n%s", body)
 	}
 	if !strings.Contains(body, "ZMFRONT") {
 		t.Fatalf("读取到的内容不含正文，说明地址解析或写入有问题:\n%s", body)
+	}
+	// session 没丢，它在同名旁挂里。
+	meta, err := callMCP(t, srv, tok, "read "+strings.TrimSuffix(addr, ".md")+".meta --raw")
+	if err != nil {
+		t.Fatalf("读取出处失败: %v", err)
+	}
+	if !strings.Contains(meta, "sess-X") {
+		t.Fatalf("出处旁挂应带 session，实际:\n%s", meta)
 	}
 }
 

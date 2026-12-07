@@ -1,14 +1,12 @@
 package server
 
 import (
-	"crypto/sha256"
+	"crypto/sha1"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"runtime"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/open-mcp-ai/zero-memcp/internal/gitstore"
@@ -25,7 +23,21 @@ import (
 //   - 时间戳本身就是切片的自然时间坐标，人类与机器一眼可读。
 //
 // 序号不是装饰：它是唯一能在同一时刻把两次写入分开的东西。
+// roundAnchor 是一次写入的轮次坐标：属于哪一轮、在轮次目录里的什么名字。
+//
+// 它是「一轮 = 1 问 + 1 答 + N 片思维链」这个形状在写入侧的体现：
+// 多个文件共享同一个 At（于是同一个轮次 id、同一个目录），
+// 各自用 Name 区分。服务端不知道 q/a/t 是什么，只负责拼路径。
+type roundAnchor struct {
+	At   time.Time
+	Name string // 轮次目录内的相对名，如 q.md / a.md / t/000.md
+}
+
 func (s *Server) writeNoteGit(kind, text, session, source string, c Caller, explicit, treePrefix string) (addr, project, branch string, newBranch bool, err error) {
+	return s.writeNoteGitAt(kind, text, session, source, c, explicit, treePrefix, nil)
+}
+
+func (s *Server) writeNoteGitAt(kind, text, session, source string, c Caller, explicit, treePrefix string, anchor *roundAnchor) (addr, project, branch string, newBranch bool, err error) {
 	kind = strings.ToLower(strings.TrimSpace(kind))
 	// 空 kind 表示「由落点决定」：put 不再要求调用方先给自己分类。
 	implicitKind := kind == ""
@@ -68,6 +80,14 @@ func (s *Server) writeNoteGit(kind, text, session, source string, c Caller, expl
 	}
 
 	now := time.Now()
+	// 轮次坐标：带 anchor 时用调用方给的时间与相对名。
+	//
+	// 为什么时间得由调用方给：一轮的几个文件是**分开的几次 put**，
+	// 各自取 time.Now() 会得到不同的微秒、序号、甚至不同的槽目录——
+	// 一轮被拆成好几轮。同一个 --at 让它们落到同一个目录。
+	if anchor != nil && !anchor.At.IsZero() {
+		now = anchor.At
+	}
 	endpoint := s.cfg.Endpoint
 	if endpoint == "" {
 		endpoint = "local"
@@ -76,70 +96,24 @@ func (s *Server) writeNoteGit(kind, text, session, source string, c Caller, expl
 	if source == "" {
 		source = "mcp"
 	}
-	// 类型由落点决定：显式给了 kind 才写进 frontmatter。
-	// 写一条记忆还要先声明「我是哪种」，是多出来的一步自我分类。
-	kindLine := ""
-	if !implicitKind {
-		kindLine = fmt.Sprintf("kind: %s\n", kind)
-	}
-	// 落盘内容带 session，但 session **不参与判重**。这两件事必须分开。
+	// 裸正文：不带任何元数据。
 	//
-	// session 不参与判重是 2026-11-23 定下的，论据见 dedupKey：携带
-	// 完整逐字历史的压缩分叉会把同一段对话重写成 N 条，实测一条链
-	// 28 个会话 80,290 轮去重后只剩 6,498 轮，重复 91.9%。
+	// 这是整件事的支点。git 的 blob 名字本来就是 sha1(内容)——内容寻址
+	// 早就有了，一直在那里。失效的原因是把 source/created/session 写进了
+	// 文件：同一段文字每写一次信封都不同，sha1 就不同，git 只好各存一份。
 	//
-	// 但那次改动把「不参与判重」顺手做成了「不落盘」，于是同一条分支上
-	// 不同会话写的内容再也无法区分——只能靠 source/endpoint（机器）
-	// 和 created（时间）猜。溯源字段本身不制造重复，去掉它只失去了
-	// 「这条从哪来」。所以写回 frontmatter，判重键一个字不动。
-	sessionLine := ""
-	if session != "" {
-		sessionLine = fmt.Sprintf("session: %s\n", session)
-	}
-	content := fmt.Sprintf("---\n%ssource: %s\nendpoint: %s\ncreated: %s\n%s---\n\n%s\n",
-		kindLine, source, endpoint, now.Format(time.RFC3339), sessionLine, text)
+	// 实测（2026-12-06，备份全量）：路径完全不动、只剥信封，weft 61.5→17.6 MB、
+	// zero 108.5→85.8 MB。66.6 MB 靠 git 自己的内容寻址就回来了。
+	//
+	// 所以这里不做任何「去重」：写进去，git 自己会认出来。
+	body := strings.TrimSpace(text)
 
-	// 幂等判重：按「语义内容」而不是整份文件。
+	// 路径保持原样：日期/槽/时间戳。
 	//
-	// 早先的做法是把整份带 frontmatter 的 content 算 Git blob hash，
-	// 但 created 时间戳每次不同——同一段文字第二次写，哈希必然不等，
-	// 判重分支从未执行过。症状是「插件以为服务端会去重，服务端其实不会」，
-	// 水位文件一丢就整段重复落盘。
-	//
-	// 现在的指纹 = kind + 正文（不含 session）。这是「这条记忆是什么」，
-	// 而不是「它从哪个会话、哪个文件来」。详细论据见 dedupKey 注释。
-	// SKILL.md 可以为整个项目声明默认写入树。
-	if treePrefix == "" && pol.Tree != "" {
-		treePrefix = pol.Tree
-	}
-	// 树前缀进入判重键：同一段正文写进两棵不同的树，是两次独立写入。
-	// 判重键里的类型必须与「实际写进 frontmatter 的值」一致：
-	// 隐式类型不写 frontmatter，重启后重建指纹时读到的也是空。
-	// 两边不一致会让判重只在当次进程内有效，重启即失忆。
-	storedKind := kind
-	if implicitKind {
-		storedKind = ""
-	}
-	dedupKey := s.dedupKey(targetProject, writeBranch, treePrefix+"/"+storedKind, text)
-	if prev, ok := s.dedup.Load(dedupKey); ok {
-		if p, _ := prev.(string); p != "" {
-			// 幽灵判重防护（2026-11-23 实测）：
-			// 刚刚 delete 掉一批切片后，dedup 表里还缓存着它们的路径。
-			// 如果此时写入一模一样的正文，直接返回那个已删路径，紧接着的
-			// 回读校验（repo.Read）就会报：
-			//   "write reported success but … cannot be read back"
-			// 并把一次正常写入判失败。
-			//
-			// 命中时必须确认文件「真的还在」；已经没了的陈旧记录当场淘汰，
-			// 穿透去真正写一份新的。
-			rel := strings.TrimPrefix(p, targetProject+"/")
-			if _, rerr := repo.Read(writeBranch, rel); rerr == nil {
-				return targetProject + "/" + p, targetProject, writeBranch, false, nil
-			}
-			s.dedup.Delete(dedupKey)
-		}
-	}
-
+	// 路径里带日期是刻意的：时间窗查询、时效排序、按天列表都靠它，
+	// O(1) 从路径拿时间，不用打开文件。
+	// 代价是同内容跨天会存成两个路径、指向同一个 blob——git 只存一份正文，
+	// 多出来的只是一个 tree 条目（几十字节）。这笔买卖划算。
 	// 纯时间戳文件名，布局由策略决定。
 	//
 	// 为什么是微秒 + 序列号而不是早先的毫秒：
@@ -150,6 +124,16 @@ func (s *Server) writeNoteGit(kind, text, session, source string, c Caller, expl
 	seq := s.writeSeq.Add(1)
 	stamp := fmt.Sprintf("%s.%06d-%d-%s.md",
 		now.Format("150405"), now.Nanosecond()/1000, seq, endpoint)
+	// 带 anchor 时轮次 id 只由 --at 决定，不掺序号。
+	//
+	// 掺了序号的后果很直接：三次 put 拿到三个序号，于是三个目录，
+	// 而它们本该是同一轮。--at 的微秒级精度已经足够区分不同的轮次。
+	if anchor != nil && !anchor.At.IsZero() {
+		// 不带 .md：轮次 id 现在是一个**目录名**，不是文件名。
+		// 带上 .md 会得到 `113032.322562-local.md/q.md`——名字里有扩展名的目录，
+		// 既难读，也会让「后缀即类型」的判断全部失真。
+		stamp = fmt.Sprintf("%s.%06d-%s", now.Format("150405"), now.Nanosecond()/1000, endpoint)
+	}
 	// 路径永远是「日期/槽/文件名」。
 	//
 	// 槽号是「当天从 00:00 起的第几个 Span」，纯函数：给定时间就能算，
@@ -177,11 +161,110 @@ func (s *Server) writeNoteGit(kind, text, session, source string, c Caller, expl
 	path := now.Format("2006-01-02") + "/" + fmt.Sprintf("%03d", slot) + "/" + stamp
 	// 树前缀把切片放进指定子树：树路径即语义，不另设 kind 分类。
 	if treePrefix = strings.Trim(treePrefix, "/"); treePrefix != "" {
-		path = treePrefix + "/" + path
+		// 树前缀已经以日期结尾时不再叠日期。
+		//
+		// 写入目标的写法是自由的（贴合 `record` 也贴合 `record/2026-12-05`），
+		// 而无条件拼日期会把后者变成 `record/2026-12-05/2026-12-05/…`：
+		// 同一层意思说两遍，路径越走越深，而调用方只能从地址看出不对劲。
+		// 他先写了日期就是要写在那一天，尊重它比纠正它便宜。
+		if base := treePrefix[strings.LastIndex(treePrefix, "/")+1:]; looksLikeDate(base) {
+			path = treePrefix + "/" + fmt.Sprintf("%03d", slot) + "/" + stamp
+		} else {
+			path = treePrefix + "/" + path
+		}
+	}
+	// 轮次相对名接在**时间戳之后**：`<树>/<日期>/<槽>/<轮次id>/q.md`。
+	//
+	// 位置不能反过来（`<树>/q.md/<日期>/…`）：轮次目录必须是第一层间隔，
+	// 否则一个目录里装的是「所有日期的 q.md」，而不是「这一轮的所有文件」。
+	if anchor != nil && anchor.Name != "" {
+		path += "/" + strings.Trim(anchor.Name, "/")
 	}
 
-	if err := repo.Write(writeBranch, path, []byte(content), gitstore.ModeContent); err != nil {
+	// 进程内判重：同一段正文刚刚已经写过，就别再写第二个路径了。
+	//
+	// 这不是为了省存储——正文重复存不了，git 自己会认（见上面裸正文的注释）。
+	// 是为了不让同一段思考在 ls 里长出十几个同内容不同名条目。
+	//
+	// 表里的路径可能已经不存在了（刚被 delete 掉），此时穿透去真写。
+	// 没这一步的话，删除后重写会返回一个不存在的地址，紧接着的回读校验
+	// 报 "write reported success but … cannot be read back"。
+	dk := s.dedupKey(targetProject, writeBranch, treePrefix, body)
+	if prev, ok := s.dedup.Load(dk); ok {
+		if p, _ := prev.(string); p != "" {
+			switch _, rerr := repo.Read(writeBranch, strings.TrimPrefix(p, targetProject+"/")); rerr {
+			case nil:
+				return targetProject + "/" + p, targetProject, writeBranch, false, nil
+			default:
+				s.dedup.Delete(dk)
+			}
+		}
+	}
+
+	if err := repo.Write(writeBranch, path, []byte(body), gitstore.ModeContent); err != nil {
 		return "", "", "", false, err
+	}
+	// 出处旁挂在同名 .meta 里。
+	//
+	// 为什么不写进正文：写进去就不是裸正文了，同一段内容会因为
+	// 写入时刻不同而算出不同的 sha1，git 又只能各存一份——
+	// 绕一圈回到原点。
+	//
+	// 为什么不写进文件名：源/端点/会话都是自由文本，用分隔符拼进名字
+	// 就得回答「名字里本来就有分隔符怎么办」。JSON 没有这个问题。
+	//
+	// 代价是每篇多一个 tree 条目（约 140 字节，轮次里则是一轮两个）。
+	// 相对于正文，这个开销小到可以忽略；而正文因为裸存，重复的部分
+	// 一个字节都不用再存。
+	// 摆放分两种，取决于这一篇是不是轮次的部件：
+	//
+	//	轮次部件（带 anchor）-> 目录级 src.md / ses.md，一轮一份
+	//	其它（随笔、文档）   -> 同名 .meta，一篇一份
+	//
+	// 轮次为什么必须目录级：一轮有 N 个思维链片，每片一份 .meta 就是
+	// N 份完全相同的 session 字符串。而存量数据（迁移后）本来就是
+	// 目录级，运行时写 .meta 会让一个库里存在两套摆法。
+	//
+	// 为什么不在两个场景都统一成目录级：随笔没有「轮次目录」这个容器，
+	// 塞一份 src.md 进去会变成一篇不是记忆的文件。
+	if anchor != nil && anchor.Name != "" {
+		// 轮次目录可能是父目录，也可能是祖父——`t/000.md` 的父目录是 `t/`。
+		// 早先用 LastIndex 取父目录，于是思维链片的出处写进了轮次目录下面的
+		// `t/`，一轮因此有两个 src.md、两个 ses.md，而读取时只会命中一个。
+		roundDir := roundDirOf(path)
+		if roundDir == "" {
+			roundDir = path
+			if i := strings.LastIndex(path, "/"); i > 0 {
+				roundDir = path[:i]
+			}
+		}
+		// 「已存在就不动」不是省事，是必须：同一轮的每个部件都会进来一次，
+		// 无条件覆盖就是把同一份内容按新的 tree 条目重写 N 遍。更要紧的是
+		// 重放：断网后重放用的是历史时间，覆盖会让一次重放改写这一轮的出处，
+		// 而先到者才是当初真正写它的那次。
+		writeIfAbsent := func(p, content string) {
+			if _, err := repo.Read(writeBranch, p); err == nil {
+				return
+			}
+			if err := repo.Write(writeBranch, p, []byte(content), gitstore.ModeContent); err != nil {
+				// 出处写不进去不算写入失败：正文已经落盘了，而正文才是记忆本体。
+				// 把它当失败会让调用方重试，重试会写出第二个路径。
+				s.logf("write provenance for %s@%s:%s: %v", targetProject, writeBranch, p, err)
+			}
+		}
+		if source != "" {
+			writeIfAbsent(roundDir+"/src.md", source+"\n")
+		}
+		if session != "" {
+			writeIfAbsent(roundDir+"/ses.md", session+"\n")
+		}
+	} else {
+		metaPath := strings.TrimSuffix(path, ".md") + ".meta"
+		meta := fmt.Sprintf("{\"at\":%q,\"source\":%q,\"endpoint\":%q,\"session\":%q}\n",
+			now.Format(time.RFC3339), source, endpoint, session)
+		if err := repo.Write(writeBranch, metaPath, []byte(meta), gitstore.ModeContent); err != nil {
+			s.logf("write provenance for %s@%s:%s: %v", targetProject, writeBranch, metaPath, err)
+		}
 	}
 
 	// 写入即通知 + 登记命令流：两件事必须在同一个地方做完。
@@ -205,7 +288,7 @@ func (s *Server) writeNoteGit(kind, text, session, source string, c Caller, expl
 	}
 
 	addr = targetProject + "/" + path
-	s.dedup.Store(dedupKey, path)
+	s.dedup.Store(dk, path)
 
 	// 内存索引立刻更新：毫秒级可搜，不必等后台批提交。
 	//
@@ -229,9 +312,9 @@ func (s *Server) writeNoteGit(kind, text, session, source string, c Caller, expl
 	blockID := memory.MakeID(targetProject, writeBranch, path)
 	indexed := s.branchIndexed(targetProject, writeBranch)
 	if indexed {
-		s.idxNow().AddWithTime(blockID, content, now.Unix())
+		s.idxNow().AddWithTime(blockID, body, now.Unix())
 	}
-	s.addBlockLocked(targetProject, repo, writeBranch, path, int64(len(content)), now.Unix())
+	s.addBlockLocked(targetProject, repo, writeBranch, path, int64(len(body)), now.Unix())
 
 	s.bumpClock()
 	// 写入改变了树状态：只有参与索引的分支才请求语义追平。
@@ -397,6 +480,26 @@ func (s *Server) planWrite(c Caller, explicit, treePrefix string) (writePlan, er
 		}
 	}
 
+	// 隐式落点的分支取**目标项目自己的 HEAD**，不是服务端全局默认值。
+	//
+	// 踩过的坑（2026-12-07，weftwork，狗粮）：默认值是 zero（zero 项目的
+	// 历史命名），而 weft 迁移后的 HEAD 是 main。于是 root 身份
+	// `put weft <正文>` 写进了**新建的 zero 分支**——一条没人读的分支：
+	// trees 里看不见、同步配置里没有它、list/read/recall 全落空。
+	// 写入本身报告 ok，调用方却找不回自己刚写的东西。
+	//
+	// 这正是读取端修过的同一个根因（硬编码默认分支），写入端漏了。
+	// 默认分支不能是全局常量：它已经写在每个仓库的 HEAD 里了。
+	// 显式 @branch 与挂载表解析的结果仍然优先，这里只改「什么都没说」
+	// 时的兜底。
+	if explicitBranch == "" {
+		if proj := strings.TrimSpace(explicit); proj != "" {
+			if hb := s.branchFor(proj); hb != "" {
+				defaultBranch = hb
+			}
+		}
+	}
+
 	// 写入目标必须同时满足三件事：挂载表可见、有写权限、配置里声明过。
 	// 取「全局第一个项目」是错的——那张凭证可能根本看不见它。
 	//
@@ -480,8 +583,19 @@ func (s *Server) writeTarget(c Caller, defaultBranch string) (project, branch st
 	var pairs []writeCand
 
 	if c.Mount.Empty() {
-		branch := defaultBranch
 		for _, p := range s.declaredProjects() {
+			// 分支取**这个项目自己的 HEAD**，不是服务端全局默认值。
+			//
+			// 踩过的坑（2026-12-07，weftwork，狗粮）：服务端默认分支是
+			// zero（zero 项目的历史命名），而 weft 迁移后的 HEAD 是 main。
+			// 于是 root 身份 `put weft <正文>` 写进了**新建的 zero 分支**
+			// ——一条没人读的分支，list/read/recall 全落空，
+			// 而写入本身报告成功。调用方看到 "ok" 却找不回自己刚写的东西。
+			//
+			// 这正是读取端修过的同一个根因（硬编码默认分支），
+			// 只是写入端漏了：默认分支不能是全局常量，必须是每个仓库
+			// 自己的 HEAD——它已经在仓库里写着了，不该再猜一次。
+			branch := s.branchFor(p)
 			if s.allowed(c, p, branch, configBitWrite) {
 				cands = append(cands, p)
 				pairs = append(pairs, writeCand{p, branch})
@@ -501,9 +615,10 @@ func (s *Server) writeTarget(c Caller, defaultBranch string) (project, branch st
 					cands = append(cands, p)
 				}
 				if br == "*" {
-					// 通配挂载的隐式落点是默认分支，不是字面的 "*"。
+					// 通配挂载的隐式落点是**这个项目的 HEAD 分支**，
+					// 不是字面的 "*"，也不是服务端全局默认值。
 					// 显式 put proj@branch 在更前面已经处理过，不经过这里。
-					br = defaultBranch
+					br = s.branchFor(p)
 				}
 				pairs = append(pairs, writeCand{p, br})
 			}
@@ -690,149 +805,48 @@ func capOf(c Caller) string {
 	return string(out)
 }
 
-// dedupKey 计算一条记忆的语义指纹。
+// dedupKey 计算一条记忆的指纹。就是 sha1(项目 + 分支 + 桶 + 正文)。
 //
-// 不含 created 时间戳、不含 endpoint：同一段对话从两台机器写入，
-// 或在不同的秒写入，都应该被认成同一条。
+// 不需要别的字段了。正文是裸的，里面已经没有 at/session/created 这些
+// 每写一次就变的东西——指纹只随内容变。
 //
-// 也不含 session。这一条是走了一大圈才改对的（2026-11-23）：
+// 这个表现在的职责很窄：只防同一个进程内把同一段内容写成两个路径。
+// 跨重启的重复不靠它（那靠裸正文 + git 的内容寻址，见 writeNoteGit）。
 //
-// 早先的注释写的是「session 参与计算是因为同一个问题在不同会话里
-// 问两次，是两条独立的记录」。单看这句话合理，但它遇上了 Pi 的
-// 压缩分支机制就变成灾难：压缩会写出新会话文件，新文件里带着
-// **完整逐字历史**（实测子文件首条消息与父文件同时间戳、同内容，
-// 两份文件内容重合 99.3%）。重放这份历史时 session 一换，
-// 指纹就全变了，于是同一段对话被当成全新记录再写一遍。
-//
-// 实测一条链 28 个会话：累计回答 80,290 轮，去重后只有 6,498 轮，
-// 重复占 91.9%。存储里同一句「读一下这个项目」出现过 24 份。
-//
-// 根因不是重放，而是「同一段内容因为出处不同而被当成两条」。
-// 两条记录问的是同一句话、写的是同一个答案，它就是同一条记忆。
-// 出处（哪个会话、哪台机器）不属于这条记忆的身份。
-func (s *Server) dedupKey(project, branch, kind, text string) string {
-	h := sha256.New()
-	h.Write([]byte(project))
-	h.Write([]byte{0})
-	h.Write([]byte(branch))
-	h.Write([]byte{0})
-	h.Write([]byte(kind))
-	h.Write([]byte{0})
-	h.Write([]byte(strings.TrimSpace(text)))
-	return project + "@" + branch + ":" + hex.EncodeToString(h.Sum(nil))[:16]
+// 项目与分支必须进键：同一段内容写进两条分支是两次独立写入，
+// 少了这两个字段，第二次会命中第一次的路径并返回错的地址。
+func (s *Server) dedupKey(project, branch, bucket, text string) string {
+	sum := sha1.Sum([]byte(project + "\x00" + branch + "\x00" + bucket + "\x00" + dedupText(text)))
+	return hex.EncodeToString(sum[:])
 }
 
-// seedDedup 用已索引的块重建指纹表。
+// semanticText 把一段落盘文本归约成「这条记忆是什么」，抹掉「它从哪来」。
 //
-// 索引在启动时已经把每个块的正文读进来了，这里只是顺手再读一遍，
-// 换来的效果是「服务重启后判重依然有效」——否则重启即失忆，
-// 水位一丢又会重复。
-// seedDedup 从内存树里挑出「最近」的切片预热判重表。
+// 上一版直接拿 text 哈希，而 text 里包含**内容自己声明的 frontmatter**
+// （layer/session/at/part）——服务端只在外层补信封，内层原样落盘。
+// 于是 at: 换一个时刻，整条指纹就变了：
 //
-// 为什么只读最近的：判重表的唯一用途是「防同一轮写入重复投递」
-// （网络重试、或者同一个提示词分词后被两个 worker 同时塞进来）。
-// 这种重复永远发生在**当下**（同一分钟内）。
+//	A: ... at: 2026-11-29T12:07:01.091Z ...  → 712a87538fd36d7a
+//	B: ... at: 2026-11-29T10:40:24.557Z ...  → 9800b5ef62b5dac2
 //
-// 早先对全库 25,000 块逐块读盘——实测 47 秒，整整占了快照启动
-// 耗时的 95%！读 2026 年初的历史切片去防今天的重复投递，
-// 毫无意义。
+// 两篇 223 行只差这一行，却进了判重表的两头——重复就这麽落盘。
+// 实测 2026-12-05 全库：87236 篇里 20590 篇是这种副本（23.6%），
+// 而且仍在产生（当天 131 篇）。
 //
-// 现在只读「路径里带今天、昨天或前天日期」的切片，或没有日期的文件。
-// 25,000 块降到几十块，耗时从 47 秒变成几毫秒。
-func (s *Server) seedDedup(trees []*memory.Tree) {
-	cutoff := time.Now().Add(-72 * time.Hour).Format("2006-01-02")
-
-	// 只收最近 72 小时内的切片：更早的历史不可能与今天的写入碰撞。
-	var cands []memory.Block
-	for _, t := range trees {
-		for _, b := range t.Blocks {
-			if d := dateInPath(b.Path); d != "" && d < cutoff {
-				continue
-			}
-			cands = append(cands, b)
-		}
+// 保留 layer 与 part：它们属于「这是哪一片」，不是「何时何地写的」。
+// 丢掉它们会把同一段推理的第 1/5 片和第 2/5 片判成同一条，
+// 那不是去重，是丢数据。
+//
+// 走 splitFrontmatter 而不是自己找 "---"：真实记忆常有两层信封，
+// 自写剥法只剥得掉一层（同一个坑在 renderNote / snippet 里各踩过一次）。
+func dedupText(text string) string {
+	fm, body, ok := splitFrontmatter(text)
+	if !ok {
+		// 没有 frontmatter：整段就是内容本身。
+		return strings.TrimSpace(text)
 	}
-	if len(cands) == 0 {
-		return
-	}
-
-	// 并行读盘。
-	//
-	// 为什么必须并行：热启动时 Block 来自快照，Body 是 nil，这里每一篇
-	// 都要真正解压一次。实测 5,000 篇串行读盘 9.2 秒——而快照存在的
-	// 全部意义就是让启动更快，结果比冷建（6.1 秒）还慢 50%。
-	// 这些读彼此完全独立，串行做没有任何理由。
-	type seeded struct {
-		key  string
-		path string
-	}
-	out := make([]seeded, len(cands))
-	workers := runtime.NumCPU() * 4
-	if workers > 32 {
-		workers = 32
-	}
-	if workers > len(cands) {
-		workers = len(cands)
-	}
-	var wg sync.WaitGroup
-	idx := make(chan int)
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := range idx {
-				b := cands[i]
-				data, err := s.readBlock(b)
-				if err != nil {
-					continue
-				}
-				kind, text := parseSliceMeta(string(data))
-				if text == "" {
-					continue
-				}
-				out[i] = seeded{
-					key:  s.dedupKey(b.Project, b.Branch, treePrefixOfPath(b.Path)+"/"+kind, text),
-					path: b.Path,
-				}
-			}
-		}()
-	}
-	for i := range cands {
-		idx <- i
-	}
-	close(idx)
-	wg.Wait()
-
-	// 单线程写入去重表：sync.Map 本身并发安全，但保持写入顺序让
-	// 「同一 key 多条命中时保留哪一条」可复现。
-	for _, sd := range out {
-		if sd.key != "" {
-			s.dedup.Store(sd.key, sd.path)
-		}
-	}
-}
-
-// dateInPath 从路径里抽出 YYYY-MM-DD 形状的日期段。找不到返回空。
-func dateInPath(p string) string {
-	for _, seg := range strings.Split(p, "/") {
-		if len(seg) == 10 && seg[4] == '-' && seg[7] == '-' {
-			// 粗判是否全数字
-			ok := true
-			for i, c := range seg {
-				if (i == 4 || i == 7) && c == '-' {
-					continue
-				}
-				if c < '0' || c > '9' {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				return seg
-			}
-		}
-	}
-	return ""
+	// 用 \x00 分隔，避免 layer="a"+part="b" 与 layer="ab"+part="" 撞车。
+	return fm.Layer + "\x00" + fm.Part + "\x00" + strings.TrimSpace(body)
 }
 
 // parseSliceMeta 从切片正文里取回 kind / 正文。

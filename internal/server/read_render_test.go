@@ -112,12 +112,12 @@ func TestReadRawAndBareContradict(t *testing.T) {
 // 没有 frontmatter 的文件不许被砍开头。
 func TestRenderNoteLeavesPlainFileAlone(t *testing.T) {
 	const plain = "随便一段没有元数据的正文\n第二行\n"
-	if got := renderNote(plain, false); got != plain {
+	if got := renderNote(plain, noteFrontmatter{}, false); got != plain {
 		t.Fatalf("没有 frontmatter 时不该改动内容：%q", got)
 	}
 	// 正文里出现 ---- 不该被当成结束标记。
 	const tricky = "---\nsource: w\n---\n\n甲\n----\n乙\n"
-	if got := renderNote(tricky, false); !strings.Contains(got, "----") || !strings.Contains(got, "乙") {
+	if got := renderNote(tricky, noteFrontmatter{}, false); !strings.Contains(got, "----") || !strings.Contains(got, "乙") {
 		t.Fatalf("正文里的 ---- 被误当成结束标记：%q", got)
 	}
 }

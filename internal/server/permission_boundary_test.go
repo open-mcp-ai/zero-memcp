@@ -201,8 +201,10 @@ func TestPutExplicitBranchIsHonored(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := repo.Pending("chat"); got != 1 {
-		t.Errorf("chat 分支待提交应为 1，得到 %d（写入落到了别的分支）", got)
+	// 一次写入落两个条目：正文（裸存放）与出处旁挂（同名 .meta）。
+	// 存储层如实报 2；面向用户的 pending/commit 会把旁挂滤掉，报 1。
+	if got := repo.Pending("chat"); got != 2 {
+		t.Errorf("chat 分支待提交应为 2（正文 + 出处旁挂），得到 %d", got)
 	}
 	if got := repo.Pending("zero"); got != 0 {
 		t.Errorf("zero 分支不该被这条写入碰到，待提交 %d", got)

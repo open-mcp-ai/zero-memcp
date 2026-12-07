@@ -91,21 +91,32 @@ func TestSRecallLayerSplitStillRespectsCoverage(t *testing.T) {
 	}
 }
 
-// layerOfAddr 必须从路径判层，而不是从正文。
+// layerOfAddr 必须从**结构**判层，不是从业务词表。
 //
-// record 切片正文里没有 `layer:` 行（只有 thought 有），只看正文会把
-// 所有 record 归成空层，于是"record 层"这个说法根本不存在。
+// 这条测试的用例本身就是判据的规格：
+//   - 轮次目录里的部件 → 按文件名分（q / a / t）
+//   - 旧布局的桶 → 第一段目录（thought / record / law …）
+//   - 日期目录 → 不是层（时间维度，不是种类维度）
+//   - 根级切片 → 独立层（""）
+//
+// 2026-12-06 之前这里是「thought/record/review/fact 四个词」，布局一换就全失灵：
+// 10 万篇归进同一个空层，分层 RRF 退化成什么都不分，而且不报错。
 func TestLayerOfAddrUsesPath(t *testing.T) {
 	cases := map[string]string{
-		"blackegg/daily@zero/thought/2026-11-27/a.md":  "thought",
-		"blackegg/daily@zero/record/2026-11-27/a.md":   "record",
-		"blackegg/daily@zero/fact/2026-11-27/a.md":     "fact",
-		"blackegg/daily@zero/review/2026-11-27/a.md":   "review",
-		"blackegg/daily@zero/2026-11-27/a.md":          "", // 根级：独立一层
-		"blackegg/daily@zero/thoughts/2026-11-27/a.md": "", // 不是 thought/
-		"blackegg/daily@zero/recordish/a.md":           "", // 不是 record/
+		// 旧布局：桶是第一段
+		"blackegg/daily@zero/thought/2026-11-27/a.md": "thought",
+		"blackegg/daily@zero/record/2026-11-27/a.md":  "record",
+		"blackegg/daily@zero/fact/2026-11-27/a.md":    "fact",
+		"blackegg/daily@zero/law/00-who-speaks.md":    "law",
+		// 新布局：轮次目录里的部件按文件名分
+		"blackegg/daily@zero/2026-11-11/069/113032.322562-1-3060/q.md":     "q",
+		"blackegg/daily@zero/2026-11-11/069/113032.322562-1-3060/a.md":     "a",
+		"blackegg/daily@zero/2026-11-11/069/113032.322562-1-3060/t/000.md": "t",
+		// 日期目录不是层；根级切片是独立层
+		"blackegg/daily@zero/2026-11-27/a.md": "",
+		"blackegg/daily@zero/a.md":            "",
 	}
-	for addr, want := range cases {
+for addr, want := range cases {
 		if got := layerOfAddr(addr); got != want {
 			t.Errorf("layerOfAddr(%q) = %q，应为 %q", addr, got, want)
 		}

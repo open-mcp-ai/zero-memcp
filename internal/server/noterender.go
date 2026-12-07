@@ -1,6 +1,12 @@
 package server
 
-import "strings"
+import (
+	"encoding/json"
+	"strings"
+
+	"github.com/open-mcp-ai/zero-memcp/internal/gitstore"
+	"github.com/open-mcp-ai/zero-memcp/internal/memory"
+)
 
 // 这一组处理「读出来给人/给模型看」时的呈现形态。
 //
@@ -191,24 +197,312 @@ func provenanceLine(fm noteFrontmatter) string {
 	return "-- " + strings.Join(parts, " · ")
 }
 
+// provenanceShort 把溯源字段压成**一行短标签**，给召回摘要用。
+//
+// 为什么和 provenanceLine 分开：那一个给 read（单条、有上下文、可以长），
+// 这一个给召回（每条一席、一屏三席，多一个字都是挤掉正文）。
+// 所以这里只留读者最先要问的：谁写的、哪天的、哪一轮的哪一片。
+//
+// created 只取日期不取时分秒：召回要回答的是「这是哪天的」，
+// 而 2026-11-29T20:06:56+08:00 里 12 个字符只有前 10 个有用。
+// 时分秒属于 read 的职责——那里要精确到秒。
+//
+// 为什么是**独立字段**而不是拼进摘要：recall 的 foldKey 拿摘要当去重指纹，
+// 同一段内容被三个会话各写一遍时摘要逐字相同、于是折成一条；
+// 一旦把 created/session 拼进去，三份的指纹立刻各不相同，折叠当场失效，
+// 席位又被副本吃满——那正是 2026-12-05 刚修好的问题。
+func provenanceShort(fm noteFrontmatter) string {
+	var parts []string
+	if s := strings.TrimSpace(fm.Source); s != "" {
+		parts = append(parts, s)
+	}
+	if e := strings.TrimSpace(fm.Endpoint); e != "" && e != fm.Source {
+		parts = append(parts, e)
+	}
+	if d := dateOf(fm.Created); d != "" {
+		parts = append(parts, d)
+	} else if d := dateOf(fm.At); d != "" {
+		// 外层 created 缺失时才退回内层 at：外层是服务端登记的真实写入时间，
+		// 内层是内容自己的说法，两者不一致时以前者为准。
+		parts = append(parts, d)
+	}
+	if p := strings.TrimSpace(fm.Part); p != "" {
+		parts = append(parts, "part "+p)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, " · ")
+}
+
+// dateOf 从时间戳里取日期部分，取不出来就返回空串。
+//
+// 只认前 10 个字符是 YYYY-MM-DD 的形状，不做时间解析：
+// 这些值来自各端写入，格式未必都是 RFC3339，而解析失败就丢掉日期
+// 比猜一个错误的日期更坏。
+func dateOf(ts string) string {
+	ts = strings.TrimSpace(ts)
+	if len(ts) < 10 {
+		return ""
+	}
+	d := ts[:10]
+	if d[4] != '-' || d[7] != '-' {
+		return ""
+	}
+	for i, c := range d {
+		if i == 4 || i == 7 {
+			continue
+		}
+		if c < '0' || c > '9' {
+			return ""
+		}
+	}
+	return d
+}
+
+// provSidecar 判断路径是不是正文的出处旁挂（与正文同名，后缀 .meta）。
+//
+// 旁挂与正文一一对应，跟着正文走。它单独出现时没有任何意义，
+// 所以任何面向「有几条记忆」的计数都不该把它算进去。
+func provSidecar(path string) bool {
+	if strings.HasSuffix(path, ".meta") {
+		return true
+	}
+	// 目录级出处：一个目录一份 src/ses，管这个轮次里的所有部件。
+	return provFolderSidecar(path)
+}
+
+// provFor 读出与正文旁挂的出处。
+//
+// 两种摆法，先看 .meta、再看同目录的 src.md / ses.md：
+//
+//	q.md + q.md.meta              运行时写入（服务端自己产）
+//	q.md + src.md + ses.md        迁移后的存量（写入方产，内容寻址天然去重）
+//
+// 为什么两种都认：源/会话只有 21 / 849 种取值，把它们各存成一个文件，
+// 整个库只需 875 个 blob；而 .meta 每篇一份，重复几万份。前者适合存量，
+// 后者适合运行时（一次写入只有一个目录可写）。
+//
+// 正文是裸的，出处不在里面。取不到就当没有——缺失出处是常态
+// （早期数据、手工放进仓库的文件），绝不能因此让读取失败。
+func (s *Server) provFor(repo *gitstore.Repo, branch, path string) (noteFrontmatter, bool) {
+	if !strings.HasSuffix(path, ".md") {
+		return noteFrontmatter{}, false
+	}
+	// 出处文件自己不拿出处：否则 src.md 会读出「source=zero」这种废话，
+	// 而且递归调用没有终点。
+	switch pathBase(path) {
+	case "src.md", "ses.md":
+		return noteFrontmatter{}, false
+	}
+	d, err := repo.Read(branch, strings.TrimSuffix(path, ".md")+".meta")
+	if err != nil {
+		// 没 .meta：看同目录的 src.md / ses.md（只在轮次目录里找）。
+		if !isRoundProvenancePath(path) {
+			return noteFrontmatter{}, false
+		}
+		// 出处放在**轮次目录**上，不在部件自己的子目录里：
+		// 一轮只有一份出处，t/000.md 和 q.md 共用它。
+		dir := roundDirOf(path)
+		src, _ := repo.Read(branch, dir+"/src.md")
+		ses, _ := repo.Read(branch, dir+"/ses.md")
+		if len(src) == 0 && len(ses) == 0 {
+			return noteFrontmatter{}, false
+		}
+		return noteFrontmatter{
+			Source:  strings.TrimSpace(string(src)),
+			Session: strings.TrimSpace(string(ses)),
+		}, true
+	}
+	var m struct {
+		At       string `json:"at"`
+		Source   string `json:"source"`
+		Endpoint string `json:"endpoint"`
+		Session  string `json:"session"`
+	}
+	if json.Unmarshal([]byte(strings.TrimSpace(string(d))), &m) != nil {
+		return noteFrontmatter{}, false
+	}
+	return noteFrontmatter{
+		Source:   m.Source,
+		Endpoint: m.Endpoint,
+		Created:  m.At,
+		Session:  m.Session,
+	}, true
+}
+
+// pathBase 取路径最后一段。
+func pathBase(p string) string {
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		return p[i+1:]
+	}
+	return p
+}
+
 // renderNote 把一份记忆渲染成「正文 + 溯源一行」。
 //
 // raw 为真时原样返回（字节精确，写回、比对、排障都要用到）。
-func renderNote(content string, raw bool) string {
+// prov 为旁挂出处；传零值表示没有，此时只输出正文。
+func renderNote(content string, prov noteFrontmatter, raw bool) string {
 	if raw {
 		return content
 	}
-	fm, body, ok := splitFrontmatter(content)
-	if !ok {
-		return content
-	}
+	// 正文里的 frontmatter 是内容自带的（外部写入、旧数据），仍然剥掉。
+	_, body, hadFM := splitFrontmatter(content)
 	body = strings.TrimSpace(body)
-	line := provenanceLine(fm)
+	if prov.Source == "" && prov.Created == "" {
+		// 没有旁挂。存量数据把出处写在正文的 frontmatter 里，用它作兜底；
+		// 迁移完成后这条分支自然就空了。
+		if fm, _, ok := splitFrontmatter(content); ok {
+			prov = fm
+		}
+	}
+	line := provenanceLine(prov)
 	if line == "" {
+		// 没出处、也没 frontmatter：这份文件不是我们写的，原样给。
+		if !hadFM {
+			return content
+		}
 		return body
 	}
 	if body == "" {
 		return line
 	}
 	return body + "\n\n" + line
+}
+
+// provFolderSidecar 判断路径是不是**目录级**出处（同目录的 src.md / ses.md）。
+//
+// 与 provSidecar 的区别是作用域：.meta 管一个文件，src/ses 管整个目录。
+// 它们同样不是「一条记忆」，不该进任何记忆计数或索引。
+func provFolderSidecar(path string) bool {
+	if !isRoundProvenancePath(path) {
+		return false
+	}
+	switch pathBase(path) {
+	case "src.md", "ses.md":
+		return true
+	}
+	return false
+}
+
+// isRoundProvenancePath 判断「这个路径所在的目录是不是一个轮次目录」。
+//
+// 为什么要这道限定：src.md / ses.md 是极通用的名字，人完全可能写一篇
+// 叫 `law/src.md` 的文档。把它们一律当出处，症状是那篇文档**静默消失**——
+// 能 read 到、永远搜不到，且不报任何错。
+// 轮次目录的形状（HHMMSS.微秒-endpoint）把它钉死在轮次里。
+// roundDirOf 返回路径所属的轮次目录；不在轮次里则返回空串。
+func roundDirOf(path string) string {
+	dir := path
+	if i := strings.LastIndex(path, "/"); i >= 0 {
+		dir = path[:i]
+	} else {
+		return ""
+	}
+	if isRoundDirName(pathBase(dir)) {
+		return dir
+	}
+	if i := strings.LastIndex(dir, "/"); i >= 0 && isRoundDirName(pathBase(dir[:i])) {
+		return dir[:i]
+	}
+	return ""
+}
+
+func isRoundProvenancePath(path string) bool {
+	dir := path
+	if i := strings.LastIndex(path, "/"); i >= 0 {
+		dir = path[:i]
+	} else {
+		return false
+	}
+	if isRoundDirName(pathBase(dir)) {
+		return true
+	}
+	// 再往上看一层：部件可以装在自己的子目录里（t/000.md），
+	// 那一层的父才是轮次目录。只看一层的话，思维链的出处全读不到。
+	if i := strings.LastIndex(dir, "/"); i >= 0 {
+		return isRoundDirName(pathBase(dir[:i]))
+	}
+	return false
+}
+
+// firstLineOf 取一块记忆正文的第一行有效内容，用来当标签。
+//
+// # 为什么标签要取第一行
+//
+// `ls` 一行一轮、`recall` 的 ↳ 同轮 都只需要一件事：让人一眼知道
+// 那轮在聊什么。q.md 中位数 77 字节、a.md 2.4KB，而整轮中位数是
+// 几十片思维链——标签取错一层，读者就得再 read 一次整轮（实测最大的
+// 一轮 1.2MB / 13297 行）才知道自己点开的是什么。
+//
+// 取不到就返回空：标签这一步永远不能把动词变成会失败的操作。
+// 列目录失败与记忆缺失是两回事。
+func (s *Server) firstLineOf(b memory.Block) string {
+	repo, err := s.projects.Get(b.Project)
+	if err != nil {
+		return ""
+	}
+	d, err := repo.Read(b.Branch, b.Path)
+	if err != nil {
+		return ""
+	}
+	return firstBodyLine(string(d))
+}
+
+// firstBodyLine 从一份带 frontmatter 的文件里取正文首个非空非标题行。
+func firstBodyLine(raw string) string {
+	_, body, _ := splitFrontmatter(raw)
+	for _, ln := range strings.Split(body, "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" || strings.HasPrefix(ln, "#") {
+			continue
+		}
+		r := []rune(ln)
+		if len(r) > 80 {
+			ln = string(r[:80]) + "…"
+		}
+		return ln
+	}
+	return ""
+}
+
+// roundQuestion 取一轮的问句首行；没有问句就退到答句。
+//
+// # 为什么需要它
+//
+// recall 命中一片思维链时，早先只给轮次目录。目录是
+//
+//	BlackEggAI/weft/record/2026-12-05/065/105153.744872-98-3060
+//
+// ——读不出「这轮在聊什么」。读者只能盲跟指针，或者 read 整轮；而整轮
+// 实测最大的有 1.2MB / 13297 行，其中 99% 是那 320 片思维链。真正想
+// 知道的「问的是什么、结论是什么」只占 2.5KB（q.md 中位 77B、a.md
+// 中位 2.4KB）。所以给一行标签，是 1.2MB 与 77B 的差别。
+//
+// # 为什么这不违反「recall 不做 N 次树读」
+//
+// 只对思维链片调用，而列表里同轮只占一席（foldHits），所以上界是
+// recallTop（默认 8）次树读，读到的正文还会进 body cache。
+//
+// 顺序：q.md 优先。答句往往以「好」「是的」开头，脱离问题读不出主题。
+func (s *Server) roundQuestion(proj, br, dir string) string {
+	if dir == "" {
+		return ""
+	}
+	for _, name := range []string{"q.md", "a.md"} {
+		for _, t := range s.snapshotTrees() {
+			if t.Project != proj || t.Branch != br {
+				continue
+			}
+			b, found := t.Find(dir + "/" + name)
+			if !found {
+				continue
+			}
+			if ln := s.firstLineOf(b); ln != "" {
+				return ln
+			}
+		}
+	}
+	return ""
 }

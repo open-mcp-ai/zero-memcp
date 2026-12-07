@@ -628,7 +628,18 @@ func (s *Server) execCommit(rest string, c Caller, defaultBranch string) (string
 		return fmt.Sprintf("nothing pending on %s@%s (the branch has no commits yet)", proj, branch), nil
 	}
 
-	count := repo.Pending(branch) + len(repo.Deleted(branch))
+	// 只数正文。出处旁挂与正文一一对应，把 .meta 算进去会让
+	// 「一次写 60 条」报成 120 条——而用户问的是记忆数，不是文件数。
+	count := 0
+	if changes, cerr := repo.DirtyChanges(branch); cerr == nil {
+		for _, ch := range changes {
+			if !provSidecar(ch.Path) {
+				count++
+			}
+		}
+	} else {
+		count = repo.Pending(branch) + len(repo.Deleted(branch))
+	}
 	if msg == "" {
 		msg = fmt.Sprintf("mem: %s@%s manual commit of %d", proj, branch, count)
 	}
@@ -1186,6 +1197,14 @@ func (s *Server) execUncommittedDiff(addr string, c Caller, defaultBranch string
 	if err != nil {
 		return "", err
 	}
+	// 旁挂不算「一条改动」：它与正文同生同死，列出来只是噪声。
+	kept := changes[:0]
+	for _, ch := range changes {
+		if !provSidecar(ch.Path) {
+			kept = append(kept, ch)
+		}
+	}
+	changes = kept
 	if len(changes) == 0 {
 		return fmt.Sprintf("%s@%s: nothing pending", proj, branch), nil
 	}

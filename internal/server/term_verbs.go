@@ -31,7 +31,8 @@ var zeroGrammar = term.NewGrammar([]term.Op{
 		Target:         true,
 		TargetOptional: true,
 		PayloadType:    term.PayloadVar,
-		Flags:          []string{"session", "where", "dry-run"},
+		Flags:          []string{"session", "where", "dry-run", "at", "as"},
+		Valueless:      []string{"where", "dry-run"},
 		Usage:          "put [<tree>] [--session <id>] [--where] $TEXT",
 		// Detail 是 help put 的正文。它住在动词声明里而不是 help.go：
 		// 一个动词的用法和它的解释分开写，改一处忘一处是迟早的事。
@@ -59,16 +60,17 @@ var zeroGrammar = term.NewGrammar([]term.Op{
 		// no-graph 关掉联想层（[wordgraph] 启用的那层）。
 		// 加 flag 而不是配置项：排障时要能把联想层单独摘掉看召回本身，
 		// 而配置项要重启。
-		Flags:     []string{"scope", "all", "json", "before", "after", "older-than", "no-graph"},
+		// role 带值（q,a,t），同样不进 Valueless。
+		Flags:     []string{"scope", "all", "json", "before", "after", "older-than", "no-graph", "role"},
 		Valueless: []string{"all", "json", "no-graph"},
-		Usage:     "recall <query> [--scope <tree>] [--before <date>] [--older-than <2h|3d>] [--json] [--no-graph]",
+		Usage:     "recall <query> [--scope <tree>] [--role q,a,t] [--before <date>] [--older-than <2h|3d>] [--json] [--no-graph]",
 	},
 	{
 		Name:      "srecall",
 		Kind:      term.KindFlags,
-		Flags:     []string{"scope", "json"},
+		Flags:     []string{"scope", "json", "role"},
 		Valueless: []string{"json"},
-		Usage:     "srecall <query> [--scope <tree>] [--json]",
+		Usage:     "srecall <query> [--scope <tree>] [--role q,a,t] [--json]",
 	},
 	{
 		Name:   "read",
@@ -77,29 +79,39 @@ var zeroGrammar = term.NewGrammar([]term.Op{
 		// --raw：原样给整份文件（带 frontmatter）。--bare：只给正文，
 		// 连溯源那行也不给。缺省是「正文 + 溯源一行」——见 noterender.go
 		// 关于 120 字符摘要窗口的说明。
-		Flags:     []string{"raw", "bare"},
+		Flags:     []string{"raw", "bare", "around"},
 		Valueless: []string{"raw", "bare"},
-		Usage:     "read <addr> [<addr>...] [--raw | --bare]",
+		Usage:     "read <addr> [<addr>...] [--raw | --bare] | read <addr> --around N",
 	},
 	{
 		Name:   "grep",
 		Detail: detail_grep,
 		Kind:   term.KindFlags,
 		Flags:  []string{"scope", "all", "i", "ignore-case", "c", "count", "l", "files-only"},
-		Usage:  "grep [-i] [-c | -l] <pattern> [--scope <tree>]",
+		// DataArgs 1：<pattern> 是数据，不是语法。
+		//
+		// 库内容一大半是命令行开关（--at / --as / --around），而
+		// 语法层默认「以 - 开头的词是开关」，于是 `grep --at` 报
+		// unknown flag——最该被搜到的东西，工具最搜不了。
+		// 声明成数据词之后，`grep --at` 与 `grep -- "--at"` 都能用。
+		DataArgs: 1,
+		Usage:    "grep [-i] [-c | -l] <pattern> [--scope <tree>]",
 	},
 	{
-		Name:   "log",
-		Detail: detail_log,
-		Kind:   term.KindFlags,
-		Usage:  "log [N]",
+		Name:      "log",
+		Detail:    detail_log,
+		Kind:      term.KindFlags,
+		Flags:     []string{"scope", "session", "all"},
+		Valueless: []string{"all"},
+		Usage:     "log [N] [--scope <tree>] [--session <id> [--all]]",
 	},
 	{
-		Name:   "ls",
-		Detail: detail_ls,
-		Kind:   term.KindFlags,
-		Flags:  []string{"all", "scope"},
-		Usage:  "ls [date] [--scope <tree>]",
+		Name:      "ls",
+		Detail:    detail_ls,
+		Kind:      term.KindFlags,
+		Flags:     []string{"all", "scope", "since", "until"},
+		Valueless: []string{"all"},
+		Usage:     "ls [date] [--scope <tree>]",
 	},
 	{
 		Name:   "trees",
@@ -197,6 +209,12 @@ var zeroGrammar = term.NewGrammar([]term.Op{
 		Kind:   term.KindFlags,
 		Flags:  []string{"note"},
 		Usage:  "role ls | put <name> <spec> <perm> [...] | bind <name> <identity>... | unbind <name> | rm <name>",
+	},
+	{
+		Name:   "tune",
+		Detail: detail_tune,
+		Kind:   term.KindFlags,
+		Usage:  "tune | tune set <key>=<value> ... | tune role <name> set ... | tune role <name> clear",
 	},
 	{
 		Name:   "delete",
@@ -386,9 +404,10 @@ var zeroGrammar = term.NewGrammar([]term.Op{
 		Usage:  "reload",
 	},
 	{
-		Name:  "rule",
-		Kind:  term.KindFlags,
-		Usage: "rule [<project>]",
+		Name:   "rule",
+		Detail: detail_rule,
+		Kind:   term.KindFlags,
+		Usage:  "rule [<project>[@<branch>]]",
 	},
 	{
 		Name:   "acl",
@@ -563,14 +582,25 @@ func reconstructCmd(st directive.Statement) string {
 		toVal = *v
 		delete(st.Flags, "to")
 	}
-	// `--session` 还原成动词认识的 `@<sess>` 位置词。
+	// `--session` 还原成动词认识的 `@<sess>` 位置词——**只有 put/ref**。
+	//
+	// 这两个动词从 rest 头部读一个 `@<sess>` 位置词，而 termcp 语法里
+	// 它写作 `--session`。别的动词不是这样：log --session <id> 要的是
+	// 「把这条会话拎出来」，把它改写成位置词会让 log 收到一个叫 `@<id>`
+	// 的 scope，然后报「没有这一天」。
+	//
+	// 早先这里对所有动词都改写。put 之外没人用 --session，所以没暴露；
+	// 加上 log --session 之后，它立刻变成「参数收下了、但没生效」——
+	// 最贵的一种失败。
 	sessVal := ""
-	if v, ok := st.Flags["session"]; ok && v != nil && *v != "" {
-		sessVal = *v
-		if !strings.HasPrefix(sessVal, "@") {
-			sessVal = "@" + sessVal
+	if st.Op == "put" || st.Op == "ref" {
+		if v, ok := st.Flags["session"]; ok && v != nil && *v != "" {
+			sessVal = *v
+			if !strings.HasPrefix(sessVal, "@") {
+				sessVal = "@" + sessVal
+			}
+			delete(st.Flags, "session")
 		}
-		delete(st.Flags, "session")
 	}
 
 	for k, v := range st.Flags {
@@ -583,9 +613,17 @@ func reconstructCmd(st directive.Statement) string {
 	if sessVal != "" {
 		parts = append(parts, sessVal)
 	}
-	for _, arg := range st.Args {
-		parts = append(parts, arg)
-	}
+	// Args 原样拼回。
+	//
+	// 这里曾经给每个 arg 加引号，想用引号把数据护住——那是错的：
+	// 引号是**调用方**的表达，不是拍平层的发明。termcp 早就把引号
+	// 剥掉了，Args 里剩下的是光秃秃的值；拍平层再加一对，等于凭空
+	// 宣布「这是数据」，于是 `grep -z foo` 里的 -z 也被护住、
+	// 未知开关不再报错。
+	//
+	// 数据的保护在入口做（dashDashToArgs 把 `--` 后的词编码成原子），
+	// 那才是调用方真正表达过「这是数据」的地方。
+	parts = append(parts, st.Args...)
 	if toVal != "" {
 		parts = append(parts, "->", toVal)
 	}

@@ -13,7 +13,7 @@ import (
 // 也不落盘了。结果是同一条分支上再也没法回答「这几条来自哪个会话」。
 //
 // 下面三条钉住边界：该留的留（溯源），该判的照判（内容判重）。
-func TestSessionRecordedInFrontmatterButNotDeduped(t *testing.T) {
+func TestSessionRecordedInSidecarButNotDeduped(t *testing.T) {
 	s, _ := newTestServer(t, `
 [server]
 data = "."
@@ -35,13 +35,22 @@ root = true
 	addr1 := strings.TrimPrefix(strings.TrimSpace(res1), "ok ")
 	addr1 = strings.Fields(addr1)[0]
 
-	// --raw：断言的是落盘内容（frontmatter 里的 session 行）。
+	// --raw：断言的是落盘正文。裸存——正文里一个字节的元数据都没有，
+	// 这样同一段内容才算得出同一个 sha1。
 	raw, err := s.ExecLine(context.Background(), "read "+addr1+" --raw")
 	if err != nil {
 		t.Fatalf("读回切片失败: %v", err)
 	}
-	if !strings.Contains(raw, "session: sess-alpha") {
-		t.Fatalf("frontmatter 里没有 session 溯源行:\n%s", raw)
+	if strings.Contains(raw, "session:") || strings.Contains(raw, "source:") {
+		t.Fatalf("落盘正文必须是裸的，实际带元数据: %s", raw)
+	}
+	// 出处没丢，它在同名 .meta 里。
+	meta, err := s.ExecLine(context.Background(), "read "+strings.TrimSuffix(addr1, ".md")+".meta --raw")
+	if err != nil {
+		t.Fatalf("读取出处失败: %v", err)
+	}
+	if !strings.Contains(meta, "sess-alpha") {
+		t.Fatalf("出处旁挂里没有 session: %s", meta)
 	}
 
 	// 同一段正文换一个会话再写一次：仍然是同一条记忆，返回已有地址。
@@ -98,7 +107,7 @@ root = true
 // 写路径索引的是整份文件（含 frontmatter），重建路径也是——两边必须
 // 一致，否则同一份记忆的可检索性会随进程重启变化，BM25 的 docLen
 // 也跟着漂。这条测试就是钉住「写完立刻能按 session 查到」。
-func TestSessionSearchableRightAfterWrite(t *testing.T) {
+func TestSessionSidecarNotIndexed(t *testing.T) {
 	s, _ := newTestServer(t, `
 [server]
 data = "."
@@ -117,8 +126,13 @@ root = true
 		t.Fatalf("写入失败: %v", err)
 	}
 
-	hits := s.idxNow().Search("01a21b56-890b-759d", 5, 0)
-	if len(hits) == 0 {
-		t.Fatal("刚写完就按 session 查不到：写路径与重建路径索引的正文不一致")
+		// 新契约：session **不进索引**。正文是裸的，出处是旁挂的 .meta，
+	// 而 .meta 不是一篇记忆，不进检索——它若进，搜一句话会同时命中
+	// 「正文」和「谁写的」，召回里一半命中是元数据。
+	//
+	// 这里断言「按 session 搜不到记忆」，不是「session 丢了」：
+	// 它仍能在 read 的出处行、recall 的出处标签里看到。
+	if hits := s.idxNow().Search("01a21b56-890b-759d", 5, 0); len(hits) != 0 {
+		t.Fatalf("出处旁挂不该进索引，却命中 %d 条", len(hits))
 	}
 }

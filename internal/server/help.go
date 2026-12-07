@@ -12,11 +12,11 @@ zero-memcp: persistent memory. Writes are stored locally and remain available af
 
 put [<tree>] $TEXT           write to a tree (put --where [<tree>] probes destination without writing)
 ref <tree> <addr>            add a reference to existing memory in a tree without copying its content
-recall <text> [--scope tree] semantic search; searches long-term memory by default, with an optional scope
-read <addr> [<addr>...]     read full text; accepts multiple addresses
+recall <text> [--scope T] [--role q,a,t]  search; --role picks a layer of a turn (question / answer / reasoning)
+read <addr> [<addr>...]     read full text; a turn's directory gives the whole turn (q + a + reasoning)
 grep [-i|-c|-l] <re> [--scope T] search full text (-i ignore case, -c count, -l files only)
-log [N]                     timeline of recent memories
-ls [date]                   list memory entries for a date
+log [N] [--scope <tree>]    timeline of recent turns (--session <id>: one conversation)
+ls [date] [--since D --until D]   list memories, one line per turn, for a day or a range
 trees <project>[@<branch>]  view the tree directory
 remind [<tree>]             record interest in a tree; status then reports whether it moved
 since <tree> <commit|empty> retrieve tree changes since the last seen commit

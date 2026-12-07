@@ -177,7 +177,7 @@ func (s *Server) resolveAddr(addr string, c Caller) (project, branch, path strin
 	if derr != nil {
 		return "", "", "", derr
 	}
-	br := s.defaultBranch
+	br := s.branchFor(proj)
 	// 全命名空间凭证（无挂载表）也照样受 role 约束：
 	// 这一条尤其重要——没有它，一张全量凭证声明 role 之后，
 	// 子树收窄只对「有挂载表」的凭证生效，等于默认放行。
@@ -185,6 +185,27 @@ func (s *Server) resolveAddr(addr string, c Caller) (project, branch, path strin
 		return "", "", "", s.roleDenyError(c, proj, br, p)
 	}
 	return proj, br, p, nil
+}
+
+// branchFor 返回「不带 @branch 的地址该落到哪条分支」。
+//
+// 优先仓库自己的 HEAD，其次配置里的默认分支。
+//
+// 为什么要问仓库而不是直接用常量：常量对新建仓库是对的，对迁移过来的
+// 仓库不一定。weft 迁移后只有 main，而默认分支常量是 "zero"——于是
+// read <轮次目录> 报 not found，同一秒 ls / log 都能列出这一轮
+// （它们遍历全部树，不解析分支）。数据在、权限对、地址没打错，
+// 只有一个动词说没有，这种不一致最难查。
+//
+// 也解释了为什么 read 那条报错里写的是 "@zero"：那不是项目名，
+// 是常量兜底出来的分支名，看起来像地址拼错了，实际是分支选错了。
+func (s *Server) branchFor(project string) string {
+	if repo, err := s.projects.Get(project); err == nil {
+		if hb := repo.HeadBranch(); hb != "" {
+			return hb
+		}
+	}
+	return s.defaultBranch
 }
 
 func (s *Server) splitAddrPwd(addr, pwd string) (project, path string, err error) {
@@ -211,8 +232,7 @@ func (s *Server) splitAddrPwd(addr, pwd string) (project, path string, err error
 		for _, p := range projects {
 			if strings.HasPrefix(p, org+"/") {
 				if r, rerr := s.projects.Get(p); rerr == nil {
-					br := s.defaultBranch
-					if _, ferr := r.Read(br, subPath); ferr == nil {
+					if _, ferr := r.Read(s.branchFor(p), subPath); ferr == nil {
 						subMatch = p
 						subMatchCount++
 					}
@@ -250,8 +270,7 @@ func (s *Server) splitAddrPwd(addr, pwd string) (project, path string, err error
 	matchCount := 0
 	for _, p := range projects {
 		if r, rerr := s.projects.Get(p); rerr == nil {
-			br := s.defaultBranch
-			if _, ferr := r.Read(br, clean); ferr == nil {
+			if _, ferr := r.Read(s.branchFor(p), clean); ferr == nil {
 				matchProj = p
 				matchCount++
 			}

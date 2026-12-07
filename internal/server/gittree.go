@@ -55,6 +55,24 @@ func (s *Server) loadGitTrees(defaultBranch string) ([]*memory.Tree, error) {
 		}
 
 		for _, br := range branches {
+			// 索引自己的分支不是记忆，整条不扫。
+			//
+			// 它装的是向量索引的分片清单（bge-m3/main/record/.../*.json），
+			// 每轮写入都新增一批。扫进来的后果不是「多算几张向量」，
+			// 是**污染**：实测 log 5 里每条记忆都出现两次，第二次是同名的
+			// 索引清单，于是「最近 5 条」实际只覆盖 3 轮；recall 里也有
+			// 一半命中是索引自己。
+			//
+			// 修在枚举分支这一处，而不是让每个读动词自己滤——ls / log /
+			// recall / grep / ui 各有各的遍历，逐个补就会漏，
+			// 而漏掉的那个症状是「某个动词的输出里混着索引清单」。
+			//
+			// 它与 semantic.go 里那两道守卫（isSemanticBlock /
+			// treeHasSemanticContent）是同一件事的三道口：那两道只管语义层，
+			// 此前没人管主索引，所以只挡住了自吞、没挡住它变成搜索结果。
+			if br == indexTreeBranch {
+				continue
+			}
 			has, _ := repo.Resolve(br)
 			if has == "" && repo.Pending(br) == 0 {
 				continue
@@ -313,6 +331,27 @@ func (s *Server) makeBlock(project, branch string, e gitstore.Entry, read func()
 		block.Body = data
 	}
 	_, rule, hidden := classifyContent(project, e.Path, data, e.Mode)
+	// 索引自己的分支不是记忆。
+	//
+	// meta.index 装的是向量索引的分片清单（bge-m3/main/record/.../*.json），
+	// 每轮写入都会新增一批。它不是「多算了几张向量」这种小浪费，是**污染**：
+	//
+	// 实测（2026-12-07，weft 库）：log 5 里每一条记忆都出现两次，第二次是
+	// 同名的 meta.index 清单——
+	//
+	//	[2] BlackEggAI/weft/bge-m3/main/record/2026-12-05/101/165326...-312-3060
+	//	    { "slices": { "record/2026-12-05/101/.../t/000.md": "2e8b5511..." } }
+	//
+	// 于是「最近 5 条」实际只覆盖 3 轮，recall 里一半命中是索引自己。
+	// 而 semantic.go 早就有 isSemanticBlock / treeHasSemanticContent 两道
+	// 守卫挡这件事——只有语义层挡，主索引没挡，所以只挡住了自吞，
+	// 没挡住它变成搜索结果。
+	//
+	// 判据放在这里而不是 classifyContent：后者拿不到分支名，而这件事
+	// 恰恰是「哪个分支」的问题，不是「什么路径」的问题。
+	if branch == indexTreeBranch {
+		hidden = true
+	}
 	block.Rule = rule
 	block.Hidden = hidden
 	// 顺手把「内容自己声明的层」解析出来。
@@ -345,6 +384,13 @@ func classifyContent(project, path string, data []byte, mode gitstore.Mode) (pol
 	if !strings.HasSuffix(path, ".md") {
 		// 非 Markdown 一律不是规则。
 		// 可执行脚本再「可执行」也只是工具，不是给模型的指令。
+		//
+		// .meta 是正文的出处旁挂（与同名 .md 一一对应），不是一篇记忆：
+		// 它若进索引，搜一句话会同时命中「正文」和「谁写的」，
+		// 召回里一半命中是元数据。
+		if strings.HasSuffix(path, ".meta") {
+			return pol, false, true
+		}
 		return pol, false, isExecutableScript(path)
 	}
 
@@ -361,6 +407,13 @@ func classifyContent(project, path string, data []byte, mode gitstore.Mode) (pol
 			rule = mode == gitstore.ModeRule
 		}
 		return pol, rule, pol.Index == "none"
+	}
+	// 目录级出处（同目录的 src.md / ses.md）不是一篇记忆。
+	//
+	// 它们描述「这个轮次是谁写的」，进索引的后果与 .meta 一样：
+	// 搜一句话会命中一堆只写着 `zero` 的句子。
+	if provFolderSidecar(path) {
+		return pol, false, true
 	}
 	// 没有 frontmatter 的 Markdown：按老规矩看 mode 位
 	return pol, mode == gitstore.ModeRule, false

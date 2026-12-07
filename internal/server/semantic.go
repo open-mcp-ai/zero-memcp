@@ -76,28 +76,37 @@ var semanticLayers = map[string]bool{
 
 // isSemanticBlock 判断一个块该不该参与语义索引。
 //
-// 两条入口，满足任一即可：
+// 判据只有三条，全部是通用的，不需要知道「这个项目里有哪些业务类型」：
 //
-//  1. **路径**在前缀白名单里（thought/ record/ review/ fact/）——主路径
-//  2. **内容自己声明了** layer: thought|record|review|fact —— 历史数据补票
+//  1. 隐藏的不进（点开头、被标成 hidden 的）
+//  2. me/ 不进（每轮注入系统提示的规则，靠注入不靠检索）
+//  3. 其余都进
 //
-// # 为什么第 2 条不能省
+// 早先这里是一张**业务词白名单**（thought/record/review/fact 四个词），
+// 外加一条「内容自己声明了 layer」的补票通道。两次教训都写在同一件事上：
 //
-// 2026-11-16 实测：`docs 28187 / semantic 16167`，差 12,020 篇。
-// 缺的全是历史思维链和对话——它们躺在日期根目录（`2026-11-15/xxx.md`），
-// 而当时只认路径前缀，于是这些块**一个向量都没算过**。
+// 2026-11-16 实测 docs 28187 / semantic 16167，差 12,020 篇——历史思维链
+// 躺在日期根目录，路径前缀匹配不上，一个向量都没算过。于是加了第 2 条。
 //
-// 症状极难查：数据在、能 grep、能 read，就是语义搜不到。
-// 看起来像「没落盘」，实际是「落了但索引瞎了」——
-// 这两件事对用户是完全不同的说法（前者是数据丢了，后者是数据还在）。
+// 2026-12-06 迁移把内容从 thought/ 搬到 <日期>/<槽>/<轮次>/t/ 之后，
+// 连白名单带补票通道**一条也匹配不上**：10 万篇全部掉出语义索引，
+// 而且不报错——数据在、能 read、能 grep，就是语义搜不到。
 //
-// 「写错路径」是**已经发生过的事实**，不是可能发生的事。
-// 所以这不是提前加的防护，是补一个已经漏掉的口子。
-//
-// 排除项优先：me/（每轮注入的规则，不靠检索）和点开头的隐藏内容
-// 一律不进，哪怕正文里声明了 layer。
+// 两次都是同一个病：服务端记住了业务词，而业务词会随布局变。
+// 现在「进不进」是写入方的事：项目在 SKILL.md 里用 index: none
+// 声明不要，classifyContent 已把它标成 Hidden，这里自然被第一条挡掉。
 func isSemanticBlock(b memory.Block) bool {
 	if b.Hidden || memory.HiddenPath(b.Path) {
+		return false
+	}
+	// 索引自己的分支（meta.index）永远不参与：它装的是向量计算结果，
+	// 不是记忆。不排除的后果不是「多算几张向量」而是**自吞**：
+	// 索引把 manifest 写进去 → 下一轮把 manifest 当内容嵌 →
+	// 写成新分片 → 再被嵌……每轮都在长，而且嵌的是自己。
+	//
+	// 这里的守卫与 treeHasSemanticContent 是**同一件事的两道口**，
+	// 两道都要：前者决定「这棵树扫不扫」，后者决定「这块算不算」。
+	if b.Branch == indexTreeBranch {
 		return false
 	}
 	// me/ 装的是每轮注入系统提示的规则，靠注入不靠检索。
@@ -105,17 +114,7 @@ func isSemanticBlock(b memory.Block) bool {
 	if strings.HasPrefix(b.Path, "me/") || strings.Contains(b.Path, "/me/") {
 		return false
 	}
-	if isSemanticContent(b.Path) {
-		return true
-	}
-	layer := b.Layer
-	// 如果扫描阶段没填 Layer 但 Body 已经带在身上（比如测试造的数据、
-	// 或某些直接构造 Block 的快路径），顺手代为解析一次。
-	// 这不引入读盘：Body 已经在内存里。
-	if layer == "" && len(b.Body) > 0 {
-		layer = memory.DeclaredLayer(string(b.Body))
-	}
-	return semanticLayers[layer]
+	return true
 }
 
 // semanticMinScore 是向量命中的最低余弦相似度。
@@ -443,14 +442,24 @@ func (s *Server) initSemantic() {
 
 // semanticHeads 返回参与语义索引的分支的当前 head，用作缓存失效判据。
 // treeHasSemanticContent 判断一棵树里是否包含需要语义索引的内容。
+//
+// 判据与 isSemanticBlock 必须**同一套**：只要树里有一篇会进索引，
+// 这棵树就得被扫。两边不一致的后果是静默的——
+// treeHasSemanticContent 说「没有」，于是整棵树的语义维护直接不跑，
+// 而 isSemanticBlock 那边根本没机会发表意见。
+//
+// 早先这里用 isSemanticContent（四个路径前缀的白名单），
+// 2026-12-06 布局一换就整棵树退出索引。现在不再问路径，只问内容。
 func (s *Server) treeHasSemanticContent(t *memory.Tree) bool {
-	// 旧模型兼容：分支名直接叫 thought / review / thought-*
-	if t.Branch == "thought" || t.Branch == "review" || strings.HasPrefix(t.Branch, "thought-") {
-		return true
+	// 索引自己的分支永远不参与：它装的是向量计算结果，不是记忆。
+	// 不排除的后果不是「多算几张向量」而是**自吞**：
+	// 索引把 manifest 写进 meta.index → 下一轮把 manifest 当成一篇内容
+	// 嵌进去 → 写成新的分片 → 再被嵌……每轮都在长，而且嵌的是自己。
+	if t.Branch == indexTreeBranch {
+		return false
 	}
-	// 新模型：树里只要有一篇路径符合 isSemanticContent，这棵树就参与
 	for _, b := range t.Indexable() {
-		if isSemanticContent(b.Path) {
+		if isSemanticBlock(b) {
 			return true
 		}
 	}
@@ -826,93 +835,104 @@ func (s *Server) semanticSearch(query string) []vecindex.Hit {
 	return ix.Search(qv, 30, semanticMinScore)
 }
 
-// companionRecord 找出与一条 thought 切片同轮的 record 切片。
+// companionRecord 找出与一条思维链切片同轮的问答。
 //
 // 为什么需要：命中推理链只回答了「为什么」，用户还要「结论」。
-// 同一轮的两个侧面在库里是分开的：
 //
-//	thought/2026-10-28/.../124946.679516-1986-laptop.md  ← Hardy–Ramanujan
-//	record/2026-10-28/.../124946.367782-1937-laptop.md   ← 端口约定
+// # 判据只有一条：同目录
 //
-// 两者的 at: 时间戳相同（同一轮），但文件名不同、路径不同。
-// 所以按「同项目 + 同日期目录 + 最近时间戳」匹配。
+// 一轮的各个部件就在同一个目录里：
 //
-// 匹配不到就返回空——宁可只给推理链，也不拿一篇不相干的 record 冒充结论。
+//	record/2026-11-11/069/113032.322562-1-3060/
+//	    q.md      a.md      t/000.md      t/001.md
+//
+// 所以「同轮」= 路径的轮次目录相同。这是**结构**，不是约定：
+// 写入时同一个 --at 决定轮次 id，它们必然同目录；反过来，不同轮不同目录。
+//
+// # 旧实现为什么必须换
+//
+// 它按 `thought/` 与 `record/` 两个前缀互为镜像来算（O(1) 换前缀）。
+// 布局换成轮次目录之后那个映射一个也对不上——不是「找不到」，
+// 是**每次调用都走完整条回落链**（扫全项目所有块按时间戳找最近的），
+// 而那还是在 recall 的锁里跑的。
+//
+// 匹配不到就返回空——宁可只给推理链，也不拿一篇不相干的问答冒充结论。
 func (s *Server) companionRecord(thoughtID string) (string, string) {
 	proj, br, path, ok := memory.SplitID(thoughtID)
 	if !ok {
 		return "", ""
 	}
-	// 按路径判断这条是不是推理链，不看分支名。
-	// 新语法下推理链在 thought/ 下，分支可以是任何名字。
-	if !strings.HasPrefix(path, "thought/") {
+	// 只有思维链需要带出结论：命中 q/a 时它自己就是结论。
+	if !isThoughtPiece(path) {
 		return "", ""
 	}
-	// 同一条生命线里，record 与 thought 是镜像目录：
-	//   main/record:thought/2026-11-04/001.md
-	//   main/record:record/2026-11-04/001.md
-	// 所以把路径前缀换掉就能直接算出对方地址——O(1)，不用扫全库。
-	rel := strings.TrimPrefix(path, "thought/")
-	sameBranchID := memory.MakeID(proj, br, "record/"+rel)
-
-	// 第一优先：同分支镜像路径直接命中。
-	if at := s.semanticTime(sameBranchID); at != 0 {
-		return sameBranchID, s.addrToVirtualFor(sameBranchID)
-	}
-
-	// 第二优先：旧数据布局——thought 与 record 在不同分支、日期目录相同、
-	// 时间戳相近。这条回落链只为历史数据保留，新写入不依赖它。
-	atThought := s.semanticTime(thoughtID)
-	if atThought == 0 {
-		return "", ""
-	}
-	dir := path
-	if i := strings.LastIndex(path, "/"); i > 0 {
-		dir = path[:i]
-	}
-
-	var bestID string
-	var bestDelta int64 = 1 << 62
-	for _, t := range s.snapshotTrees() {
-		if t.Project != proj {
-			continue
-		}
-		for _, b := range t.Indexable() {
-			if !strings.HasPrefix(b.Path, "record/") && t.Branch != "record" {
-				continue
-			}
-			bp := b.Path
-			bdir := bp
-			if i := strings.LastIndex(bp, "/"); i > 0 {
-				bdir = bp[:i]
-			}
-			if bdir != dir {
-				continue
-			}
-			at := s.semanticTime(b.ID())
-			if at == 0 {
-				continue
-			}
-			d := at - atThought
-			if d < 0 {
-				d = -d
-			}
-			if d > 300 {
-				continue
-			}
-			if d < bestDelta {
-				bestDelta = d
-				bestID = b.ID()
+	dir := roundDirOf(path)
+	if dir == "" {
+		// 旧布局：thought/ 与 record/ 是镜像目录，换前缀就是结论。
+		// weft 还没迁移，这条回落必须留着——否则它的 recall 会从
+		// 「推理链带出结论」退化成「只给推理链」，而且是静默退化。
+		rel := strings.TrimPrefix(path, "thought/")
+		rel = strings.TrimPrefix(rel, "/thought/")
+		if rel != path && rel != "" {
+			id := memory.MakeID(proj, br, "record/"+rel)
+			if s.blockExists(id) {
+				return id, s.addrToVirtualFor(id)
 			}
 		}
-	}
-	if bestID == "" {
 		return "", ""
 	}
-	return bestID, s.addrToVirtualFor(bestID)
+	// 一轮只有一个结论。先找 a.md（结论），没有再找 q.md（至少给出问题）。
+	for _, name := range []string{"a.md", "q.md"} {
+		id := memory.MakeID(proj, br, dir+"/"+name)
+		if s.blockExists(id) {
+			return id, s.addrToVirtualFor(id)
+		}
+	}
+	return "", ""
+}
+
+// isThoughtPiece 判断一条路径是不是思维链切片。
+//
+// 两种布局：
+//
+//	<轮次目录>/t/000.md      新布局：父目录就叫 t
+//	thought/<日期>/xxx.md    旧布局：前缀就叫 thought
+func isThoughtPiece(path string) bool {
+	dir, _ := pathDirBase(path)
+	if pathBase(dir) == "t" {
+		return true
+	}
+	return pathBase(dir) == "thought" || strings.HasPrefix(path, "thought/")
 }
 
 // semanticTime 查一条切片的正文时间，优先索引表，回退 commit 时间。
+// blockExists 判断一条记忆在不在库里。
+//
+// 先问检索索引（O(1)），索引不可用时回落到树查找。
+//
+// 为什么不能只问索引：索引是**派生数据**，可以关、可以还没建完、
+// 可以因为换 embedder 而清空。用派生数据回答「这条内容存不存在」，
+// 症状是索引一坏，「命中思维链就带出同轮结论」这个功能静默消失——
+// 不报错，只是每次都少一半信息。
+func (s *Server) blockExists(id string) bool {
+	if s.idxNow().DocTime(id) != 0 {
+		return true
+	}
+	proj, br, path, ok := memory.SplitID(id)
+	if !ok {
+		return false
+	}
+	for _, t := range s.snapshotTrees() {
+		if t.Project != proj || t.Branch != br {
+			continue
+		}
+		if _, found := t.Find(path); found {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) semanticTime(id string) int64 {
 	if t := s.idxNow().DocTime(id); t != 0 {
 		return t

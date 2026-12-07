@@ -205,6 +205,13 @@ type Server struct {
 	// ACL 回答「这格开没开」，role 回答「这一次只让它看多小」。
 	roles *acl.RoleStore
 
+	// tuning 是服务端这一层的数值门槛（覆盖率、席位、碎片判据……）。
+	//
+	// 存 atomic.Pointer 的理由同 wordGraph：recall 在多个 goroutine 里
+	// 并发读它，而 `tune` 动词会整份替换。读路径一次 Load 拿到底，
+	// 不会读到改了一半的字段组合（半个新门槛比旧门槛更难查）。
+	tuning atomic.Pointer[Tuning]
+
 	// syncWant 是待办方向位（kickPush / kickPull 的位或）。
 	//
 	// kick 通道只能表达「有事」，表达不了「哪边有事」，而两者该跑的
@@ -243,6 +250,9 @@ type Server struct {
 
 	// indexProg 是索引构建进度。读者只看完整快照，不阻塞构建。
 	indexProg atomic.Pointer[indexProgress]
+	// lastSnapFP 是上一次成功落盘的快照指纹。内容没变就不重写——
+	// 实测空转时每 13.7 分钟白写 205 MB，一天 6.6 GB。
+	lastSnapFP atomic.Pointer[snapshotFingerprint]
 	// indexBuildDone 在后台构建结束时关闭；Close 等它，避免关掉仓库后
 	// 还有协程在读。
 	indexBuildDone chan struct{}
@@ -720,6 +730,9 @@ func New(cfg Config) (*Server, error) {
 			startupStage("roles: %d role(s)", n)
 		}
 	}
+	// 运行时门槛（<data>/system/tune.json）：上次 `tune set` 的结果。
+	// 在 roles 之后读：role 的覆盖要叠在服务端默认值上才能算生效值。
+	s.loadTuning()
 	// 会话表：改口令时清空全部会话，所以它必须能看到口令状态。
 	s.setupOnly.Store(cfg.SetupOnly)
 	s.indexEnabled = cfg.IndexEnabled
@@ -937,10 +950,6 @@ func (s *Server) Reload() error {
 		blocks += len(t.Blocks)
 	}
 	startupStage("reload: %d trees, %d blocks scanned", len(trees), blocks)
-
-	// 判重表要先于索引使用：重启后靠它记住「这条已经写过了」。
-	s.seedDedup(trees)
-	startupStage("reload: dedup table seeded")
 
 	idx := index.New()
 	// 树先发布，索引随后填：两者分开，服务才能「立刻可用」。
@@ -1296,7 +1305,10 @@ func (s *Server) Close() error {
 	//
 	// 放在最前面：后面的步骤会关维护循环和仓库，那时索引可能
 	// 已经在拆，来不及做完一次 40MB 的写。
-	if err := s.saveIndexSnapshot(); err != nil {
+	//
+	// 强制写：维护环靠指纹跳过「内容没变」的快照，而发版恰好
+	// 是「停旧进程 → 启新进程」——那一次写入才是快照的主路径。
+	if err := s.saveIndexSnapshotForced(true); err != nil {
 		s.logf("index snapshot save on shutdown failed: %v", err)
 	}
 	// 停后台索引构建：它正在读仓库，必须在关仓库之前等它退出。
@@ -2356,9 +2368,17 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		// 空调用就是「我现在能做什么」这个问题的答案。
 		return TermResult{Text: helpOverview()}, nil
 	}
-	parts := strings.Fields(line)
-	verb := parts[0]
-	rest := strings.TrimSpace(strings.TrimPrefix(line, verb))
+	// 动词与其余部分按**第一个空白**切，不按 strings.Fields 重建。
+	//
+	// Fields + TrimPrefix 会把中间的连续空白压成一个空格，于是
+	// 引号里的数据也跟着被改写——而下游 splitScopes/unknownFlag 正是
+	// 靠引号判断「这是数据」。切一次原串就够了：动词是第一个词，
+	// 剩下的原样交下去。
+	verb := line
+	rest := ""
+	if i := strings.IndexAny(line, " \t\n"); i >= 0 {
+		verb, rest = line[:i], strings.TrimSpace(line[i+1:])
+	}
 
 	// defaultBranch 是写入与 branch/tag 类动词的目标分支线。
 	//
@@ -2401,6 +2421,16 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		// 「为什么这次慢」的线索。
 		tRecall := time.Now()
 		rest = restorePayload(rest)
+		// --role 是「哪一层」，与 --scope（哪棵树）、时间窗（哪一段）并列。
+		// 必须在 splitScopes 之前摘掉：否则 `q,a` 会被当成搜索词进索引。
+		var roleFilter map[string]bool
+		if rv, ok := takeFlagValue(rest, "--role"); ok {
+			var rerr error
+			if roleFilter, rerr = parseRoleFilter(rv.val); rerr != nil {
+				return TermResult{}, rerr
+			}
+			rest = rv.rest
+		}
 		//
 		// 返回地址 + 摘要片段，不是光秃秃的地址。
 		//
@@ -2427,6 +2457,12 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			// 而 recall 返回的是整条分支里的命中，不做这一层就等于把
 			// 兄弟子树的内容送出去了。
 			if !s.roleAllowsPath(c, proj, br, path, configBitRead) {
+				return false
+			}
+			// --role 过滤放在权限之后：先排除「看不见的」，再排除
+			// 「不是这一层的」。反过来的话，一次越权读取会表现为
+			// 「这一层没有内容」。
+			if roleFilter != nil && !roleFilter[roleOfAddr(addr)] {
 				return false
 			}
 			return s.allowed(c, proj, br, configBitRead)
@@ -2476,9 +2512,13 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			}
 			return window.keep(idxNow.DocTime(addr))
 		}
-		hits := idxNow.SearchCovered(query, 3, 0, recallMinCoverage, s.weightCount, func(addr string) bool {
+		// 本次调用的门槛：出厂 → 配置 [search] → 调用方 role 上的覆盖。
+		// 一次取到底（tuningNow 返回值），后续循环里不再读共享状态——
+		// 中途被 `tune` 改掉会让同一个响应用两套门槛，读者无法解释。
+		tn := s.tuningNow(c)
+		hits := idxNow.SearchCoveredReal(query, tn.RecallPool, 0, tn.MinCoverage, s.weightCount, func(addr string) bool {
 			return allowedHit(addr) && scopeMatch(addr) && windowMatch(addr)
-		})
+		}, s.realWordFuncFor(tn.Frag))
 		permHits := make([]index.Hit, 0, len(hits))
 		for _, h := range hits {
 			// 命中项的地址形如 project@branch/path——
@@ -2501,10 +2541,29 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		// 摘要必须在锁内取完：snippet 读的是 s.treeList()，而 Reload 会在
 		// s.mu.Lock() 里把它整体换掉。在锁外调用等于读一份随时会
 		// 被替换的切片——-race 能稳定复现（TestRecallConcurrentWithReload）。
-		snips := make([]string, len(hits))
-		for i, h := range hits {
-			snips[i] = s.snippet(h.Addr, query, 240)
-		}
+		var (
+			kept   []index.Hit
+			groups [][]index.Hit
+			snips  []string
+			provs  = map[string]string{} // 地址 -> 出处一行（正文之外的独立字段）
+		)
+		kept, snips, groups = foldHits(hits, tn.RecallTop, roleFilter != nil, func(h index.Hit) string {
+			body, prov := s.snippetWithProvenance(h.Addr, query, 240)
+			if prov != "" {
+				provs[h.Addr] = prov
+			}
+			return body
+		})
+		hits = kept
+		// 分级预览：分数远低于首条的不再占屏。
+		//
+		// 用户要的是「够得上的显示 preview，够不上的降低显示区域」。
+		// 实测同内容家族的分数挤在首条的 0.93~1.00，而真正的断崖在 0.62
+		// （下一条换了个话题）。取 0.8 两边都有余量。
+		//
+		// 注意：这里**不丢**任何条目，只收回预览。地址与分数照给——
+		// 调用方仍然可以 read 它，只是不再被 240 字正文分走注意力。
+		previewN := previewCut(hits, tn.PreviewRatio)
 		// 「范围外有」的判定也必须在锁内做完。
 		//
 		// 2026-11-16 线上事故：这一句原本写在 s.mu.RUnlock() 之后，
@@ -2522,7 +2581,7 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		// 真正的解法见 docs：把索引读路径改成不可变快照 + atomic.Pointer。
 		var outsideAddr string
 		if len(hits) == 0 && len(scopes) > 0 {
-			if outside := s.idxNow().SearchCovered(query, 1, 0, recallMinCoverage, s.weightCount, allowedHit); len(outside) > 0 {
+			if outside := s.idxNow().SearchCovered(query, 1, 0, tn.MinCoverage, s.weightCount, allowedHit); len(outside) > 0 {
 				outsideAddr = outside[0].Addr
 			}
 		}
@@ -2555,9 +2614,12 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			// 「没命中＝什么都没有」，而调用方据此得出「记忆里没有这件事」，
 			// 实际上只是「这个词没有原样命中」。
 			noHitRelated := map[string][]wordgraph.Neighbor(nil)
+			var noHitSkipped map[string]string
 			if !noGraph {
 				if g := s.wordGraphNow(); g != nil {
-					noHitRelated = s.RelatedWords(queryTokens(query, 5), relatedPerWord)
+					var toks []string
+					toks, noHitSkipped = s.queryTokensFor(query, 5, tn.Frag)
+					noHitRelated = s.RelatedWordsFor(toks, tn.RelatedPerWord, tn.Frag)
 				}
 			}
 			if len(noHitRelated) > 0 {
@@ -2568,6 +2630,12 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 				}
 				text = text + "\n" + strings.Join(lines, "\n")
 			}
+			if len(noHitSkipped) > 0 {
+				empty["related_skipped"] = noHitSkipped
+				if line := relatedSkippedLine(noHitSkipped); line != "" {
+					text = text + "\n" + line
+				}
+			}
 			if wantJSON {
 				// --json 时空结果也是合法 JSON，不是 "no matches" 这句人话。
 				// 程序消费者据此判空，不需要认识我们的排版。
@@ -2577,6 +2645,9 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		}
 		var sb strings.Builder
 		structHits := make([]any, 0, len(hits))
+		// structKeyMiss：这次命中里到底有没有一条含有关键词。
+		// 全都没含时，在末尾把「库里可能没有这件事」说出来。
+		structKeyMiss := ""
 		for i, h := range hits {
 			_, hbr, _, okBr := memory.SplitID(h.Addr)
 			if !okBr {
@@ -2586,19 +2657,120 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			if virt == "" {
 				continue
 			}
-			sb.WriteString(fmt.Sprintf("%s (%.2f)\n", virt, h.Score))
 			snip := snips[i]
-			if snip != "" {
+			// 预览分级：够得上的给正文，够不上的只给地址。两种都不丢条目。
+			brief := i >= previewN
+			// 覆盖率不够的，同样只给地址——**并且要说清为什么**。
+			//
+			// 这一条比「相对分数低」更硬：相对分数只说明「它不如第一名」，
+			// 覆盖率说明的是「它压根没答上这个问题」。
+			//
+			// 实测（2026-12-07，weft 库）：库里没有 kubernetes，查
+			// 「kubernetes 集群部署」返回 3 条关于命名的记录，覆盖率全是
+			// 0.25（4 个查询词只中 1 个），而它们照样带着整段正文。调用方
+			// 看到的就是「我有三条关于 k8s 的记忆」——然后据此回答。
+			//
+			// 分数在这里不能当判据：真命中「记忆体」只有 14.84 分，垃圾
+			// 命中却有 8.36，两者重叠。BM25 的绝对分数随语料规模与文档
+			// 长度漂，覆盖率是有界比例。所以判据取覆盖率，不取分数。
+			weak := h.Coverage > 0 && h.Coverage < tn.MinCoverage
+			// 「没答上」比「覆盖率低」硬：查询里最能分辨的那个词
+			// 在这条正文里根本没出现，那就是被常见词拉进来的。
+			//
+			// 实测（2026-12-07）：库里的 `日期优先` 一字不存，而
+			// `recall 目录结构 日期优先` 仍然回三条、覆盖率 0.8、带整段正文——
+			// 读的人会以为「这就是那条设计记录」。真相是只命中了 目录/结构。
+			missKey := h.KeyTerm != "" && !h.KeyMatched
+			sb.WriteString(fmt.Sprintf("%s (%.2f)", virt, h.Score))
+			switch {
+			case missKey:
+				sb.WriteString(fmt.Sprintf(
+					" [no %q - address only: this block only matched words that are everywhere]", h.KeyTerm))
+			case weak:
+				sb.WriteString(fmt.Sprintf(
+					" [weak match - address only: %d of %d query words, below %.0f%%]",
+					h.MatchedN, h.QueryN, tn.MinCoverage*100))
+			case brief:
+				sb.WriteString(" [low relevance - address only]")
+			}
+			sb.WriteString("\n")
+			// 出处紧跟地址，不管这一席给不给预览。
+			//
+			// 为什么是独立一行而不是拼进摘要：foldKey 拿摘要当同内容指纹，
+			// 拼进去会让三份副本因 created/session 不同而不再折叠。
+			//
+			// 为什么低分席也要给：收到「服务端 3060 写的」与收到「某个分会话
+			// 随手记的」是两回事。地址只说了在哪，出处才说了是谁、哪天的——
+			// 而「敢不敢用这一条」恰恰卡在后一个问题上。
+			if prov := provs[h.Addr]; prov != "" {
+				sb.WriteString("    " + prov + "\n")
+			}
+			// 命中一片思维链时把它的轮次目录也给出。
+			//
+			// recall 是最常用的动词，而按部件命中丢的是上下文：搜到第 10 片
+			// 推理，不知道问的是什么、最后结论是什么。而不补这一行，调用方
+			// 根本意识不到自己只拿到了一片——它会拿这片当依据直接回答。
+			//
+			// 这一步不读树，纯地址算术（roundDirOf）：在召回循环里
+			// 多做 N 次树读会把每次 recall 变成 O(N) 次 I/O。
+			//
+			// 只对思维链片加：问答自己就是结论，再指向自己的目录是噪声。
+			if hproj, hbr2, hpath, okP := memory.SplitID(h.Addr); okP && isThoughtPiece(hpath) {
+				if rd := roundDirOf(hpath); rd != "" {
+					sb.WriteString(fmt.Sprintf("    ↳ 同轮：%s\n",
+						s.addrToVirtual(memory.MakeID(hproj, hbr2, rd), hbr2, c)))
+					// 光给目录名，读的人不知道那轮在聊什么——只能盲跟指针，
+					// 或者 read 整轮。补一行问句：它才是「要不要读整轮」的依据。
+					//
+					// --role 过滤时不补：调用方点名「只要思维链」，而问句是另一层
+					// 的正文，拿它当标签就是把刚过滤掉的东西又漏回去了。
+					if roleFilter == nil {
+						if q := s.roundQuestion(hproj, hbr2, rd); q != "" {
+							sb.WriteString("    ↳ 问：" + q + "\n")
+						}
+					}
+				}
+			}
+			if !brief && !weak && !missKey && snip != "" {
 				for _, line := range strings.Split(snip, "\n") {
 					sb.WriteString("    " + line + "\n")
 				}
 			}
+			entry := map[string]any{
+				"addr":     virt,
+				"score":    h.Score,
+				"snippet":  snip,
+				"preview":  !brief,
+				"coverage": h.Coverage,
+				"matched":  h.MatchedN,
+				"queryN":   h.QueryN,
+			}
+			if h.KeyTerm != "" {
+				entry["keyTerm"] = h.KeyTerm
+				entry["keyMatched"] = h.KeyMatched
+			}
+			if prov := provs[h.Addr]; prov != "" {
+				entry["provenance"] = prov
+			}
+			// 同内容副本：正文只给一份，其余只给地址。数据没丢，只是折起来了。
+			if len(groups[i]) > 0 {
+				copies := make([]string, 0, len(groups[i]))
+				for _, d := range groups[i] {
+					_, dbr, _, okD := memory.SplitID(d.Addr)
+					if !okD {
+						dbr = s.defaultBranch
+					}
+					if dv := s.addrToVirtual(d.Addr, dbr, c); dv != "" {
+						copies = append(copies, dv)
+					}
+				}
+				if len(copies) > 0 {
+					sb.WriteString(fmt.Sprintf("    ↳ same content x%d: %s\n", len(copies), strings.Join(copies, ", ")))
+					entry["duplicates"] = copies
+				}
+			}
 			sb.WriteString("\n")
-			structHits = append(structHits, map[string]any{
-				"addr":    virt,
-				"score":   h.Score,
-				"snippet": snip,
-			})
+			structHits = append(structHits, entry)
 		}
 		// 联想层：把命中词的邻居词一并带出。
 		//
@@ -2608,17 +2780,52 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		//
 		// 关闭时（未配置 [wordgraph] 或 --no-graph）整段跳过，
 		// 输出与引入本功能之前逐字节一致。
+		// 一条命中都没含有关键词时，把这件事说出来。
+		//
+		// 不说的话，三条带正文的命中看起来就是三个答案，
+		// 而它们只是被 目录/结构 这类到处都有的词拉进来的。
+		// 「库里可能根本没这件事」是调用方最需要的结论——
+		// 它决定了是去找别的词，还是承认要重新写一份。
+		// 一条命中都没含有关键词时，把这件事说出来。
+		//
+		// 不说的话，三条带正文的命中看起来就是三个答案，而它们只是被
+		// 目录/结构 这类到处都有的词拉进来的。「库里可能根本没这件事」
+		// 是调用方最需要的结论——它决定了是换个词再查，还是承认要重新写一份。
+		for _, h := range hits {
+			if h.KeyTerm == "" {
+				continue
+			}
+			if h.KeyMatched {
+				structKeyMiss = ""
+				break
+			}
+			structKeyMiss = h.KeyTerm
+		}
+		if structKeyMiss != "" {
+			sb.WriteString(fmt.Sprintf("\n[none of these contain %q - the rarest word in your query; these results may be incidental (grep it to be sure)]\n",
+				structKeyMiss))
+		}
 		var related map[string][]wordgraph.Neighbor
+		var skippedTopics map[string]string
 		if !noGraph {
 			if g := s.wordGraphNow(); g != nil {
 				// 取查询里的实词（去掉虚词与单字），最多 5 个。
 				// 5 是个折中：再多就是整句话都去查，联想行会变成噪音。
-				related = s.RelatedWords(queryTokens(query, 5), relatedPerWord)
+				var toks []string
+				toks, skippedTopics = s.queryTokens(query, 5)
+				related = s.RelatedWordsFor(toks, tn.RelatedPerWord, tn.Frag)
 			}
 		}
+		// 联想层判掉的词必须明说：藏了不说，调用方就分不清「没联想」与「没查」。
+		// 其余两种「藏」就在各自的行上：折叠写 ↳，低分写 [low relevance]——
+		// 同一件事不在两处各说一遍，否则减噪的改动自己又制造噪音。
+		skippedLine := relatedSkippedLine(skippedTopics)
 
 		structured := map[string]any{
 			"hits": structHits,
+			// keyMiss 非空：这次的命中里一个都没含查询的关键词，
+			// 程序消费者据此把「没答上」与「分数不够高」分开。
+			"keyMiss": structKeyMiss,
 			// results 是 hits 的别名：不同调用方对「命中列表」的叫法不一样，
 			// 而两份投影指向同一份数据，多一个键不增加成本。
 			"results": structHits,
@@ -2636,6 +2843,17 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			// 保留 kind 让调用方能区分「一起出现过」与「意思相近」——
 			// 这两种证据的强度不同，混在一起报等于丢掉信息。
 			structured["related"] = related
+		}
+		if len(skippedTopics) > 0 {
+			// 判掉的查询词与原因也要进结构化输出：调用方要能区分
+			// 「没联想」与「我们没查」，否则它会把两者当成同一件事。
+			structured["related_skipped"] = skippedTopics
+		}
+		if n := foldedCount(groups); n > 0 {
+			structured["folded"] = n
+		}
+		if n := len(hits) - previewN; n > 0 {
+			structured["preview_hidden"] = n
 		}
 		// 构建中必须标注：这次命中的是「已建好的那部分索引」。
 		// 不标的话，调用方无法判断「只有这几条」还是「还有更多没索引到」。
@@ -2661,6 +2879,9 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		}
 		if wantJSON {
 			return TermResult{Text: jsonText(structured), Structured: structured}, nil
+		}
+		if skippedLine != "" {
+			sb.WriteString(skippedLine + "\n")
 		}
 		return TermResult{
 			Text:       strings.TrimRight(sb.String(), "\n"),
@@ -2695,12 +2916,81 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			return TermResult{}, forbiddenf(nil, "read: --raw and --bare contradict each other (--raw gives the whole file, --bare gives only the body)")
 		}
 		rest = stripFlags(rest, "--raw", "--bare")
-		fields := strings.Fields(rest)
+		// --around N：从这一轮出发，前后各看 N 轮。
+		//
+		// 命中一条记忆之后人问的下一个问题几乎总是「然后呢」或「这是
+		// 怎么来的」。早先只能拿到一个 ↳ 同轮 指针，往前往后要靠自己
+		// 猜地址——而地址里的轮次 id 是时间戳，猜不出来。
+		//
+		// 与 --raw/--bare 互斥：那两个是「这一篇的字节」，这个是
+		// 「这一片区域有哪几轮」，两种问题不该混在一个输出里。
+		around := -1
+		if rv, ok := takeFlagValue(rest, "--around"); ok {
+			rest = rv.rest
+			n, err := strconv.Atoi(strings.TrimSpace(rv.val))
+			if err != nil || n < 0 {
+				return TermResult{}, invalidf(nil, "read: --around needs a non-negative number, got %q", rv.val)
+			}
+			around = n
+			if wantRaw || wantBare {
+				return TermResult{}, invalidf(nil,
+					"read: --around lists neighbouring turns; it cannot be combined with --raw/--bare")
+			}
+		}
+		fields := splitWords(rest)
 		for i := range fields {
 			fields[i] = restorePayload(fields[i])
 		}
 		if len(fields) == 0 {
 			return TermResult{}, invalidf(nil, "read syntax: read <addr> [<addr> ...]")
+		}
+
+		if around >= 0 {
+			if len(fields) != 1 {
+				return TermResult{}, invalidf(nil, "read --around: expected exactly one address, got %d", len(fields))
+			}
+			proj, br, path, err := s.resolveAddr(fields[0], c)
+			if err != nil {
+				if ref := asRefusal(err); ref != nil {
+					return TermResult{}, ref
+				}
+				return TermResult{}, err
+			}
+			if !s.allowed(c, proj, br, configBitRead) {
+				return TermResult{}, forbiddenf(
+					map[string]any{"addr": fields[0], "project": proj, "branch": br},
+					"read %s: %s", fields[0], s.denyReason(c, proj, br, configBitRead))
+			}
+			// 锚点从地址本身算：给的是部件就用它的轮次目录，
+			// 给的已经是目录就用它自己。都不沾轮次就没有「附近」可言。
+			dir := path
+			if !isRoundDirName(pathBase(dir)) {
+				dir = roundDirOf(path)
+			}
+			if dir == "" {
+				return TermResult{}, invalidf(nil,
+					"read --around: %s is not part of a turn (no turn directory in its path)", fields[0])
+			}
+			anchor := &turn{dir: dir, rep: memory.Block{Project: proj, Branch: br, Path: dir}}
+			// 锚点的代表块换成真正的 q.md（如果这一轮有），标签才是问句。
+			if repo, gerr := s.projects.Get(proj); gerr == nil {
+				if files, lerr := s.roundFiles(repo, br, dir); lerr == nil {
+					for _, f := range files {
+						if f == dir+"/q.md" {
+							anchor.rep.Path = f
+							break
+						}
+					}
+				}
+			}
+			txt, werr := s.execWindow(c, anchor, around, around)
+			if werr != nil {
+				return TermResult{}, werr
+			}
+			if txt == "" {
+				return TermResult{Text: "no turns around " + fields[0], Empty: true, EmptyReason: string(RefusalNotFound)}, nil
+			}
+			return TermResult{Text: txt}, nil
 		}
 
 		var out strings.Builder
@@ -2733,6 +3023,39 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 				continue
 			}
 			d, err := repo.Read(br, path)
+			// 目录地址 = 整轮（或列目录）。
+			//
+			// 按部件读的代价不是「多几次往返」，是上下文断裂：搜到第 3 片
+			// 思维链，只读第 3 片就回答，前提是什么、结论是什么全不知道。
+			// 存储上分开是为了内容寻址与跨轮去重；读的时候必须拼回来。
+			if err != nil {
+				if files, derr := s.dirEntries(repo, br, path); derr == nil && len(files) > 0 {
+					if wantRaw || wantBare {
+						// 目录没有「唯一正文」可给：--raw 是字节精确契约，
+						// 悄悄退回整轮渲染等于撕毁它。
+						return TermResult{}, invalidf(nil,
+							"read %s: --raw/--bare need a single file, and this is a directory (read it without flags to get the whole turn)", addr)
+					}
+					var view string
+					if roundDirOf(path+"/x") != "" {
+						view, derr = s.renderRound(repo, br, path, files)
+					} else {
+						view = renderDirList(path, files)
+					}
+					if derr == nil {
+						s.weights.Bump(memory.MakeID(proj, br, path), time.Now().Unix())
+						if len(fields) > 1 {
+							out.WriteString("==== " + addr + " ====" + "\n")
+						}
+						out.WriteString(view)
+						if !strings.HasSuffix(view, "\n") {
+							out.WriteString("\n")
+						}
+						continue
+					}
+					err = derr
+				}
+			}
 			if err != nil {
 				// 没写 @branch 时跨分支兜一次。
 				//
@@ -2792,7 +3115,8 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 				out.WriteString(strings.TrimSpace(body))
 				out.WriteString("\n")
 			} else {
-				out.WriteString(renderNote(string(d), wantRaw))
+				prov, _ := s.provFor(repo, br, path)
+				out.WriteString(renderNote(string(d), prov, wantRaw))
 				// --raw 是「字节精确」契约，而给每篇补的这一个换行会破坏它：
 				// 文件末尾本来就带 \n，再补一个就成了两个，用 --raw 做
 				// sha256 比对或写回时对不上。已有的测试为此写了
@@ -2829,6 +3153,13 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 
 	case "remind":
 		return s.execRemind(rest, c)
+
+	case "rule":
+		// rule [<project>[@<branch>]]
+		//
+		// 规则块（100755）的全文。服务端只交出内容，什么时候注入
+		// 是插件的事——push 与淡忘都在那一侧。
+		return s.execRule(rest, c)
 
 	case "trees":
 		return s.execTrees(rest, c)
@@ -2919,6 +3250,14 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		//	role put <name> <spec> <perm> [...]
 		//	role bind <name> <identity>...
 		return s.execRole(rest, c)
+
+	case "tune":
+		// 运行时数值门槛：碎片判据、覆盖率、席位数……
+		//
+		//	tune                          看当前生效值
+		//	tune set <key>=<value> ...    改服务端默认（root）
+		//	tune role <name> set ...      改某个 role 的门槛（root）
+		return s.execTune(rest, c)
 
 	case "ledger":
 		// 对外写动作的 provenance 账本（issue #11）。
@@ -3201,7 +3540,20 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			return TermResult{}, invalidf(nil, "grep: -c and -l cannot be combined (choose count or filenames)")
 		}
 		if bad, ok := unknownFlag(rest); ok {
-			return TermResult{}, invalidf(nil, "grep: unknown flag %q (supported: --scope, -i, -c, -l, --files-only)", bad)
+			// 以 - 开头的搜索词：必须当搜索词，不能当开关。
+			//
+			// 这个库的内容大半是命令行开关（--at / --as / --role / --around），
+			// 而 `grep --at` 早先直接报 unknown flag——于是「搜库里有没有
+			// 提过 --at」这件最自然的事做不到，而报错信息说它是「未知开关」。
+			//
+			// 判据：不在白名单里的、看起来像开关的 token，**第一个**就是搜索词。
+			// 不靠白名单反过来列（开关只会越来越多），而是默认它是字面量。
+			// 真要搜的东西正好叫 -i / -c / -l 时，用 --scope 之外的办法：
+			// 写 `grep \-i` 或 `grep "(-i)"`——正则本来就是调用方的表达手段。
+			return TermResult{}, invalidf(nil,
+				"grep: unknown flag %q (supported: --scope, -i, -c, -l, --files-only). "+
+					"To search for a literal that starts with '-', put it after a `--`: `grep -- \"--at\"`",
+				bad)
 		}
 		pattern, scopes := splitScopes(rest)
 		if pattern == "" {
@@ -3225,16 +3577,72 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		// log @main.chat 与 log @main.shared 返回同一批内容。
 		n := 5
 		scope := ""
-		for _, f := range strings.Fields(rest) {
+		// --session <id>：把一条会话从头到尾拎出来。
+		//
+		// 会话 id 不在路径上（一轮的目录名只有时间），所以这是唯一
+		// 能「按会话回忆」的入口——recall 给的是片段，它给的是那一整条线。
+		wantSession := ""
+		allOfSession := false
+		if rv, ok := takeFlagValue(rest, "--session"); ok {
+			wantSession, rest = rv.val, rv.rest
+		}
+		if hasFlag(rest, "--all") {
+			allOfSession = true
+			rest = stripFlags(rest, "--all")
+		}
+		// 未知开关必须当场报错，不能当 scope 吞掉。
+		//
+		// 踩过的坑（实机）：`log BlackEggAI/weft -n 4` 里 `-n` 不是数字，
+		// 就成了 scope="-n"，查不到任何树，于是返回一个空字符串加
+		// found=true——「开关写错了」和「这里没有记忆」长得一模一样，
+		// 而调用方会照着空结果继续往下做判断。
+		if bad, ok := unknownFlag(rest); ok {
+			return TermResult{}, invalidf(map[string]any{"flag": bad},
+				"unknown flag for log: %s\nlog [<project>[@<branch>][:<path>]] [N] [--session <id> [--all]]", bad)
+		}
+		for _, f := range splitWords(rest) {
 			if parsed, err := strconv.Atoi(strings.TrimPrefix(f, "-")); err == nil && parsed > 0 {
 				n = parsed
 				continue
 			}
+			if strings.HasPrefix(f, "-") {
+				// 带 - 又不是计数：上面 unknownFlag 已经拦下，这里只是兜底。
+				continue
+			}
 			scope = f
+		}
+		if wantSession != "" {
+			// 缺省给 50 轮：会话通常几十轮，一次看完比来回滑省事。
+			limit := n
+			if !allOfSession && limit == 5 {
+				limit = 50
+			}
+			if allOfSession {
+				limit = 0
+			}
+			txt, found, err := s.execSession(c, wantSession, scope, limit)
+			if err != nil {
+				return TermResult{}, err
+			}
+			if !found {
+				return TermResult{Text: txt, Empty: true, EmptyReason: string(RefusalNotFound)}, nil
+			}
+			return TermResult{Text: txt}, nil
 		}
 		logText, logErr := s.execLog(n, scope, c)
 		if logErr != nil {
 			return TermResult{}, logErr
+		}
+		if logText == "" {
+			// 「没有」在四个动词上必须是同一种形状（issue #12）。
+			//
+			// 尤其要把「这个 scope 根本没有」说出来：空字符串加 found=true
+			// 让调用方以为查过了、只是库里空，而实际上是名字打错了。
+			msg := "no entries"
+			if scope != "" {
+				msg = "no memory under " + scope + " (no such tree, or nothing in it yet)"
+			}
+			return TermResult{Text: msg, Empty: true, EmptyReason: string(RefusalNotFound)}, nil
 		}
 		return TermResult{Text: logText}, nil
 
@@ -3303,7 +3711,34 @@ func (s *Server) Report(w io.Writer, c Caller) {
 // snippet 取一块内容的摘要：优先返回命中词附近的那段，取不到就返回开头。
 //
 // 只读文件，不改任何状态——摘要预览不该被算作"读过"（那样 recall 会把权重也改了）。
+// sentenceEnd 判断一个字符是不是句子终止符，用来把摘要窗口对齐到句首。
+//
+// 只认强终止符与换行：逗号、分号只是句内停顿，在那里切还是半句。
+// 不认 ASCII 的 '.'——它出现在版本号、路径、文件名里的概率
+// 远高于当句号用，按它对齐只会把窗口切在 v0.2.25 中间。
+func sentenceEnd(r rune) bool {
+	switch r {
+	case '\n', '。', '！', '？':
+		return true
+	}
+	return false
+}
+
 func (s *Server) snippet(addr, query string, limit int) string {
+	body, _ := s.snippetWithProvenance(addr, query, limit)
+	return body
+}
+
+// snippetWithProvenance 一次读取同时给出「正文摘要」与「出处一行」。
+//
+// 为什么拆成两个返回值而不是拼成一个字符串：recall 用摘要当**同内容指纹**
+// （foldKey），而同一段内容被不同会话写过多份时，出处字段各不相同。
+// 拼在一起会让三份副本的指纹互不相同，折叠当场失效——席位又被副本吃满。
+// 所以正文归正文、出处归出处，只有展示层把它们摆在一起。
+//
+// 为什么一次读而不是分别读：block 要经 treeList 遍历 + blob 解压，
+// 两次读就是两次查找（解压有 bodyCache 托底，但树查找没有）。
+func (s *Server) snippetWithProvenance(addr, query string, limit int) (string, string) {
 	var block *memory.Block
 	// 索引地址是 project@branch/path；Tree.Find 接受的是仓库内路径。
 	// 以前把整个 ID 直接交给 Find，分支前缀永远匹配不上，
@@ -3328,11 +3763,11 @@ func (s *Server) snippet(addr, query string, limit int) string {
 		}
 	}
 	if block == nil {
-		return ""
+		return "", ""
 	}
 	data, err := s.readBlock(*block)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	text := string(data)
 
@@ -3348,16 +3783,28 @@ func (s *Server) snippet(addr, query string, limit int) string {
 	// 用户问的正是这个：「搜索的时候为啥这一段还在前面」。
 	// read 那边已经改成连续剥（renderNote），这里必须走**同一个**函数——
 	// 两份剥法必然漂移，而漂移只会在真实数据上暴露。
-	_, body, _ := splitFrontmatter(text)
+	fm, body, _ := splitFrontmatter(text)
+	// 出处优先取旁挂的 .meta。正文是裸的，新写入的条目里没有 frontmatter，
+	// 上面那行只会拿到零值；旧数据仍有内层信封，作兜底。
+	if repo, err := s.projects.Get(block.Project); err == nil {
+		if p, ok := s.provFor(repo, block.Branch, block.Path); ok {
+			fm = p
+		}
+	}
+	// 出处跟着正文一起走：剥掉的是「元数据占着第一屏」，不是「元数据不存在」。
+	// 碎片里不知道谁写的、哪天的，读者就不敢用——他只能再翻两层去找原话。
+	prov := provenanceShort(fm)
+
 	text = strings.TrimSpace(body)
 	if text == "" {
-		return ""
+		// 正文空但元数据在（如只有 frontmatter 的文件）：出处仍有价值，交回去。
+		return "", prov
 	}
 
 	// 命中词附近优先：找查询里任意一个词第一次出现的位置，往前退一点。
 	// 中文没有空格，逐词找位置比做窗口切分可靠。
 	best := -1
-	for _, w := range strings.Fields(query) {
+	for _, w := range splitWords(query) {
 		if idx := strings.Index(text, w); idx >= 0 && (best < 0 || idx < best) {
 			best = idx
 		}
@@ -3369,16 +3816,54 @@ func (s *Server) snippet(addr, query string, limit int) string {
 		}
 	}
 
-	start := 0
-	if best > 120 {
-		start = best - 60
+	// best 是**字节**下标（strings.Index 的语义），而下面的窗口按 rune 数。
+	//
+	// 中文一个字三字节，于是这两个坐标系对不上：以前 best 直接减 60
+	// 当作 rune 偏移，实际退回去的只有 20 个字，而更糟的是
+	// text[start:] 按**字节**切——刀落在字中间就切出半个字。
+	// 实测碎片以 `否优化。` 开头，就是上半字被削掉的残留：
+	//
+	//	weft · 3060 · 2026-12-05 · part 96/126
+	//	否优化。
+	//
+	// 用户反馈的「回来的常是半句碎话」有一半出在这里。
+	// 先把字节下标换成 rune 下标，之后全程用 rune 算。
+	bestRune := -1
+	if best >= 0 {
+		bestRune = len([]rune(text[:best]))
 	}
-	r := []rune(text[start:])
+
+	runes := []rune(text)
+	start := 0
+	if bestRune > 120 {
+		start = bestRune - 60
+		// 起点再往前挪到最近的句首。
+		//
+		// 窗口从半个句子里开始，读者得先把前半句补回来才知道这段在说什么——
+		// 反馈里的「回来的常是半句碎话」说的就是这个（另一半是切到半个字，
+		// 已在上面的字节/rune 换算里修掉）。
+		//
+		// 只在 30 字内找，找不到就保持原样：宁可切在句中，
+		// 也不要为了对齐句首把命中词挤出窗口。
+		for i := start; i > 0 && i > start-30; i-- {
+			if sentenceEnd(runes[i-1]) {
+				start = i
+				break
+			}
+		}
+	}
+	// 对齐到换行后，行首缩进会跟着进窗口（“  我想解决…”）。
+	// 那点缩进是排版痕迹，不是内容，切掉。
+	for start < len(runes) && (runes[start] == ' ' || runes[start] == '\t') {
+		start++
+	}
+
+	r := runes[start:]
 	if len(r) > limit {
 		r = r[:limit]
-		return string(r) + "..."
+		return string(r) + "...", prov
 	}
-	return string(r)
+	return string(r), prov
 }
 
 func (s *Server) weightCount(addr string) int {
@@ -3632,70 +4117,152 @@ func (s *Server) execGrepWith(pattern string, scopes []string, c Caller, opts gr
 	return strings.TrimRight(sb.String(), "\n"), true, nil
 }
 
-// execLog 按时间倒序看最近 N 篇的摘要。
-func (s *Server) execLog(n int, scope string, c Caller) (string, error) {
+// turn 是一轮：一个目录下的 q / a / t/… 以及它的时间。
+//
+// 存储上它们是一片片文件（内容寻址、跨轮去重都靠这个），但凡是按时间
+// 看、按时间滑的动词，看到的都该是「一轮」而不是「一片」——一轮最多能有
+// 一百多片思维链，按片排的话「最近 10 条」会全落在同一轮里。
+type turn struct {
+	dir   string       // 轮次目录（空 = 不是轮次，是单篇文件）
+	rep   memory.Block // 代表块：优先 q.md（问句是最好的标签）
+	best  int          // 0 = 代表块是 q.md
+	t     int64        // 这一轮发生的时刻（Unix 秒）
+	dated bool         // 时间来自路径，而不是 commit
+	parts int          // 这一轮有几片
+}
 
+// turnsUnder 把若干块归成轮次，并按时间倒序排好。
+//
+// scope 为 nil 表示不过滤。这是 recall 命中之后「往前/往后滑」和
+// 「拎出一个 session」共用的那一层：它们要的都是「同一批轮次，换个筛法」。
+func (s *Server) turnsUnder(c Caller, keep func(memory.Block) bool) []*turn {
+	type entry struct {
+		b     memory.Block
+		t     int64
+		dated bool
+	}
 	var all []memory.Block
 	for _, tr := range s.treeList() {
 		if !s.allowed(c, tr.Project, tr.Branch, configBitRead) {
 			continue
 		}
 		for _, b := range tr.Blocks {
-			// scope 过滤：log <project>[@<branch>][:<path>] 只看那一棵。
-			//
-			// 早先这个参数被整个忽略，于是 log @main.chat 和
-			// log @main.shared 返回同一批内容——看起来像"分支被无视"，
-			// 实际是这个动词根本没有分支这个概念。
-			if scope != "" && !addrUnderScope(memory.MakeID(b.Project, b.Branch, b.Path), scope) {
+			if !s.roleAllowsPath(c, b.Project, b.Branch, b.Path, configBitRead) {
 				continue
 			}
-			if !s.roleAllowsPath(c, b.Project, b.Branch, b.Path, configBitRead) {
+			// 出处与侧挂不是记忆，不进时间轴。
+			// 不滤的话最近 10 条里 6 条是 `src.md` / `ses.md`——
+			// 它们的时间跟正文一样新，于是稳稳占住「最近」的位置。
+			if provSidecar(b.Path) || strings.HasSuffix(b.Path, ".meta") {
+				continue
+			}
+			if keep != nil && !keep(b) {
 				continue
 			}
 			all = append(all, b)
 		}
 	}
-	// 排序依据：正文里的事件时间优先，commit 时间兜底。
-	//
-	// 为什么不能只看 commit 时间：批量导入会把几千篇历史切片打成
-	// 同一个时间戳，排序随即退化成路径字典序——用户以为看到的是
-	// 「最近」，其实是文件名最大的那批。正文里的 at:/created: 才是
-	// 这条记忆真正代表的那一刻。
-	//
-	// 时间从索引的 docTime 表里取（建索引时已按正文算好），不在
-	// 这里逐篇读盘：log 是高频动词，对 3700 篇逐个解包 frontmatter
-	// 会把一次列举变成一次全库扫描。
-	type entry struct {
-		b memory.Block
-		t int64
-	}
-	entries := make([]entry, len(all))
-	for i, b := range all {
-		t := s.idxNow().DocTime(b.ID())
-		if t == 0 {
-			t = b.Time
+
+	grouped := map[string]*turn{}
+	var order []*turn
+	for _, b := range all {
+		dir := roundDirOf(b.Path)
+		key := memory.MakeID(b.Project, b.Branch, dir)
+		if dir == "" {
+			key = memory.MakeID(b.Project, b.Branch, b.Path)
 		}
-		entries[i] = entry{b: b, t: t}
-	}
-	sort.SliceStable(entries, func(i, j int) bool {
-		if entries[i].t != entries[j].t {
-			return entries[i].t > entries[j].t
+		re, ok := grouped[key]
+		if !ok {
+			re = &turn{dir: dir, rep: b, best: 1}
+			if pathBase(b.Path) == "q.md" {
+				re.best = 0
+			}
+			// 「有日期」的唯一判据：**路径上有日期**。
+			//
+			// 不认索引给的 docTime：对没有 frontmatter 的文件它会拿 commit
+			// 时间兜底，而那个时间不是这条记忆发生的时刻，只是它被搬进来的
+			// 时刻。一次批量迁移会让所有文档都显得「刚刚发生」，稳稳占住
+			// 时间轴第一屏——而它们只是最近被搬过来。
+			if d := dateInPathVirt(b.Path); !d.IsZero() {
+				re.t, re.dated = d.Unix(), true
+			}
+			grouped[key] = re
+			order = append(order, re)
+		} else {
+			re.parts++
+			if base := pathBase(b.Path); base == "q.md" && re.best > 0 {
+				re.rep, re.best = b, 0
+			}
 		}
-		return entries[i].b.Path > entries[j].b.Path
+	}
+	// 轮次的时间取路径上那一刻（日期 + 轮次 id 里的 HHMMSS），精确到秒。
+	// 同一天里有几十轮，只按天排会全塌成一条。
+	for _, re := range order {
+		// 文档型记忆没有轮次目录（dir 为空），时间就在它自己的文件名里。
+		// 只问 dir 的话，同一天几十篇文档全停在当天零点。
+		p := re.dir
+		if p == "" {
+			p = re.rep.Path
+		}
+		if t := roundTime(p); !t.IsZero() {
+			re.t, re.dated = t.Unix(), true
+		}
+	}
+	// 时间未知的排最后：它们不是「最旧」，是「不知道」。
+	sort.SliceStable(order, func(i, j int) bool {
+		if order[i].dated != order[j].dated {
+			return order[i].dated
+		}
+		if order[i].t != order[j].t {
+			return order[i].t > order[j].t
+		}
+		return order[i].rep.Path > order[j].rep.Path
 	})
-	if len(entries) > n {
-		entries = entries[:n]
+	return order
+}
+
+// execLog 按时间倒序看最近 N 轮。
+func (s *Server) execLog(n int, scope string, c Caller) (string, error) {
+	var keep func(memory.Block) bool
+	if scope != "" {
+		// scope 过滤：log <project>[@<branch>][:<path>] 只看那一棵。
+		//
+		// 早先这个参数被整个忽略，于是 log @main.chat 和
+		// log @main.shared 返回同一批内容——看起来像"分支被无视"，
+		// 实际是这个动词根本没有分支这个概念。
+		keep = func(b memory.Block) bool {
+			return addrUnderScope(memory.MakeID(b.Project, b.Branch, b.Path), scope)
+		}
+	}
+	order := s.turnsUnder(c, keep)
+	if len(order) > n {
+		order = order[:n]
 	}
 
 	var sb strings.Builder
-	for i, e := range entries {
-		b := e.b
-		t := time.Unix(e.t, 0).Format("2006-01-02 15:04:05")
+	for i, re := range order {
+		b := re.rep
+		t := "(no date)"
+		if re.t != 0 {
+			at := time.Unix(re.t, 0)
+			t = at.Format("2006-01-02 15:04:05")
+			// 路径上没有时分秒时只报日期。
+			//
+			// `2026-12-07 00:00:00` 精确得像真的，但那个零点不是记录时间，
+			// 是「不知道几点」被格式化出来的。时间轴上一个假精确值会让人
+			// 真去比对先后顺序，而那个顺序是零。
+			if at.Format("15:04:05") == "00:00:00" {
+				t = at.Format("2006-01-02")
+			}
+		}
 		virt := s.virtualPath(c, b.Project, b.Branch, b.Path)
+		if re.dir != "" {
+			virt = s.virtualPath(c, b.Project, b.Branch, re.dir)
+		}
 		if virt == "" {
 			continue
 		}
-		sb.WriteString(fmt.Sprintf("[%d] %s (%s, %d bytes)\n", i+1, virt, t, b.Size))
+		sb.WriteString(fmt.Sprintf("[%d] %s (%s)\n", i+1, virt, t))
 		if snip := s.snippet(b.Addr(), "", 160); snip != "" {
 			for _, line := range strings.Split(snip, "\n") {
 				sb.WriteString("    " + line + "\n")
@@ -3719,7 +4286,22 @@ func (s *Server) execLs(rest string, c Caller) (string, bool, error) {
 	// "no matching entries"——而文件明明在那里。这与 grep/recall
 	// 的 --scope 处理对齐：先拆 scope，剩下的是日期。
 	if bad, ok := unknownFlag(rest); ok {
-		return "", false, invalidf(nil, "ls: unknown flag %q (supported: --scope)", bad)
+		return "", false, invalidf(nil, "ls: unknown flag %q (supported: --scope, --since, --until)", bad)
+	}
+	// 日期区间：`ls --since 2026-11-20 --until 2026-11-25`。
+	//
+	// 单日（`ls 2026-11-25`）只回答「那天」，而人问的是「这阵子」——
+	// 那是最常见的时间问法，不该逼人换一个动词。
+	var since, until string
+	if rv, ok := takeFlagValue(rest, "--since"); ok {
+		since, rest = rv.val, rv.rest
+	}
+	if rv, ok := takeFlagValue(rest, "--until"); ok {
+		until, rest = rv.val, rv.rest
+	}
+	lo, hi, derr := parseDayRange(since, until)
+	if derr != nil {
+		return "", false, invalidf(nil, "ls: %v", derr)
 	}
 	day, scopes := splitScopes(rest)
 	if i := strings.Index(day, " "); i >= 0 {
@@ -3727,6 +4309,31 @@ func (s *Server) execLs(rest string, c Caller) (string, bool, error) {
 		return "", false, invalidf(nil, "ls: expected one date, got %q", day)
 	}
 	scopeMatch := func(addr string) bool { return matchAnyScope(addr, scopes) }
+	// 不带日期 = 最近一天，不是「全库」。
+	//
+	// 早先 day 为空时不过滤，于是 `ls` 把整个库倒出来再截到 50 条，
+	// 末尾写「Narrow the query」。那是一句废话：调用方已经用了最宽的
+	// 查询形式，能做的只有猜一个日期。而它想问的其实是「最近有什么」。
+	if day == "" && lo.IsZero() && hi.IsZero() {
+		// 取不到日期就保持不过滤。
+		//
+		// 路径里本来就没有日期目录的库（临时笔记、手工放进去的文件）
+		// 是真实存在的；在那里回「没有」等于 ls 对自己看得见的东西
+		// 说看不见。没有「最近一天」时，列全部才是诚实。
+		if d := s.latestDayWith(c, scopeMatch); d != "" {
+			day = d
+		}
+	}
+
+	// 出处与侧挂不参与列举：它们不是记忆，只是「谁写的」。
+	// 不滤的后果是每一轮多两行（src.md / ses.md），一轮本来就 5~25 个文件，
+	// 多出来的那两行把真正的内容挤到屏幕外，而看的人还以为它们是记忆。
+	noise := func(path string) bool {
+		if provSidecar(path) || strings.HasSuffix(path, ".meta") {
+			return true
+		}
+		return false
+	}
 
 	var matches []memory.Block
 	for _, tr := range s.treeList() {
@@ -3739,12 +4346,21 @@ func (s *Server) execLs(rest string, c Caller) (string, bool, error) {
 			if !s.roleAllowsPath(c, b.Project, b.Branch, b.Path, configBitRead) {
 				continue
 			}
+			if noise(b.Path) {
+				continue
+			}
 			virt := s.virtualPath(c, b.Project, b.Branch, b.Path)
 			if virt == "" {
 				continue
 			}
 			if day != "" && !strings.Contains(virt, day) {
 				continue
+			}
+			if !lo.IsZero() || !hi.IsZero() {
+				d := dateInPathVirt(virt)
+				if d.IsZero() || (!lo.IsZero() && d.Before(lo)) || (!hi.IsZero() && d.After(hi)) {
+					continue
+				}
 			}
 			if !scopeMatch(memory.MakeID(b.Project, b.Branch, b.Path)) {
 				continue
@@ -3760,29 +4376,145 @@ func (s *Server) execLs(rest string, c Caller) (string, bool, error) {
 			s.virtualPath(c, matches[j].Project, matches[j].Branch, matches[j].Path)
 	})
 
-	// 输出上限。
+	// 一轮一件。
 	//
-	// 为什么必须有：`ls 2026-11-03` 在真实库上会匹配几千篇切片，
-	// 全量倾倒 26 万字符直接打爆上下文窗口——而且它的每一行只值 60 字节，
-	// 却按完整通道计费。给个稳定上限，超出部分只报数字，让人换更窄的查询。
-	total := len(matches)
-	show := matches
+	// 早先是每个文件一行，于是 `ls 2026-11-25` 的一天吐 500+ 行，
+	// 而看的人要的是「那天聊了些什么」——一轮 5~25 个文件，列文件
+	// 就是把 20 行换成 1 个问题的信息量，还占掉 20 倍的窗口。
+	//
+	// 现在一行一轮：问句当标签，后面跟着这一轮里有什么。
+	// 非轮次的（文档、随笔）保持一行一个文件。
+	type lsLine struct {
+		key   string // 排序键
+		label string // 轮次地址或文件地址
+		first string // 问句首行
+		parts []string
+		size  int64
+	}
+	byRound := map[string]*lsLine{}
+	var lines []*lsLine
+
+	// readBody 取正文首行当标签。取不到就不给标签——绝不让「标签」这一步
+	// 把 ls 变成会失败的动词：列目录失败与记忆缺失是两回事。
+	readFirst := s.firstLineOf
+
+	// 参数指向某一轮内部时列部件，不折叠。
+	//
+	// 折叠的意义是「一轮 5~25 个文件换成 1 行」——但那是回答「那天聊了
+	// 些什么」。当调用方已经把地址写到轮次目录（`ls <轮次目录>`），甚至
+	// 更窄（`ls <轮次目录>/t`），它问的就是「这一轮里有什么」。这时再折
+	// 成一行是信息损失：实测 `ls <轮次目录>/t` 只回一行
+	//
+	//	…/105153.744872-98-3060 518782 bytes
+	//
+	// ——一个字节数，看不出这轮有 124 片思维链、也看不出哪片是哪片。
+	// 而路径本身就是地址：片数的唯一用处是让人决定「要不要读整轮」，
+	// 那就得把片列出来。
+	//
+	// 判据看参数而不看匹配结果：`ls 2026-12-05` 那天只有一轮时，列出的
+	// 仍是「那天的轮次」而不是它的部件——「一行一轮」这句承诺不该随
+	// 那天有几轮而变。
+	expandParts := day != "" && (isRoundDirName(pathBase(day)) || roundDirOf(day) != "")
+
+	for _, b := range matches {
+		virt := s.virtualPath(c, b.Project, b.Branch, b.Path)
+		if virt == "" {
+			continue
+		}
+		dir := roundDirOf(b.Path)
+		if expandParts {
+			// 标签用相对轮次目录的短地址：整轮前缀对每一行都相同，
+			// 重复 124 遍只把真正想看的部分挤出屏。
+			rel := b.Path
+			if dir != "" {
+				rel = strings.TrimPrefix(b.Path, dir+"/")
+			}
+			lines = append(lines, &lsLine{key: virt, label: rel, first: readFirst(b), size: b.Size})
+			continue
+		}
+		if dir == "" {
+			lines = append(lines, &lsLine{key: virt, label: virt, size: b.Size})
+			continue
+		}
+		line, ok := byRound[b.Project+"@"+b.Branch+"|"+dir]
+		if !ok {
+			// 标签就是这一轮的目录地址：read 它就能拿到整轮。
+			line = &lsLine{key: s.virtualPath(c, b.Project, b.Branch, dir)}
+			line.label = line.key
+			byRound[b.Project+"@"+b.Branch+"|"+dir] = line
+			lines = append(lines, line)
+		}
+		base := pathBase(b.Path)
+		switch base {
+		case "q.md":
+			line.first = readFirst(b)
+		case "a.md":
+			line.parts = append(line.parts, "a")
+			// 没有问句时用答句当标签。
+			//
+			// 为什么必须退这一步：会话中途开始的轮次（插件在压缩后
+			// 续写、或用户直接说下一句）只有 a.md，没有 q.md。而 ls 此前
+			// 只在 q.md 上取摘要，于是这些轮次显示成
+			//
+			//	BlackEggAI/weft/record/2026-12-05/067/111249.263516-433-3060   332 bytes
+			//
+			// ——一行一个字节数，读的人拿不到任何信息，只能挨个 read
+			// 才知道那轮说了什么。而 ls 存在的全部理由就是「先扫一眼，
+			// 挑一轮再读」。答句是这一轮最有信息量的那部分，用它当标签
+			// 比字节数有用得多。
+			//
+			// 顺序保持：q.md 若有，它才是「这轮在聊什么」的准确标签
+			// （答句往往以「好」「是的」开头，脱离问题读不出主题）。
+			if line.first == "" {
+				line.first = readFirst(b)
+			}
+		default:
+			if strings.HasPrefix(b.Path, dir+"/t/") {
+				line.parts = append(line.parts, "t")
+			}
+		}
+		line.size += b.Size
+	}
+	total := len(lines)
+	show := lines
 	if total > lsMaxEntries {
-		show = matches[:lsMaxEntries]
+		show = lines[:lsMaxEntries]
 	}
 
 	var sb strings.Builder
-	for _, b := range show {
-		virt := c.Mount.ToVirtual(b.Project, b.Branch, b.Path)
-		if virt == "" {
-			virt = b.Path
+	for _, l := range show {
+		if l.first != "" {
+			n := 0
+			for _, p := range l.parts {
+				if p == "t" {
+					n++
+				}
+			}
+			tag := ""
+			if hasPart(l.parts, "a") {
+				tag += " 答"
+			}
+			if n > 0 {
+				tag += fmt.Sprintf(" 思维链%d", n)
+			}
+			sb.WriteString(fmt.Sprintf("%s%s\n    %s\n", l.label, tag, l.first))
+			continue
 		}
-		sb.WriteString(fmt.Sprintf("%-50s %6d bytes\n", virt, b.Size))
+		sb.WriteString(fmt.Sprintf("%-50s %6d bytes\n", l.label, l.size))
 	}
 	if total > lsMaxEntries {
 		fmt.Fprintf(&sb, "... and %d more entries (total %d). Narrow the query.", total-lsMaxEntries, total)
 	}
 	return strings.TrimRight(sb.String(), "\n"), true, nil
+}
+
+func hasPart(ps []string, want string) bool {
+	for _, p := range ps {
+		if p == want {
+			return true
+		}
+	}
+	return false
 }
 
 // ── 逻辑时钟（进程内 atomic）──────────────────────────────────
@@ -3887,7 +4619,7 @@ func (s *Server) requireBranchWideForPush(rest string, c Caller) error {
 func (s *Server) requireBranchWide(rest string, c Caller) error {
 	// 先剥离通用旗标，避免把 --snapshot / --force / --json 当成项目地址
 	rest = stripFlags(rest, "--snapshot", "--force", "-f", "--force-snapshot", "--json")
-	fields := strings.Fields(rest)
+	fields := splitWords(rest)
 	if len(fields) == 0 {
 		return nil
 	}

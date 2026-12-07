@@ -115,16 +115,20 @@ func TestTermcpPutWithTreeAndSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read 回写切片失败: %v", err)
 	}
-	// --session 进 front-matter 当溯源，**不进判重指纹**。
+	// --session 进同名 .meta 当溯源，**不进正文、不进判重指纹**。
 	//
-	// 2026-11-23 曾把两件事一起砍：session 不参与判重是对的
-	// （Pi 的压缩分叉会把同一段对话按会话数重写 N 遍，实测
-	// 28 个会话、80,290 轮里 91.9% 是重复），但同时不落盘就
-	// 让「同一分支上这几条来自哪个会话」再也回答不了。
-	//
-	// 现在拆开：溯源字段写回，判重键一个字不动。
-	if !strings.Contains(read.Text, "session: real-session-uuid") {
-		t.Fatalf("落盘内容应带 session 溯源行: %s", read.Text)
+	// 正文必须裸：带元数据就会让同一段内容算出不同的 blob 哈希，
+	// git 的内容寻址当场失效——这是 2026-12-06 实测 66.6 MB
+	// 重复存储的直接原因。
+	if strings.Contains(read.Text, "session:") {
+		t.Fatalf("落盘正文必须是裸的: %s", read.Text)
+	}
+	meta, err := srv.execTermVars("read "+strings.TrimSuffix(slice, ".md")+".meta --raw", nil, nil, v, c)
+	if err != nil {
+		t.Fatalf("读取出处失败: %v", err)
+	}
+	if !strings.Contains(meta.Text, "real-session-uuid") {
+		t.Fatalf("出处旁挂应带 session: %s", meta.Text)
 	}
 	if !strings.Contains(read.Text, "双位置参数的正文; 含分号 && 逻辑符") {
 		t.Fatalf("正文应逐字保留: %s", read.Text)

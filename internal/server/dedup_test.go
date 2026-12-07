@@ -109,7 +109,29 @@ mode  = "rwx------"
 	if err != nil {
 		t.Fatalf("重启后写入失败: %v", err)
 	}
-	if first != second {
-		t.Fatalf("重启后判重失效：%q vs %q", first, second)
+	// 新契约：判重表**不跨重启**，这里本来就不该要求同一个地址。
+	//
+	// 那为什么不是退步：防重复存储的不再是那张表，而是裸正文 + git 的
+	// 内容寻址。重启后表空了，同一段内容会多出一个**路径**，但正文
+	// 算出同一个 sha1，git 只存一份 blob——多出来的只有一个 tree 条目。
+	//
+	// 所以这里钉的是真正重要的那件事：两条地址读出来的正文逐字节相同。
+	// 相同就意味着同一个 blob（git 的 blob 名就是内容哈希）。若哪天有人
+	// 又把元数据塞回正文，这个断言会立刻红——那正是要防的。
+	addrOf := func(s string) string {
+		s = strings.TrimPrefix(strings.TrimSpace(s), "ok ")
+		return strings.Fields(s)[0]
+	}
+	a1, a2 := addrOf(first), addrOf(second)
+	r1, err := srv2.ExecLine(context.Background(), "read "+a1+" --raw")
+	if err != nil {
+		t.Fatalf("读第一条失败: %v", err)
+	}
+	r2, err := srv2.ExecLine(context.Background(), "read "+a2+" --raw")
+	if err != nil {
+		t.Fatalf("读第二条失败: %v", err)
+	}
+	if strings.TrimSpace(r1) != strings.TrimSpace(r2) {
+		t.Fatalf("重启后同一段内容落盘不一致（正文被元数据污染了？）：%q vs %q", r1, r2)
 	}
 }

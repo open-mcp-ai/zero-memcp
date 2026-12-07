@@ -3,9 +3,12 @@ package server
 import (
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -84,7 +87,9 @@ func (s *Server) tryLoadIndexSnapshot(defaultBranch string) bool {
 	}
 	if hdr.IndexScope == "" {
 		// 老快照：范围信息缺失。只在当前也无限定范围时沿用。
-		if fp := s.indexScopeFingerprint(); fp != "inc=;exc=" && fp != "all" {
+		// 判「当前也没限定范围」：去掉分类版本前缀后比较，
+		// 因为老快照里连这个前缀都没有。
+		if fp := s.indexScopeFingerprint(); strings.TrimPrefix(fp, "cls="+classifyVersion+";") != "inc=;exc=" && fp != "all" {
 			startupStage("reload: legacy snapshot has no index scope, but this instance is limited to %q; discarding snapshot", fp)
 			return false
 		}
@@ -182,6 +187,18 @@ func (s *Server) tryLoadIndexSnapshot(defaultBranch string) bool {
 	// 差量用 repo.Diff：纯哈希比较，不读任何 blob。
 	// 改动的那几个 path 走 refreshPath（O(路径深度)）。
 	patched := 0
+	// rescanned 记录「有分支因为差量算不出来被整条重扫」。
+	//
+	// 这件事必须单独记：重扫换掉的是**树**，而索引里还是旧树的那批文档。
+	// 两者从这一刻起就不一致了，而下面的自愈原本只在「计数漂移」或
+	// 「新增分支」时触发——差量失败这两条都不满足，于是索引原地不动。
+	//
+	// 线上症状（2026-12-07 实测）：recall 返回的地址在库里根本不存在，
+	// 读它得到 not found。根因是迁移脚本重写了历史又 gc，旧提交没了，
+	// Diff 报 "object ... is neither loose nor in any pack"；树重扫成
+	// 15,795 条，索引却留着 11,793 条旧快照的文档。搜得到、读不到——
+	// 这比搜不到更贵，因为调用方会以为自己记错了。
+	rescanned := 0
 	for key, curSHA := range current {
 		prevSHA, had := hdr.Heads[key]
 		if !had || prevSHA == curSHA {
@@ -207,6 +224,7 @@ func (s *Server) tryLoadIndexSnapshot(defaultBranch string) bool {
 						break
 					}
 				}
+				rescanned++
 			}
 			continue
 		}
@@ -242,22 +260,49 @@ func (s *Server) tryLoadIndexSnapshot(defaultBranch string) bool {
 		startupStage("reload: applied %d changed path(s) from diff", patched)
 	}
 
-	// 计数漂移或新增分支时，与树逐条对齐。新增分支只有 tree
-	// 被补扫，快照的倒排表里没有它的文档，必须走一次补全。
-	if drift || addedBranches {
-		removed, added, orphans := s.healIndexAgainstTrees(idx, trees)
-		startupStage("reload: healed index against trees (removed %d, added %d); %d docs now",
-			removed, added, idx.Docs())
-		for _, addr := range orphans {
-			startupStage("reload:   dropped orphan card: %s", addr)
-		}
-		if removed > orphanAlarmThreshold {
-			// 超过阈值就不再当日常删除看待：一整条分支消失、或者对象丢失，
-			// 都长这个样子，而它只会在日志里出现这一次。
-			startupStage("reload: WARNING %d orphan card(s) dropped this run — "+
-				"too many for routine deletes; verify the Git repo before trusting search results",
-				removed)
-		}
+	// 最硬的一条不变量：索引的文档集合必须等于树里可索引块的集合。
+	//
+	// 前面几种成因（计数漂移、新增分支、差量失败重扫）都是「解释某一种
+	// 不一致怎么来的」；这一条不看原因，只看结果，不一致就对齐。
+	// 而「树换了索引没换」还能从别的口子进来（快照保存时正赶上重扫、
+	// 分支被外部重写、进程被杀在 publishTrees 之前），所以不变量必须兜底。
+	//
+	// 判据是「逐条集合」，不是「计数」——所以这一条**不看条件，无条件对齐**。
+	//
+	// 踩过的坑（2026-12-07 线上实测）：计数相等 ≠ 对齐。那台库里同时有
+	//
+	//	索引有、树没有   BlackEggAI/weft@zero:weft/2026-12-07/037/061442.836743-1-laptop.md
+	//	树有、索引没有   BlackEggAI/weft@main:weft/2026-12-07/038/062203.865780-2-laptop.md
+	//
+	// 一进一出正好抵消，liveDocs == idx.Docs()，于是原来的计数判据一次都没触发：
+	// 前者被 recall 排在第一名、read 报 not found（幽灵，调用方以为自己记错了）；
+	// 后者 read 读得到、recall 永远搜不到（真数据不可检索，这个更贵）。
+	//
+	// 两条症状都只在「恰好抵消」时出现，所以这个坑会静默积累——
+	// 判据一旦是计数，它就只能发现不平衡，发现不了不一致。
+	//
+	// 无条件跑也不亏：这条路只遍历内存里的 Blocks，不读盘。
+	liveDocs := 0
+	for _, t := range trees {
+		liveDocs += len(t.Indexable())
+	}
+	if rescanned > 0 {
+		startupStage("reload: %d branch(es) rescanned without a diff; aligning index to the new trees", rescanned)
+	}
+	removed, added, orphans := s.healIndexAgainstTrees(idx, trees)
+	if removed > 0 || added > 0 {
+		startupStage("reload: healed index against trees (removed %d, added %d); %d docs now (trees have %d indexable blocks)",
+			removed, added, idx.Docs(), liveDocs)
+	}
+	for _, addr := range orphans {
+		startupStage("reload:   dropped orphan card: %s", addr)
+	}
+	if removed > orphanAlarmThreshold {
+		// 超过阈值就不再当日常删除看待：一整条分支消失、或者对象丢失，
+		// 都长这个样子，而它只会在日志里出现这一次。
+		startupStage("reload: WARNING %d orphan card(s) dropped this run — "+
+			"too many for routine deletes; verify the Git repo before trusting search results",
+			removed)
 	}
 
 	// SKILL.md 的策略必须从磁盘重新解析：它决定「谁能看见什么」，
@@ -272,9 +317,28 @@ func (s *Server) tryLoadIndexSnapshot(defaultBranch string) bool {
 		}
 	}
 
-	s.seedDedup(trees)
-
 	s.publishTrees(trees, idx)
+
+	// 快照与内存完全一致时先把指纹记下。
+	//
+	// 不记的后果：每次启动后第一次维护（60 秒后）会把磁盘上那份
+	// 一模一样的 205 MB 原样再写一遍——正是这次要修的空转。
+	//
+	// 只有「没补差量、没漂移、没新增分支」才记：那三种情况下
+	// 内存已经与文件不同，文件该被重写一次。
+	if patched == 0 && !drift && !addedBranches && removed == 0 && added == 0 {
+		snaps := make([]index.TreeSnapshot, 0, len(trees))
+		for _, t := range trees {
+			snaps = append(snaps, index.TreeSnapshot{
+				Project: t.Project, Branch: t.Branch,
+				Blocks: make([]index.BlockSnapshot, len(t.Blocks)),
+			})
+		}
+		fp := fingerprintOf(&index.SnapshotHeader{
+			Heads: current, Docs: idx.Docs(), Terms: idx.Terms(),
+		}, snaps)
+		s.lastSnapFP.Store(&fp)
+	}
 
 	startupStage("reload: index from snapshot: %d docs, %d terms in %.1fs",
 		idx.Docs(), idx.Terms(), time.Since(t0).Seconds())
@@ -301,6 +365,69 @@ func indexSubsetOf(idx *index.Index, live map[string]bool) bool {
 // 不放在每次写入上——快照是「启动加速」，不是「持久化」，
 // 丢一次最多是下次启动慢，不会丢数据（Git 才是真相源）。
 func (s *Server) saveIndexSnapshot() error {
+	return s.saveIndexSnapshotForced(false)
+}
+
+// snapshotFingerprint 是「这份快照代表什么内容」的判据。
+//
+// 为什么需要它：早先 indexSnapshotDue 只看时间，索引一动不动
+// 也每 13.7 分钟把 205 MB 重写一遍（实测 24h 33 次 = 6.6 GB 写盘，
+// 同时留下一个清不掉的 .tmp）。快照是启动加速，不是持久化，
+// 内容没变就没有重写的理由。
+//
+// 取 docs/terms 加每棵树的 head 与块数：head 一动块必然动，
+// 而块数能拓到「同一 commit 下增删文件」这种 head 不变的改动。
+// 不逐块比 Hash——那要把整份树快照比一遍，代价和写一次差不多。
+type snapshotFingerprint struct {
+	docs  int
+	terms int
+	sum   uint64
+}
+
+func fingerprintOf(hdr *index.SnapshotHeader, treeSnaps []index.TreeSnapshot) snapshotFingerprint {
+	// 先把所有行拼出来再排序，而不是边遍历边哈希。
+	//
+	// treeList 与 map 遍历都不保证顺序，按顺序哈希会让同一份内容
+	// 算出两个指纹，等于没有指纹——而代价是每 13.7 分钟白写 205 MB。
+	// （测试 TestSnapshotFingerprintOrderIndependent 钉住这条。）
+	lines := make([]string, 0, len(hdr.Heads)+len(treeSnaps))
+	for k, v := range hdr.Heads {
+		lines = append(lines, "h\x00"+k+"\x00"+v)
+	}
+	for _, ts := range treeSnaps {
+		// 记的是**可索引**块数，不是总块数。
+		//
+		// 差在哪：总块数只随「文件增删」变，可索引块数还随「分类规则」变。
+		// 而分类规则是代码，代码会变——让 meta.index 分支的块 Hidden=true
+		// 之后，总块数一个没少，指纹一模一样，于是启动直接报
+		// "index snapshot unchanged, skipped"：新规则一行都没生效，
+		// 旧快照里那批索引清单继续留在检索结果里。
+		//
+		// 这种事没有任何报错，只表现为「改了代码但行为没变」——
+		// 而人会先怀疑自己改错了地方，再怀疑没编译，最后才想到快照。
+		// 把它编进指纹，改规则就等于改指纹，快照自己会作废。
+		idxable := 0
+		for _, b := range ts.Blocks {
+			if !b.Hidden {
+				idxable++
+			}
+		}
+		lines = append(lines, fmt.Sprintf("t\x00%s\x00%s\x00%d\x00%d",
+			ts.Project, ts.Branch, len(ts.Blocks), idxable))
+	}
+	sort.Strings(lines)
+
+	h := fnv.New64a()
+	for _, l := range lines {
+		io.WriteString(h, l)
+		io.WriteString(h, "\n")
+	}
+	return snapshotFingerprint{docs: hdr.Docs, terms: hdr.Terms, sum: h.Sum64()}
+}
+
+// saveIndexSnapshotForced 落一份快照。force=true 时跳过指纹比对，
+// 用于退出路径——正常发版是「先停旧进程再起新的」，那一次必须写。
+func (s *Server) saveIndexSnapshotForced(force bool) error {
 	// 索引关闭时没有快照可存。这里漏掉守卫的后果是每 30 秒写一个
 	// 数十 MB 的文件（实测 61 MB / 次），在一张 SD 卡上等于持续磨损。
 	if !s.indexEnabled {
@@ -361,9 +488,7 @@ func (s *Server) saveIndexSnapshot() error {
 	}
 
 	// 树快照：把每个 Block 的判定结果存下来，下次启动就不必再扫一遍。
-	if err := index.SaveTrees(dir, treeSnaps); err != nil {
-		return err
-	}
+	// （写盘挪到指纹比对之后：内容没变时连它一起省。）
 
 	// Docs/Terms 必须取自 snap 自己，不能取自活的 *Index。
 	//
@@ -377,6 +502,25 @@ func (s *Server) saveIndexSnapshot() error {
 		TreeFile:   "index-trees.gob",
 		IndexScope: s.indexScopeFingerprint(),
 	}
+
+	// 内容没变就不重写。快照是启动加速，不是持久化：
+	// 重写一份一模一样的 205 MB 只是磨损磁盘。
+	//
+	// 退出路径传 force=true，因为发版靠的正是那一次。
+	fp := fingerprintOf(hdr, treeSnaps)
+	if !force {
+		if last := s.lastSnapFP.Load(); last != nil && *last == fp {
+			// 出声是故意的：不打这一行就无法区分「快照没变所以跳过」
+			// 和「维护环卡住了根本没走到」。两者在磁盘上长得一模一样，
+			// 而排查它们的方向完全相反。频率由调用方控制（≤ 1 条/10 分钟）。
+			s.logf("index snapshot unchanged (%d docs, %d terms), skipped", fp.docs, fp.terms)
+			return nil
+		}
+	}
+
+	if err := index.SaveTrees(dir, treeSnaps); err != nil {
+		return err
+	}
 	// 先写倒排表（紧凑格式），再写头部——头部的存在等于「这份快照可用」。
 	// 顺序反了的话，进程在两步之间被杀会留下「头部说有、数据却没有」。
 	// 锁外写盘：用的是刚才复制出来的 snap，不碰 *Index。
@@ -386,6 +530,7 @@ func (s *Server) saveIndexSnapshot() error {
 	if err := index.SaveSnapshot(dir, hdr, nil); err != nil {
 		return err
 	}
+	s.lastSnapFP.Store(&fp)
 	if st, err := os.Stat(index.SnapshotPath(dir)); err == nil {
 		s.logf("index snapshot saved: %d docs, %d terms, %.1f MB",
 			hdr.Docs, hdr.Terms, float64(st.Size())/(1<<20))
@@ -421,11 +566,20 @@ func (s *Server) restoreTreesFromSnapshot(defaultBranch string) ([]*memory.Tree,
 		}
 		set := map[string]bool{}
 		for _, br := range repo.Branches() {
+			// 索引自己的分支不是记忆。这一条与 loadGitTrees 里同一处判据
+			// 必须成对：这里是快照恢复路径，那条是全量扫描路径，
+			// 谁漏了都会让 meta.index 混进检索结果（症状见 gittree.go）。
+			if br == indexTreeBranch {
+				continue
+			}
 			set[br] = true
 		}
 		// 尚未提交的工作层分支也是真实数据，不能只因为它还没有
 		// refs/heads 就漏掉。
 		for _, br := range repo.PendingRefs() {
+			if br == indexTreeBranch {
+				continue
+			}
 			set[br] = true
 		}
 		existingBranches[p] = set

@@ -42,7 +42,7 @@ func TestSemanticDeltaSkipsReadsWhenHashUnchanged(t *testing.T) {
 	ix := vecindex.New(8)
 	prints := map[string]string{}
 	for _, b := range srv.allIndexableBlocks() {
-		if !isSemanticContent(b.Path) {
+		if !isSemanticBlock(b) {
 			continue
 		}
 		id := b.ID()

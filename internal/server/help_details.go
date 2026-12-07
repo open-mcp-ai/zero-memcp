@@ -182,7 +182,7 @@ Example:
 `
 
 const detail_recall = `
-recall <text> [--scope <tree>] [--before <date>] [--after <date>] [--older-than <2h|3d>]
+recall <text> [--scope <tree>] [--role q,a,t] [--before <date>] [--after <date>] [--older-than <2h|3d>]
 
 Semantic search. Returns addresses, scores, and excerpts of about 240 characters around matching lines.
 
@@ -190,8 +190,28 @@ Why return excerpts instead of bare addresses: "addr (score)" does not show what
 so each entry must be read individually; after reading three or four entries, users switch to grep.
 not because they do not want memory tools, but because each answer requires several extra round trips. Excerpts reduce N reads to zero.
 
-Where to search is a separate axis from what to search for. --scope narrows to a tree;
---before / --after / --older-than narrow to a time window. They compose.
+Three axes narrow a search, and they compose:
+  --scope <tree>          which tree
+  --role q,a,t            which layer of a turn: q = the question, a = the answer,
+                          t = the reasoning. One value or a comma list.
+                          Entries that are not part of a turn (docs, notes) are
+                          excluded when --role is set: they have no question or answer,
+                          and calling them one would be a lie.
+  --before / --after / --older-than    which stretch of time
+
+Addresses are per piece, and a turn lives in a directory holding all its pieces
+(q.md / a.md / t/000.md ...). Reading the directory gives the whole turn at once:
+the question, the answer, every reasoning piece, and the provenance line.
+
+Example: read 记忆体@main:record/2026-11-25/062/102445.583660-1-laptop
+
+Three display rules keep excerpts from crowding out each other:
+  ↳ same content xN                 the same text was written on several dates; the body is
+                                    shown once and the other addresses are listed (nothing dropped)
+  [low score - no excerpt]          this hit scores below 80% of the top hit; the address and score
+                                    are still given, read it if you need the body
+  [related skipped: X(stop word)]   that query word is not a concept (stop word, or a fragment
+                                    cut out of a longer word); no neighbours were looked up
 
 --older-than 2h is the usual answer to "stop surfacing what we just talked about":
 that text is already in your context, so finding it again is pure noise.
@@ -200,7 +220,9 @@ the server merely cannot date.
 
 Example: recall why the port is 1729
     recall 海马体 --older-than 3d
-    recall 索引 --before 2026-11-20 --scope BlackEggAI/weft@main.record:record
+    recall 索引 --before 2026-11-20 --scope BlackEggAI/weft@main:record
+    recall 轮次 布局 --role a --after 2026-11-25 --before 2026-12-01
+    recall 记忆体 --role t              only how it was reasoned, not the conclusions
 `
 
 const detail_read = `
@@ -208,21 +230,47 @@ read <addr> [<addr> ...]
 
 Read full entries. Multiple entries can be read at once to reduce round trips.
 
-An address is the relative path returned by recall / log / ls, e.g. 2026-10-28/023000-laptop-a1b2c3d4.md.
+A turn stores its pieces as separate files in one directory:
+
+    record/2026-11-25/062/102445.583660-1-laptop/
+        q.md        the question
+        a.md        the answer
+        t/000.md    reasoning, piece 1
+        src.md      who wrote it
+        ses.md      which session
+
+Reading the directory gives the whole turn. Reading one piece gives only that piece,
+which is the right thing when you already know which part you want.
+
+--around N lists the neighbouring turns instead: N before and N after the one you
+name, oldest first, with the anchor marked >. Each line is one turn (address,
+time, first line of the question), not its body — a window is "show me this
+stretch", so reading the bodies of a dozen turns is a separate decision. The
+anchor may be a piece address (what recall returns) or the turn directory.
+
+Sliding exists because the next question after finding one memory is almost always
+"and then?" or "how did we get here", and the turn id is a timestamp — you cannot
+guess the neighbouring address.
+
+An address is what recall / log / ls return, e.g.
+BlackEggAI/weft@main:record/2026-11-25/062/102445.583660-1-laptop
 
 Directories with recall: off cannot be read; if the declaration says "do not surface this," read must not return the full text,
 or the declaration is meaningless.
 
-Example: read 2026-10-28/023000-laptop-a1b2c3d4.md
+Example: read BlackEggAI/weft@main:record/2026-11-25/062/102445.583660-1-laptop
+         read <that turn>/t/000.md      just the first reasoning piece
 
 Output shape:
   default      body first, then one provenance line: -- source=weft · endpoint=laptop · created=...
-  --raw        the whole file byte-for-byte, frontmatter included (for round trips and diffing)
+  --raw        the whole file byte-for-byte (for round trips and diffing)
+               --raw / --bare need a single file: a directory has no one body to give
   --bare       body only, no provenance line and no ==== addr ==== separators
 
-Why the body comes first: entries are stored with a YAML frontmatter block (source / endpoint / created)
-that measures ~95 characters, while tool-result summaries only show the first ~120 characters.
-Frontmatter first meant the summary window held nothing but metadata. Provenance is not dropped, only moved to the end.
+Bodies are stored bare — not one byte of provenance inside them. That is what makes
+git's content addressing work: the same text written twice is the same blob, so
+repeating it costs nothing. Provenance lives beside the body (src.md / ses.md in the
+turn's directory), which is why it can be moved to the end of the output without loss.
 `
 
 const detail_grep = `
@@ -249,25 +297,58 @@ Example: grep 1729
 `
 
 const detail_log = `
-log [N]
+log [N] [--scope <tree>]
 
-Show dates, topics, and excerpts for the most recent N entries in reverse chronological order. Defaults to 5.
+Show dates, topics, and excerpts for the most recent N turns in reverse chronological order. Defaults to 5.
+
+One line per **turn**, not per piece. A turn is one question, one answer and N
+reasoning slices sharing a directory; listing the slices would fill "the last 10"
+with a single turn. The label is the question.
+
+Time comes from the path (the date directory and the HHMMSS in the turn id), not
+from the commit. A bulk import stamps every historical slice with the same commit
+time — sorting by that puts whatever was migrated last at the top of the timeline,
+which is the one thing "what happened recently" must never show. Entries with no
+date in their path are listed last, marked (no date): they are not old, they are
+unknown.
 
 Use this for "what have I been doing lately?" or "where did I leave off?" instead of listing directories.
 
-Example: log
+--session <id> pulls one whole conversation out, oldest first. A session is a
+continuous stretch of turns; its id is not in the path (a turn's directory is
+named by time), so this reads the provenance sidecar of each turn. That is one
+read per turn, not one per piece — a few thousand turns is a one-off cost, while
+per-piece would be a hundred thousand reads for one verb.
+
+Output is chronological because a conversation is read from the start: newest-first
+would cut off the beginning, and the beginning is where "why were we talking about
+this" lives. --all lifts the default cap of 50 turns.
+
+Example:
     log 20
+    log 10 --scope BlackEggAI/weft@main:record
+    log --session 8f2a1c04-1111-2222-3333-444455556666
 `
 
 const detail_ls = `
-ls [date] [--scope <tree>]
+ls [date] [--since <date> --until <date>] [--scope <tree>]
 
-List entries, optionally narrowed to a day and/or a subtree.
-Without a date, lists the latest day with data.
+List memories, one line per memory, narrowed to a day or a date range and/or a subtree.
+Without a date and without a range, lists the latest day that has data.
+
+A turn is one line, not 5-25 lines: a turn stores its pieces as separate files
+(q.md / a.md / t/000.md ...), and listing files turns one question into twenty rows.
+The line gives the turn's directory (read it to get the whole turn) and the question.
+
+What the line looks like:
+    <turn dir> 答 思维链7
+        <the question>
+    其它                 <size> bytes      <- a doc or note, not part of a turn
 
 Example: ls
     ls 2026-10-28
-    ls 2026-11-05 --scope BlackEggAI/zero@main.record:review
+    ls --since 2026-11-20 --until 2026-11-25
+    ls 2026-11-25 --scope BlackEggAI/weft@main:record
 `
 
 const detail_status = `
@@ -402,6 +483,38 @@ Example:
   ledger check forum-post-8842
   ledger put forum-post-8842 --result ok --channel forum --action post --identity identity-a
   ledger list --identity identity-a --limit 20
+`
+
+const detail_tune = `
+tune
+tune set <key>=<value> [<key>=<value> ...]
+tune role <name> set <key>=<value> ...
+tune role <name> clear
+
+The numeric thresholds behind recall, shown and changed at run time.
+
+keys (defaults): top(3) pool(12) min_coverage(0.5) preview_ratio(0.8)
+                 related_per_word(8) frag_ratio(0.5) frag_sample(64)
+                 frag_min_docfreq(3) frag_min_life(3)
+
+Why these are not constants: they are the numbers you can only settle by
+reading real output. Tighten frag_ratio and core words get thrown out with
+the sentence ("recall 轮次结构 一轮一次写入" lost every query word once);
+loosen it and sliding-window debris shows up in the related line. Judging
+which way to go takes a query, so the knob has to turn in the same session.
+
+Why per role: on one server, a forum persona's corpus is short lines and the
+main library is long design notes. "Two-character words sit next to each
+other" is far more common in short lines, so one frag_ratio is too tight for
+the first and too loose for the second. A role already means "what this call
+looks at", so the thresholds ride along with it - no per-agent config file.
+
+A role only overrides the keys it names; the rest follow the server default.
+Values are validated (frag_ratio=1.5 would turn every word into a fragment
+silently, so it is refused rather than applied).
+
+Persisted in <data>/system/tune.json (server defaults) and roles.json
+(per-role overrides) - not written back into the hand-commented TOML.
 `
 
 const detail_role = `
@@ -612,4 +725,25 @@ every commit in the branch's history with a safe placeholder text, keeping
 path timelines intact while removing the original blob.
 
 Example: replace proj/me@zero/2026-11-19/leaked.md $TEXT   (vars: {TEXT: "[redacted]"})
+`
+
+const detail_rule = `rule [<project>[@<branch>]]
+
+Print the full text of rule blocks (tree entries with mode 100755).
+
+Rules are the blocks a client is meant to inject into its system prompt:
+identity, principles, hard constraints. Content (100644) is never printed
+here, even if it mentions rules.
+
+  rule                      every rule this credential can read
+  rule BlackEggAI/weft      one project (all its branches)
+  rule BlackEggAI/weft@main one branch
+
+Server side is deliberately dumb: it returns the text, the client decides
+when to inject it and how much. That split keeps "remember who I am" out of
+the storage layer.
+
+No rules prints "no rules" and returns 404; fall back with ||.
+
+Example: rule BlackEggAI/weft
 `

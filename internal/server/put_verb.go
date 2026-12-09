@@ -947,7 +947,47 @@ func addrUnderScope(addr, scope string) bool {
 	if spath == "" {
 		return true
 	}
-	return path == spath || strings.HasPrefix(path, spath+"/")
+	if path == spath || strings.HasPrefix(path, spath+"/") {
+		return true
+	}
+	// 会话在独立的顶层命名空间里：
+	//   `sessions/<session>/<日期>/<槽>/<轮次id>/…`（当前）
+	//   `sessions/<session>/record/<日期>/…`     （2026-12-09 之前的存量）
+	//
+	// 不剥 `sessions/<session>/` 的后果是**静默清空**：persona 的
+	// recordScope 配的就是 `...@branch:record`，而 addrUnderScope 按
+	// 前缀匹配，path 一多出会话段就再也 HasPrefix 不上——写入还能成
+	// （走的是别的判定），但 recall/ls 按这个 scope 一条都取不到会话
+	// 内容，也不报任何错。
+	//
+	// 剥的是固定的两段（`sessions` + 会话名），不是「随便试试看」：
+	// 只在路径确实以 `sessions/` 开头时才剥，别的形状原样匹配。
+	//
+	// 两种形状都要判：老数据带着 `record/`，新写入的不带。只认一种的话，
+	// 同一棵树上的一半数据会对同一个 scope 隐形，而没有任何报错。
+	if rest, ok := strings.CutPrefix(path, "sessions/"); ok {
+		if i := strings.IndexByte(rest, '/'); i > 0 {
+			tail := rest[i+1:]
+			if tail == spath || strings.HasPrefix(tail, spath+"/") {
+				return true
+			}
+			// 当前形状里没有层名，「record」指的就是这一轮的存档：
+			// 把 `record` 当成「会话数据的根」而不是一个子目录。
+			if spath == "record" && isBucketish(tail) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isBucketish 判断一段路径是不是从时间桶开始的（`2026-11-11/069/…`）。
+func isBucketish(p string) bool {
+	i := strings.IndexByte(p, '/')
+	if i <= 0 {
+		return false
+	}
+	return looksLikeDate(p[:i])
 }
 
 // execSince 列出某棵子树自给定 commit 之后的增量变化。

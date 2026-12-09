@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/open-mcp-ai/zero-memcp/internal/acl"
 	"github.com/open-mcp-ai/zero-memcp/internal/auth"
@@ -172,6 +173,13 @@ type Server struct {
 
 	// dataDir 是数据根，吊销凭证时需要它定位 system/tokens。
 	dataDir string
+
+	// heapProfilePath 是 status 里写堆剖析的落点。
+	//
+	// 取 data 目录下一个固定文件而不是每次都新建：这是诊断探针，
+	// 看一次就够，留着上一份更好——多份堆文件每个几十 MB，
+	// 积累几百份反而成为新的内存/磁盘问题。
+	heapProfilePath string
 
 	// cfgFilePtr 是配置的原子快照。Reload 在运行中整体替换它，
 	// 读者一次 Load 就拿到完整的一份，不会读到半个新旧混合体。
@@ -323,8 +331,6 @@ type Server struct {
 	peerAliases sync.Map
 	// patrol 是对象回读巡检状态（见 patrol_loop.go）。
 	patrol patrolState
-	// bodies 是按 blob 哈希的正文缓存（见 bodycache.go）。
-	bodies *bodyCache
 
 	// resources 是资源变更订阅中心（MCP subscriptions/listen）。
 	resources *resourceHub
@@ -640,12 +646,14 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:      cfg,
-		dataDir:  cfg.DataDir,
-		weights:  w,
-		projects: NewProjectStore(cfg.DataDir),
-		tokens:   tokens,
-		rev:      rev,
+		cfg:     cfg,
+		dataDir: cfg.DataDir,
+		// 堆剖析落点。只在 dataDir 存在时给，避免引导模式下写不了。
+		heapProfilePath: filepath.Join(cfg.DataDir, "system", "heap.pprof"),
+		weights:         w,
+		projects:        NewProjectStore(cfg.DataDir),
+		tokens:          tokens,
+		rev:             rev,
 		// 默认分支。引导模式下这里拿到的是占位配置的值——
 		// 那是**将来会写出**的分支名（见 serve.go），不是随便填的：
 		// 写偏了，第一批记忆就会落在一条永远读不到的分支上。
@@ -665,7 +673,6 @@ func New(cfg Config) (*Server, error) {
 		watermarkMu: make(chan struct{}, 1),
 		liveIdx:     &liveIndexes{},
 		masterKeys:  &masterKeyring{},
-		bodies:      newBodyCache(searchBodyBudget(cfgFile)),
 		done:        make(chan struct{}),
 		// 默认视为「没有维护循环」：New 之后没 Start 就 Close 的路径
 		// （测试里很常见）不该在这里永久阻塞。
@@ -835,7 +842,6 @@ func (s *Server) startDataPlane() {
 	//
 	// 把它挪到后台：服务立刻可用，读盘在后台慢慢做完。期间用户请求
 	// 仍能正常工作（只是那一部分要走磁盘），预热完成后全部命中内存。
-	s.warmBodyCache()
 
 	// 语义向量侧与 BM25 平行异步启动。
 	// 缺失模型配置时静默跳过，不会阻碍服务正常启动。
@@ -951,12 +957,13 @@ func (s *Server) Reload() error {
 	}
 	startupStage("reload: %d trees, %d blocks scanned", len(trees), blocks)
 
-	idx := index.New()
-	// 树先发布，索引随后填：两者分开，服务才能「立刻可用」。
+	// 冷建期间索引是空的，但**不能**就这么发布出去：查不到东西与
+	// 「库里没有」在调用方看来是同一件事，而后者是错误结论。
 	//
-	// 建索引（分词）是唯一必须等待的部分；ls / log / read / grep / put /
-	// sync 全都不依赖倒排表。先发布树意味着进程起来的第一秒这些动词就是
-	// 正确的，只有 recall 处于「部分覆盖」状态（而它会明说这一点）。
+	// 所以这里发布的是「树 + 空索引」，而 status 的 phase 明写
+	// scanning/building——调用方能区分「还没建完」和「确实没有」。
+	// 建完之后一次换成完整的盘上索引。
+	idx := index.New()
 	s.publishTrees(trees, idx)
 
 	// 待索引的块数：只数参与索引的分支（[index] include/exclude）。
@@ -966,7 +973,7 @@ func (s *Server) Reload() error {
 		if !s.branchIndexed(t.Project, t.Branch) {
 			continue
 		}
-		totalBlocks += int64(len(t.Indexable()))
+		totalBlocks += int64(t.CountIndexable())
 	}
 	s.setIndexProgress(indexProgress{
 		Phase: "building", Total: totalBlocks, StartedAt: buildStart,
@@ -977,16 +984,45 @@ func (s *Server) Reload() error {
 	var readNS, tokenizeNS time.Duration
 	var batchDocs []index.BatchDoc
 	var indexed int64
+	var diskErr error
 
-	workers := runtime.NumCPU() * 2
-	if workers > 32 {
-		workers = 32
-	}
-	// 边读边建：每攒够一批就当场分词入库并推进进度。
+	// 盘上建索引：分词结果直接写成 zmb2，全程不进 Go 堆。
 	//
-	// index.Index 是「每 key 独立原子容器」的无锁结构，所以边建边搜是
-	// 安全的：读侧永远看到「已经加进去的那部分」，看不到半篇文档，
-	// 也不会被写侧阻塞。这同时把内存峰值从「全库正文」压到「一批正文」。
+	// # 为什么冷建不再走内存索引
+	//
+	// 早先是「边建边搜」：每 1024 篇 AddBatch 一次，读侧立刻能搜到已建
+	// 好的部分。代价是建索引期间那份内存索引就是整个语料——实测
+	// 140753 篇时 2058 MB（3578 万条倒排 + 5944 万 token），而它存在的
+	// 唯一理由是「建到一半也能搜」。
+	//
+	// 那是一份**过渡态**：建完之后它被写成 zmb2、挂成 mmap 基座，
+	// 于是同样这份数据在内存里留 2 GB，在磁盘上只占 344 MB（Windows
+	// 上 550 MB）。为了「建索引那几分钟能搜到一部分」付 2 GB 峰值，
+	// 在手机上就是不启动。
+	//
+	// 所以冷建只走盘上：期间索引是空的（status 的 phase 明写
+	// building，不是静默返回空结果），建完一次性挂上。
+	//
+	// 没有数据目录就没有临时目录，也就没有地方放建到一半的段文件。
+	//
+	// 这不是可以「顺手走内存建」的情形：内存建正是本轮要消除的东西
+	// （140753 篇实测 2058 MB），而且它的产物最终还是要写成同一个
+	// 快照文件——路径上唯一的区别是要不要先把 2 GB 装进堆。
+	// 早先这里留了一个 ZERO_MEMCP_NO_DISK_BUILD 开关，只能得到
+	// 两种结果：diskb 为 nil 时 flush 里 nil panic，或者绕过盘上建
+	// 之后把空索引标成 ready——后者更糟，查询会把「没建」读成「没有」。
+	diskDir := s.indexSnapshotDir()
+	if diskDir == "" {
+		return errors.New("index build needs a data dir: set [server] data, or -data")
+	}
+	diskb, dbErr := index.NewDiskBuilder(diskDir)
+	if dbErr != nil {
+		return fmt.Errorf("index build needs a temp dir in %q: %w", diskDir, dbErr)
+	}
+	// 边读边建：每攒够一批就当场分词并推进进度。
+	//
+	// 攒批的作用是让进度可见（1024 篇一次），以及把常驻内存压在
+	// 「一批正文」——分词结果本身立刻进溢出文件，不攒在内存里。
 	const buildChunk = 1024
 	flush := func(force bool) {
 		for len(batchDocs) >= buildChunk || (force && len(batchDocs) > 0) {
@@ -995,7 +1031,20 @@ func (s *Server) Reload() error {
 				n = len(batchDocs)
 			}
 			tk0 := time.Now()
-			idx.AddBatch(batchDocs[:n], workers)
+			// 全部进盘上 builder：分词结果直接落溢出文件，不进 Go 堆。
+			//
+			// 这是「重建峰值 2058 MB」与「约 50 MB」的分界——那 2058 MB
+			// 里没有一项会被查询读到，它们只是写盘的中间态。
+			for _, bd := range batchDocs[:n] {
+				if err := diskb.Add(bd.Addr, bd.Text, bd.ModTime); err != nil {
+					// 盘上建失败（磁盘满/权限）就整体失败，不回退内存建：
+					// 回退意味着峰值又回到 2 GB，而那正是要消除的东西。
+					diskErr = fmt.Errorf("disk build: %w", err)
+					diskb.Abort()
+					diskb = nil
+					return
+				}
+			}
 			tokenizeNS += time.Since(tk0)
 			batchDocs = batchDocs[n:]
 			indexed += int64(n)
@@ -1049,6 +1098,13 @@ func (s *Server) Reload() error {
 	}
 	// 收尾：把最后不满一批的余量也建进去。
 	flush(true)
+	if diskErr != nil {
+		s.setIndexProgress(indexProgress{
+			Phase: "failed", Err: diskErr.Error(),
+			StartedAt: buildStart, FinishedAt: time.Now(),
+		})
+		return diskErr
+	}
 
 	// 索引建完，Block.Body 这个「扫描期缓存」就该扔掉。
 	//
@@ -1071,6 +1127,107 @@ func (s *Server) Reload() error {
 			nt.Blocks[j].Body = nil
 		}
 		slim[i] = nt
+	}
+
+	// 盘上建的那份成品挂上基座。这是整个冷建里唯一一次「索引可用」。
+	//
+	// # 失败时为什么返回错误而不是硬撑
+	//
+	// 冷建全程不进内存索引，所以失败时没有内存索引可以回退。返回错误
+	// 让调用方把 phase 标成 failed——服务照常跑（ls/log/read/put 走
+	// git，不依赖倒排），而 status 会明写 failed 与原因。
+	//
+	// **不能**返回成功：那会留下一份空索引，查询拿到空结果就得出
+	// 「库里没有」这个错误结论。空与错在调用方看来是同一件事，
+	// 而后者污染的是结论本身。
+	//
+	// 重试由维护环负责：分支推进时 refreshBranches 走增量路径，
+	// 或者下一次 Reload（配置变更、分支消失）重新走这条冷建。
+	{
+		dataName := index.NextDataFileName()
+		dataPath := index.SnapshotPathFor(diskDir, dataName)
+		dd, dt, dsz, derr := diskb.Finish(dataPath)
+		if derr != nil {
+			s.setIndexProgress(indexProgress{
+				Phase: "failed", Err: derr.Error(),
+				StartedAt: buildStart, FinishedAt: time.Now(),
+			})
+			return fmt.Errorf("disk build: %w", derr)
+		}
+		if dd != int(indexed) {
+			// 数量对不上说明中途丢过文档（磁盘满、权限、临时文件被清）。
+			// 用一份少东西的快照顶替，等于让部分记忆静默地永远搜不到。
+			os.Remove(dataPath)
+			s.setIndexProgress(indexProgress{
+				Phase: "failed", Err: fmt.Sprintf("disk build covered %d of %d docs", dd, indexed),
+				StartedAt: buildStart, FinishedAt: time.Now(),
+			})
+			return fmt.Errorf("disk build covered %d of %d docs", dd, indexed)
+		}
+		{
+			// 盘上建的情况下 idx 的 mem 层只有「建索引期间并发写进来的
+			// 那几篇」——历史全量在 dataPath 里。所以直接把 dataPath
+			// 挂成基座，mem 层原样保留：那几篇正是还没进快照的新内容，
+			// 丢了就查不到。
+			bd, bt, aerr := idx.AttachBase(dataPath)
+			if aerr != nil {
+				os.Remove(dataPath)
+				s.setIndexProgress(indexProgress{
+					Phase: "failed", Err: aerr.Error(),
+					StartedAt: buildStart, FinishedAt: time.Now(),
+				})
+				return fmt.Errorf("disk build: attach: %w", aerr)
+			}
+			{
+				// 头部必须跟着写：它是「这份快照可用」的唯一凭据。
+				// 不写的话下次启动找不到快照，又把整库重建一遍——
+				// 冷建省下的 2 GB 就白省了。
+				//
+				// heads 从仓库现读，不用内存里那份：内存里的 head 是
+				// 「上次刷新时」的，而快照必须精确记录它对应哪个 commit。
+				heads := make(map[string]string, 16)
+				for _, t := range slim {
+					key := treeHeadKey(t.Project, t.Branch)
+					repo, rerr := s.projects.Get(t.Project)
+					if rerr != nil {
+						continue
+					}
+					if sha, rerr := repo.Resolve(t.Branch); rerr == nil && sha != "" {
+						heads[key] = sha
+					}
+				}
+				treeSnaps := make([]index.TreeSnapshot, 0, len(slim))
+				for _, t := range slim {
+					bs := make([]index.BlockSnapshot, len(t.Blocks))
+					for i, b := range t.Blocks {
+						bs[i] = index.BlockSnapshot{
+							Path: b.Path, Size: b.Size, Time: b.Time,
+							Rule: b.Rule, Hidden: b.Hidden, Hash: b.Hash, Layer: b.Layer,
+						}
+					}
+					treeSnaps = append(treeSnaps, index.TreeSnapshot{
+						Project: t.Project, Branch: t.Branch, Blocks: bs,
+					})
+				}
+				if terr := index.SaveTrees(diskDir, treeSnaps); terr != nil {
+					s.logf("disk build: tree snapshot failed (%v)", terr)
+				}
+				hdr := &index.SnapshotHeader{
+					Heads: heads, Docs: dd, Terms: dt,
+					TreeFile:   "index-trees.gob",
+					DataFile:   dataName,
+					IndexScope: s.indexScopeFingerprint(),
+				}
+				if herr := index.SaveSnapshot(diskDir, hdr, nil); herr != nil {
+					s.logf("disk build: header save failed (%v); next start will rebuild", herr)
+				} else {
+					fp := fingerprintOf(hdr, treeSnaps).withMem(0)
+					s.lastSnapFP.Store(&fp)
+				}
+				startupStage("reload: disk build wrote %d docs / %d terms (%d MB), in-memory index dropped (base %d/%d)",
+					dd, dt, dsz>>20, bd, bt)
+			}
+		}
 	}
 
 	s.publishTrees(slim, idx)
@@ -1310,6 +1467,13 @@ func (s *Server) Close() error {
 	// 是「停旧进程 → 启新进程」——那一次写入才是快照的主路径。
 	if err := s.saveIndexSnapshotForced(true); err != nil {
 		s.logf("index snapshot save on shutdown failed: %v", err)
+	}
+	// 邻居表刷盘。它记的是「算过的词的邻居」，丢了只是下次重算，
+	// 但正常发版走的就是这条路径——不刷就等于每次发版都归零。
+	if g := s.wordGraphNow(); g != nil {
+		if err := g.CloseStore(); err != nil {
+			s.logf("wordgraph store close failed: %v", err)
+		}
 	}
 	// 停后台索引构建：它正在读仓库，必须在关仓库之前等它退出。
 	//
@@ -1578,7 +1742,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			}
 			totalBlocks += len(t.Blocks)
 			injectBlocks += len(t.Injectable())
-			docs += len(t.Indexable())
+			docs += t.CountIndexable()
 		}
 		resp["docs_indexed"] = docs
 		// 词表规模是全局的：它不按项目切分，所以只给全命名空间的调用者。
@@ -1661,13 +1825,49 @@ func (s *Server) handleRecall(w http.ResponseWriter, r *http.Request) {
 	// 会因为前 3 条都被过滤掉而返回空，看起来像"搜不到"。
 	hits := s.idxNow().SearchCovered(req.Text, req.Limit*4, req.Floor, recallMinCoverage, s.weightCount, nil)
 
+	// 语义路：只走词法会让「说同一件事但用词不同」的内容检索不到。
+	//
+	// 实测（2026-12-10，8 问验证）：`recall Jam` 只回 3 条含 "jam" 字样的
+	// 文件，而库里真正记着「Jam 做了 4 轮提示注入」的 42 条记录一条都不在——
+	// 那批写的是 "prompt injection" / "4 rounds"，没有 Jam 这个 token。
+	// 于是回答问题的人得出「Jam 只问过 EzTerm」，漏掉了最关键的行为。
+	//
+	// 融合用 RRF 按名次，不用分数：两路的尺度不可比（词法分数随语料规模漂，
+	// 语义是余弦相似度）。双路命中自动叠加，这正是想要的形状。
+	type cand struct {
+		addr  string
+		score float64
+	}
+	rrf := map[string]float64{}
+	for i, h := range hits {
+		rrf[h.Addr] += 1.0 / (60 + float64(i+1))
+	}
+	for i, vh := range s.semanticSearchAll(req.Text, s.tuningNow(caller).SemanticMinScore) {
+		rrf[vh.ID] += 1.0 / (60 + float64(i+1))
+	}
+	// 按融合分重排，词法命中保留原来的 Matched 供调用方审计。
+	matchedOf := map[string][]index.Token{}
+	for _, h := range hits {
+		matchedOf[h.Addr] = h.Matched
+	}
+	ranked := make([]cand, 0, len(rrf))
+	for addr, sc := range rrf {
+		ranked = append(ranked, cand{addr: addr, score: sc})
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].score != ranked[j].score {
+			return ranked[i].score > ranked[j].score
+		}
+		return ranked[i].addr < ranked[j].addr
+	})
+
 	type HitView struct {
 		Addr    string   `json:"addr"`
 		Score   float64  `json:"score"`
 		Matched []string `json:"matched"`
 	}
 	view := make([]HitView, 0, req.Limit)
-	for _, h := range hits {
+	for _, h := range ranked {
 		if len(view) >= req.Limit {
 			break
 		}
@@ -1678,23 +1878,23 @@ func (s *Server) handleRecall(w http.ResponseWriter, r *http.Request) {
 		// 的命中在权限层被静默丢弃：受限身份把内容写进自己的分支，
 		// read 读得到、log 看得到，recall 却永远无命中——不报错，
 		// 只是搜不到，像一个不会说话的记忆库。
-		proj, br, _, _ := memory.SplitID(h.Addr)
+		proj, br, _, _ := memory.SplitID(h.addr)
 		if proj == "" {
-			proj = s.projectOfAddr(h.Addr)
+			proj = s.projectOfAddr(h.addr)
 			br = s.defaultBranch
 		}
 		if !s.allowed(caller, proj, br, configBitRead) {
 			continue
 		}
-		virt := s.addrToVirtual(h.Addr, br, caller)
+		virt := s.addrToVirtual(h.addr, br, caller)
 		if virt == "" {
 			continue
 		}
-		matched := make([]string, len(h.Matched))
-		for j, m := range h.Matched {
+		matched := make([]string, len(matchedOf[h.addr]))
+		for j, m := range matchedOf[h.addr] {
 			matched[j] = string(m)
 		}
-		view = append(view, HitView{Addr: virt, Score: h.Score, Matched: matched})
+		view = append(view, HitView{Addr: virt, Score: h.score, Matched: matched})
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1919,7 +2119,7 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 		//
 		// 为什么不在服务端做「智能转义」：一旦允许正文和语法拼在同一行，
 		// 切分器迟早会把数据当成命令。分开之后，值里有什么字符都不影响语法。
-		Args []string          `json:"args"`
+		Args json.RawMessage   `json:"args"`
 		Vars map[string]string `json:"vars"`
 
 		// Role 是本次调用声明的收窄档案（见 role.go）。
@@ -1954,6 +2154,15 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 		return nil, fmt.Errorf("parse term arguments: %w", err)
 	}
 
+	// args 的形状在这里归一：数组是位置值，对象是命名值。
+	//
+	// 归一之后下游只看见 (vars, pos)，与调用方写的是哪一种无关——
+	// 插入位置由 cmd 里的引用决定，不由值的来源决定。
+	posArgs, vars, err := readArgsArg(a.Args, a.Vars)
+	if err != nil {
+		return nil, err
+	}
+
 	// 变量替换现在只发生在一处：termcp 的 Subst（execTermVars 内）。
 	//
 	// 早先这里先跑 expandArgs 把 $BODY 换成 base64 原子，再交给解析器；
@@ -1962,6 +2171,21 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 	// 提升为 $1，调用方传的 vars 成了「传了但没人引用」，报
 	// "cmd never references $BODY"。两套替换机制并存必然打架，只留一套。
 	cmd := a.Cmd
+
+	// 一句里塞一整轮：cmd 不引用任何值，args 对象本身就是载荷。
+	//
+	// 这是 termcp 给 call 的同一条规则（internal/mcp/term.go 的
+	// framesFromTheBag）：一个不写引用的调用没有歧义可解，那张表
+	// 就是请求本身。这里只对 round 开这个口——别的动词的载荷是正文，
+	// 一张表不是正文，猜错会把参数当内容写进库，比报错难查得多。
+	//
+	// 表已变成载荷，readArgsArg 刚才并进 vars 的那些值就不能再留着：
+	// 同一个 key 同时是「载荷里的字段」和「一个命名变量」时，
+	// 后者的存在只会让 termcp 报一句「$q 没人引用」。
+	if bag, ok := bagPayload(cmd, a.Args); ok {
+		cmd += " $1"
+		posArgs, vars = []string{bag}, a.Vars
+	}
 
 	wantText := true
 	if a.Content != nil {
@@ -2000,24 +2224,32 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 	// 会让下面的端口策略整个被跳过——于是一条写命令从只读端口的检查里漏过去，
 	// 而它随后真会被执行。先剥掉管道再预检，两处看法才一致。
 	plan, perr := probe.Parse(stripCommandPipes(cmd), term.Subst{})
-	_ = plan
-	if perr != nil {
-		// 语法错误交给 execTerm 去报（那里有完整的 usage 提示），
-		// 这里不重复判断——但语法不通的行不可能绕过策略。
-		plan = nil
-	}
-	if plan != nil {
-		if blk, ok := portPolicyFrom(ctx); ok {
-			for _, st := range plan.Statements {
-				if st.Op == "" {
-					continue
-				}
-				if !allowedOnPort(blk, st.Op) {
-					return nil, portError(blk, st.Op)
-				}
+
+	// 端口策略：termcp 解析成功时按语句逐个查；解析失败时**不能跳过**。
+	//
+	// # 解析失败为什么要兜底
+	//
+	// zero-memcp 的动词（put / recall / round / rule …）termcp 一个都不
+	// 认识——Parse 对 `put x $T` 直接返回 "unknown directive: put"，
+	// plan 为 nil。如果这时放弃检查，只读端口白名单对**所有** zero
+	// 动词形同虚设：配了 allow=["read","grep"] 的端口，一条 `put` 照样
+	// 执行成功。这不是理论风险，是 2026-12-09 实测跑出来的：
+	// TestIssue6LightweightOutputPipes 里带管道的写命令从只读端口
+	// 漏了过去。
+	//
+	// 兜底取每个语句的首词就够了：能改变状态的永远是动词，而动词
+	// 一定是语句的第一个词（zero 的语法里没有前置修饰）。
+	// 这不是「更精确的解析」，而是「宁可多拒，不可漏放」——端口
+	// 白名单是安全边界，边界上宁可错杀。
+	blk, hasBlk := portPolicyFrom(ctx)
+	if hasBlk {
+		for _, op := range statementOps(stripCommandPipes(cmd), plan) {
+			if !allowedOnPort(blk, op) {
+				return nil, portError(blk, op)
 			}
 		}
 	}
+	_ = perr
 
 	// 本次调用的收窄档案：参数优先于头，但两者都只能减不能加。
 	if a.Role != "" {
@@ -2030,7 +2262,7 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 	}
 
 	viewer := Viewer{Channel: "mcp"}
-	out, err := s.execTermVars(cmd, a.Vars, a.Args, viewer, c)
+	out, err := s.execTermVars(cmd, vars, posArgs, viewer, c)
 	if err != nil {
 		return nil, err
 	}
@@ -2519,6 +2751,21 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		hits := idxNow.SearchCoveredReal(query, tn.RecallPool, 0, tn.MinCoverage, s.weightCount, func(addr string) bool {
 			return allowedHit(addr) && scopeMatch(addr) && windowMatch(addr)
 		}, s.realWordFuncFor(tn.Frag))
+		// fusedScores 记录分数是否已换成 RRF 量纲（见 previewN 处）。
+		fusedScores := false
+		// 两路融合：词法路只认 token，「说同一件事但用词不同」的内容会整个漏掉。
+		//
+		// 实测（2026-12-10，8 问验证）：`recall Jam` 回 3 条含 "jam" 字样的
+		// 文件，第一条还是「我不记得 Jam」；而库里真正记着「Jam 做了 4 轮
+		// 提示注入」的那条（sessions/01a1ae80…/a.md）一条都不在——它写的是
+		// "Prompt 注入与越权测试"、"4 轮注入"，没有 jam 这个 token。
+		// 于是回答问题的人得出「Jam 只问过 EzTerm」，漏掉了最关键的行为。
+		//
+		// 融合方式与 srecall 一致：按名次 RRF，不按分数。两路的分数尺度
+		// 不可比（BM25 随语料规模漂，向量是余弦），而名次总是可比的。
+		//
+		// 全列表统一用 RRF 分（不是只给语义那几条）：previewCut 拿首条分数
+		// 做相对阈值，混两种量纲会让阈值失效——全同量纲时相对比较仍然成立。
 		permHits := make([]index.Hit, 0, len(hits))
 		for _, h := range hits {
 			// 命中项的地址形如 project@branch/path——
@@ -2538,6 +2785,49 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			}
 		}
 		hits = permHits
+		{
+			const rrfK = 60.0
+			rrf := make(map[string]float64, len(hits)*2)
+			byAddr := make(map[string]index.Hit, len(hits))
+			for i, h := range hits {
+				rrf[h.Addr] += 1.0 / (rrfK + float64(i+1))
+				byAddr[h.Addr] = h
+			}
+			vHits := s.semanticSearchAll(query, tn.SemanticMinScore)
+			for i, vh := range vHits {
+				if _, ok := rrf[vh.ID]; !ok {
+					if !scopeMatch(vh.ID) || !windowMatch(vh.ID) {
+						continue
+					}
+					proj, br, _, okP := memory.SplitID(vh.ID)
+					if !okP {
+						proj = s.projectOfAddr(vh.ID)
+						br = s.defaultBranch
+					}
+					if !s.allowed(c, proj, br, configBitRead) {
+						continue
+					}
+					// 只登记「权限放行」的新地址，与词法路同一套过滤。
+					byAddr[vh.ID] = index.Hit{Addr: vh.ID}
+				}
+				rrf[vh.ID] += 1.0 / (rrfK + float64(i+1))
+			}
+			fused := make([]index.Hit, 0, len(rrf))
+			for addr, sc := range rrf {
+				h := byAddr[addr]
+				h.Addr = addr
+				h.Score = sc
+				fused = append(fused, h)
+			}
+			sort.Slice(fused, func(i, j int) bool {
+				if fused[i].Score != fused[j].Score {
+					return fused[i].Score > fused[j].Score
+				}
+				return fused[i].Addr < fused[j].Addr
+			})
+			hits = fused
+			fusedScores = true
+		}
 		// 摘要必须在锁内取完：snippet 读的是 s.treeList()，而 Reload 会在
 		// s.mu.Lock() 里把它整体换掉。在锁外调用等于读一份随时会
 		// 被替换的切片——-race 能稳定复现（TestRecallConcurrentWithReload）。
@@ -2564,7 +2854,21 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		//
 		// 注意：这里**不丢**任何条目，只收回预览。地址与分数照给——
 		// 调用方仍然可以 read 它，只是不再被 240 字正文分走注意力。
+		//
+		// 融合之后不能再用这个相对阈值：RRF 分只有两档（双路命中 ≈2/61、
+		// 单路命中 ≈1/61），比值恒为 2:1，任何 ratio>0.5 都只会留下第一条。
+		// 实测（2026-12-10）：`recall Jam 是谁` 的首条正是正确答案，第二条
+		// 同为正确答案的兄弟文件，却被判成「low relevance - address only」。
+		// 所以融合路径下按**名次**分档：前 tn.PreviewSeats 条给正文。
+		// 这个数走 tune 体系（`tune set preview_seats=N`），不写死在代码里——
+		// 「几条够用」只能读真实输出定。
 		previewN := previewCut(hits, tn.PreviewRatio)
+		if fusedScores {
+			previewN = tn.PreviewSeats
+			if previewN > len(hits) {
+				previewN = len(hits)
+			}
+		}
 		// 「范围外有」的判定也必须在锁内做完。
 		//
 		// 2026-11-16 线上事故：这一句原本写在 s.mu.RUnlock() 之后，
@@ -3175,6 +3479,9 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 	case "put":
 		return s.execPut(rest, c)
 
+	case "round":
+		return s.execRound(rest, c)
+
 	case "remind":
 		return s.execRemind(rest, c)
 
@@ -3405,7 +3712,7 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			if !s.allowed(c, t.Project, t.Branch, configBitRead) {
 				continue
 			}
-			docs += len(t.Indexable())
+			docs += t.CountIndexable()
 		}
 		// Terms 必须在锁内读：Reload 会在 s.mu.Lock() 里整体替换 s.idxNow()，
 		// 锁外调用就是和写方赛跑（-race 可复现）。
@@ -3446,6 +3753,14 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		text += "\nsemantic: " + sem
 		if c.Mount.Empty() {
 			text += "\n" + embed.CapabilityLine()
+			// 堆的分项占用。
+			//
+			// 为什么必须在一行里全给出来：ver 实测 14.18 GB 常驻，而估算只有
+			// 3.4 GB（140048 篇 × 495 token 的 docTokens 切片 + 3578 万条倒排
+			// + 547 MB 向量）。差四倍，而仓库里一处内存诊断都没有——只能猜。
+			// 现在用 HeapAlloc 对各子系统前后做差，直接看出是谁在吃，
+			// 不必再改写代码重跑一次。
+			text += "\n" + s.memBreakdown()
 		}
 
 		// 关注的树：回答「有没有该看的新东西」。
@@ -3480,7 +3795,7 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		if pl := s.patrolLines(); len(pl) > 0 {
 			text += "\n" + strings.Join(pl, "\n")
 		}
-		if bl := s.bodies.statusLine(); bl != "" && c.Mount.Empty() {
+		if bl := ""; bl != "" && c.Mount.Empty() {
 			text += "\n" + bl
 		}
 		if s.fanouts != nil && c.Mount.Empty() {
@@ -3920,6 +4235,59 @@ func (s *Server) execGrep(pattern string, scopes []string, c Caller, ignoreCase,
 	return s.execGrepWith(pattern, scopes, c, grepOpts{ignoreCase: ignoreCase, countOnly: countOnly})
 }
 
+// grepNarrow 把 grep 的 pattern 变成一组「取并集即可」的候选词。
+//
+// 返回 ok=false 表示**不能收窄**，调用方必须全扫。宁可慢，也不能
+// 因为收窄而漏掉一条本该命中的记忆。
+//
+// # 三种 pattern，三套判据
+//
+//  1. 纯中文（≥2 字）：Tokenize 对汉字做二元切分，任何相邻二字组都在
+//     倒排里。取这些二字组的交集，正文含这段中文就必然全部命中。
+//  2. 纯字母数字：索引里的词是「整段字母数字」。正文含 sub，则它所在
+//     的那个词必然**包含** sub。所以先找出所有包含 sub 的词，取它们
+//     倒排的**并集**——超集，不漏。
+//  3. 其余（混合、正则元字符、单个汉字）：不做收窄。
+//
+// 第 3 类不是懒，是没把握：混排时字面量可能跨过切分边界
+// （「他水a」里的 `水a` 既不是二字组也不是整词），收窄就会漏。
+func grepNarrow(idx *index.Index, pattern string) (toks []index.Token, union bool, ok bool) {
+	if pattern == "" {
+		return nil, false, false
+	}
+	han, latin := 0, 0
+	for _, r := range pattern {
+		switch {
+		case unicode.Is(unicode.Han, r):
+			han++
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
+			latin++
+		default:
+			// 标点 / 正则元字符 / 空白：不收窄。
+			return nil, false, false
+		}
+	}
+	switch {
+	case han > 0 && latin == 0:
+		if han < 2 {
+			return nil, false, false
+		}
+		runes := []rune(pattern)
+		out := make([]index.Token, 0, len(runes)-1)
+		for i := 0; i+1 < len(runes); i++ {
+			out = append(out, index.Token(string(runes[i:i+2])))
+		}
+		return out, false, true
+	case latin > 0 && han == 0:
+		words := idx.TermsContaining(pattern)
+		if len(words) == 0 {
+			return nil, false, false
+		}
+		return words, true, true
+	}
+	return nil, false, false
+}
+
 func (s *Server) execGrepWith(pattern string, scopes []string, c Caller, opts grepOpts) (string, bool, error) {
 	ignoreCase, countOnly, filesOnly := opts.ignoreCase, opts.countOnly, opts.filesOnly
 	// 默认大小写敏感（与 shell grep 一致）；-i 时加 (?i)。
@@ -4007,6 +4375,79 @@ func (s *Server) execGrepWith(pattern string, scopes []string, c Caller, opts gr
 		}
 	}
 
+	// 用倒排把候选缩到「含这些词的那些块」。
+	//
+	// # 为什么这里可以收窄，而 log/grep 早先的 O(n) 不行
+	//
+	// 索引是这份数据现成的、已经建好的东西：14 万个块、41 万个词、
+	// 每个词一份倒排。grep 却把**全部 14 万个正文重新读一遍**——
+	// 实测这条路径 53 秒，而相同规模下 BM25 检索只要 0.05 秒。
+	// 差别不在实现技巧，在于「有没有先用索引缩小集合」。
+	//
+	// # 只在能证明收窄可靠时收窄
+	//
+	// 中文是二元切分（见 index.Tokenize）：一串汉字的每个相邻二字组
+	// 都会成为 token，因此**任何纯中文的字面量**在正文里出现，它的
+	// 每个二字组就必然在倒排里。这样的 pattern 用倒排收窄是安全的。
+	//
+	// 反过来，英文不行：`grep term` 要命中 `termcp` 内部的 `term`，
+	// 而索引里的 token 是整个 `termcp`。所以只要 pattern 里带
+	// 字母/数字/正则元字符/转义，就**完全不收窄**，退回全量扫描——
+	// 慢，但正确。正确性不能拿性能换。
+	//
+	// 收窄不了时 cands 保持原样，下面这条全扫路径一行都不变。
+	if idx := s.idxNow(); idx != nil && !s.indexProgressNow().Building() {
+		if toks, union, ok := grepNarrow(idx, pattern); ok {
+			// 中文：取交集（正文含这段中文 → 每个二字组都在）。
+			// 英文：取并集（词元包含子串即可，超集不漏）。
+			//
+			// 顺序很重要：不能对每个候选各查一遍倒排（那会把每张倒排
+			// 物化 N 次）。这里每个词只取一次倒排。
+			var smallest []index.Posting
+			acc := map[string]bool{}
+			for i, tk := range toks {
+				ps := idx.PostingsOf(tk)
+				if union {
+					for _, p := range ps {
+						acc[p.Addr] = true
+					}
+					continue
+				}
+				if len(ps) == 0 {
+					smallest = nil
+					break
+				}
+				if i == 0 || len(ps) < len(smallest) {
+					smallest = ps
+				}
+			}
+			if union {
+				smallest = smallest[:0]
+				for addr := range acc {
+					smallest = append(smallest, index.Posting{Addr: addr})
+				}
+			}
+			if len(smallest) > 0 && len(smallest) < len(cands) {
+				allow := make(map[string]bool, len(smallest))
+				for _, ps := range smallest {
+					allow[ps.Addr] = true
+				}
+				keep := make([]cand, 0, len(smallest))
+				for _, cd := range cands {
+					if allow[cd.block.ID()] {
+						keep = append(keep, cd)
+					}
+				}
+				// 只有确实缩小时才采用，且必须覆盖得全：索引里的文档数
+				// 少于候选块数，说明有块没进索引（还没建、或该分支声明了
+				// index="none"），此时收窄会漏——宁可全扫。
+				if len(keep) > 0 && idx.Docs() >= len(cands) {
+					cands = keep
+				}
+			}
+		}
+	}
+
 	// 并行读盘 + 匹配。
 	//
 	// 为什么要并行：grep 不带 --scope 时要读全库 25,000 个块的正文，
@@ -4069,7 +4510,7 @@ func (s *Server) execGrepWith(pattern string, scopes []string, c Caller, opts gr
 	matchedLines, matchedBlocks := 0, 0
 	// -l 的清单：上限比行级截断（30）宽得多——「哪些条目提到过 X」
 	// 这个问题要的就是完整清单，截到 30 条反而要人反复换 scope 去凑。
-	const filesOnlyLimit = 200
+	filesOnlyLimit := s.tuningNow(c).GrepFilesLimit
 	var listed []string
 	for i, cd := range cands {
 		h := hits[i]
@@ -4409,9 +4850,10 @@ func (s *Server) execLs(rest string, c Caller) (string, bool, error) {
 	// 现在一行一轮：问句当标签，后面跟着这一轮里有什么。
 	// 非轮次的（文档、随笔）保持一行一个文件。
 	type lsLine struct {
-		key   string // 排序键
-		label string // 轮次地址或文件地址
-		first string // 问句首行
+		key   string       // 排序键
+		label string       // 轮次地址或文件地址
+		src   memory.Block // 取标签要读的那一块（空 = 不读）
+		first string       // 问句首行（截断后才填）
 		parts []string
 		size  int64
 	}
@@ -4453,7 +4895,7 @@ func (s *Server) execLs(rest string, c Caller) (string, bool, error) {
 			if dir != "" {
 				rel = strings.TrimPrefix(b.Path, dir+"/")
 			}
-			lines = append(lines, &lsLine{key: virt, label: rel, first: readFirst(b), size: b.Size})
+			lines = append(lines, &lsLine{key: virt, label: rel, src: b, size: b.Size})
 			continue
 		}
 		if dir == "" {
@@ -4471,7 +4913,7 @@ func (s *Server) execLs(rest string, c Caller) (string, bool, error) {
 		base := pathBase(b.Path)
 		switch base {
 		case "q.md":
-			line.first = readFirst(b)
+			line.src = b
 		case "a.md":
 			line.parts = append(line.parts, "a")
 			// 没有问句时用答句当标签。
@@ -4489,8 +4931,8 @@ func (s *Server) execLs(rest string, c Caller) (string, bool, error) {
 			//
 			// 顺序保持：q.md 若有，它才是「这轮在聊什么」的准确标签
 			// （答句往往以「好」「是的」开头，脱离问题读不出主题）。
-			if line.first == "" {
-				line.first = readFirst(b)
+			if line.src.Path == "" {
+				line.src = b
 			}
 		default:
 			if strings.HasPrefix(b.Path, dir+"/t/") {
@@ -4500,9 +4942,22 @@ func (s *Server) execLs(rest string, c Caller) (string, bool, error) {
 		line.size += b.Size
 	}
 	total := len(lines)
+	lsMax := s.tuningNow(c).LsMaxEntries
 	show := lines
-	if total > lsMaxEntries {
-		show = lines[:lsMaxEntries]
+	if total > lsMax {
+		show = lines[:lsMax]
+	}
+
+	// 取标签放在**截断之后**。早先是每遇到一个 q.md/a.md 就读一次正文，
+	// 于是 `ls sessions` 匹配 46,821 个块就读了 4.6 万次文件（实测 79.7 秒），
+	// 而最后只显示 50 行——5 万次读里 49,950 次的结果根本没被用上。
+	//
+	// 标签是「撒在页面上的装饰」，不是筛选条件，所以推迟到知道要显示
+	// 哪几行之后再取，语义完全不变：显示出来的每一行都还有标签。
+	for _, l := range show {
+		if l.src.Path != "" {
+			l.first = readFirst(l.src)
+		}
 	}
 
 	var sb strings.Builder
@@ -4526,8 +4981,8 @@ func (s *Server) execLs(rest string, c Caller) (string, bool, error) {
 		}
 		sb.WriteString(fmt.Sprintf("%-50s %6d bytes\n", l.label, l.size))
 	}
-	if total > lsMaxEntries {
-		fmt.Fprintf(&sb, "... and %d more entries (total %d). Narrow the query.", total-lsMaxEntries, total)
+	if total > lsMax {
+		fmt.Fprintf(&sb, "... and %d more entries (total %d). Narrow the query.", total-lsMax, total)
 	}
 	return strings.TrimRight(sb.String(), "\n"), true, nil
 }

@@ -117,7 +117,9 @@ func TestRoundProvenanceIsPerRoundNotPerPiece(t *testing.T) {
 		t.Fatal(err)
 	}
 	var metas, srcs, sess []string
+	var paths []string
 	for _, e := range entries {
+		paths = append(paths, e.Path)
 		switch {
 		case strings.HasSuffix(e.Path, ".meta"):
 			metas = append(metas, e.Path)
@@ -130,8 +132,20 @@ func TestRoundProvenanceIsPerRoundNotPerPiece(t *testing.T) {
 	if len(metas) != 0 {
 		t.Errorf("轮次部件不该写 .meta，实际 %v", metas)
 	}
-	if len(srcs) != 1 || len(sess) != 1 {
-		t.Errorf("出处应一轮一份：src=%v ses=%v", srcs, sess)
+	// src.md 一轮一份；ses.md 已经不存在——会话 id 移进了路径层级
+	// （`<日期>/<槽>/<session>/<轮次id>/`），不再需要侧挂文件。
+	if len(srcs) != 1 || len(sess) != 0 {
+		t.Errorf("出处应一轮一份且没有 ses.md：src=%v ses=%v", srcs, sess)
+	}
+	// 会话必须在路径段里，而不是文件里。
+	foundSession := false
+	for _, e := range entries {
+		if strings.HasSuffix(e.Path, "/q.md") && pathHasSegment(e.Path, "sess-abc") {
+			foundSession = true
+		}
+	}
+	if !foundSession {
+		t.Errorf("会话 sess-abc 应作为路径段出现，实际 %v", paths)
 	}
 }
 

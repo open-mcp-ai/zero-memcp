@@ -42,10 +42,14 @@ func TestSnapshotHeaderCountsMatchDataFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load header: %v", err)
 	}
-	idx, err := index.ReadBinary(index.SnapshotPath(dir))
+	// 直接开那份文件（zmb2，可 mmap）：这里要验的是「头部记账与
+	// 文件里真正写了什么一致」，所以必须读文件本身，而不是走
+	// 服务端的加载路径（那条路会把 mem 层也算进来）。
+	idx, err := index.OpenSnapshotFile(currentDataPath(t, dataDir))
 	if err != nil {
 		t.Fatalf("read data: %v", err)
 	}
+	defer idx.Close()
 	if hdr.Docs != idx.Docs() {
 		t.Fatalf("头部记账 %d 与数据文件 %d 不一致——正是这个偏差导致整份快照作废、全量冷建",
 			hdr.Docs, idx.Docs())

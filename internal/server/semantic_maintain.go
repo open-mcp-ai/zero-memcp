@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/open-mcp-ai/zero-memcp/internal/embed"
+	"github.com/open-mcp-ai/zero-memcp/internal/memory"
 	"github.com/open-mcp-ai/zero-memcp/internal/vecindex"
 )
 
@@ -263,9 +264,11 @@ func (s *Server) semanticDelta(cached *vecindex.Index, prints map[string]string)
 
 	skippedByHash := 0
 	for _, t := range s.snapshotTrees() {
-		for _, b := range t.Indexable() {
+		// 原地遍历，不走 Indexable()：那个方法每调一次就复制一份
+		// 全部 Block（14 万 × 112 字节 = 15.7 MB），而这里 30 秒跑一次。
+		t.EachIndexable(func(b memory.Block) bool {
 			if !isSemanticBlock(b) {
-				continue
+				return true
 			}
 			id := b.ID()
 
@@ -290,7 +293,7 @@ func (s *Server) semanticDelta(cached *vecindex.Index, prints map[string]string)
 						observed[id] = b.Hash
 						st.reusable++
 						skippedByHash++
-						continue
+						return true
 					}
 				}
 			}
@@ -299,11 +302,11 @@ func (s *Server) semanticDelta(cached *vecindex.Index, prints map[string]string)
 
 			data, err := s.readBlock(b)
 			if err != nil {
-				continue
+				return true
 			}
 			text := semanticText(string(data))
 			if text == "" {
-				continue
+				return true
 			}
 			seen[id] = true
 			if b.Hash != "" {
@@ -314,7 +317,8 @@ func (s *Server) semanticDelta(cached *vecindex.Index, prints map[string]string)
 			} else {
 				st.needsEmbed++
 			}
-		}
+			return true
+		})
 	}
 	for id := range prints {
 		if !seen[id] {

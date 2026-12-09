@@ -46,19 +46,42 @@ func (s *Server) treeHeadsSnapshot() map[string]branchHead {
 }
 
 // rememberTreeHeads 用当前文件系统状态重建水位。
+//
+// 启动、全量 Reload、提交折叠这类「确实全看过了」的场合用它。
+// 增量刷新分支之后不能用——见 recordScannedHeads。
 func (s *Server) rememberTreeHeads() {
-	current := s.treeHeadsSnapshot()
-	alive := make(map[string]bool, len(current))
-	for key, head := range current {
-		alive[key] = true
-		s.lastCommits.Store(key, head.Commit)
-	}
-	s.lastCommits.Range(func(key, _ any) bool {
-		if k, ok := key.(string); ok && !alive[k] {
-			s.lastCommits.Delete(k)
+	s.recordScannedHeads(s.treeHeadsSnapshot(), nil)
+}
+
+// recordScannedHeads 把水位推到本轮真正扫过的那些 head。
+//
+// byProject 为 nil 表示「全都看过了」（全量 Reload、启动、提交折叠）。
+// 非 nil 时只推进列出的分支，其余分支保持原水位——它们的内容从没进过
+// 内存树，提前记成已看过会让它们永久隐形：下一轮比对看不出差异，
+// read 能读（走 git）而 ls 读不到（走内存树），而且不报任何错。
+func (s *Server) recordScannedHeads(current map[string]branchHead, byProject map[string][]string) {
+	if byProject == nil {
+		alive := make(map[string]bool, len(current))
+		for key, head := range current {
+			alive[key] = true
+			s.lastCommits.Store(key, head.Commit)
 		}
-		return true
-	})
+		s.lastCommits.Range(func(key, _ any) bool {
+			if k, ok := key.(string); ok && !alive[k] {
+				s.lastCommits.Delete(k)
+			}
+			return true
+		})
+		return
+	}
+	for project, branches := range byProject {
+		for _, br := range branches {
+			key := treeHeadKey(project, br)
+			if h, ok := current[key]; ok {
+				s.lastCommits.Store(key, h.Commit)
+			}
+		}
+	}
 }
 
 // splitTreeHeadKey 是 treeHeadKey 的逆运算。

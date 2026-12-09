@@ -32,7 +32,7 @@ func memTool() mcp.Tool {
 			"If the first word is the name of a downstream MCP, pass the rest through unchanged."),
 		mcp.WithString("cmd", mcp.Description("DSL command line, e.g. 'recall napcat' or 'put $TEXT'. Pass content in vars/args and reference it with $NAME / $1; a reference must occupy a whole word.")),
 		mcp.WithArray("args",
-			mcp.Description("Positional arguments referenced as $1, $2, etc. in cmd. A reference must occupy a whole word. Values are not escaped or concatenated; pass content here instead of embedding it in cmd."),
+			mcp.Description("Arguments referenced as $1, $2, etc. in cmd — or, for round, the whole turn itself: cmd:\"round\" with a turn object in args needs no reference at all. A reference must occupy a whole word. Values are not escaped or concatenated; pass content here instead of embedding it in cmd."),
 			mcp.Items(map[string]any{"type": "string"})),
 		mcp.WithObject("vars",
 			mcp.Description("Named arguments referenced as $NAME in cmd. The same rule as args applies: a reference must occupy a whole word, and every supplied value must be referenced."),

@@ -122,36 +122,68 @@ func (s *Server) sessionTurns(c Caller, session string, scope string) []*turn {
 	if session == "" {
 		return nil
 	}
+	// 会话 id 就在**路径里**，所以这里只是内存筛选，归组交给 turnsUnder。
+	//
+	// # 这条路换过三次，前两次都错
+	//
+	//  1. 逐轮读出处文件（ses.md / .meta）：main.chat 的 96,072 条要
+	//     建一张全量 path->hash 表，repo.List 实测 38.6 秒，加逐轮判定
+	//     共 43–72 秒。
+	//  2. 改成扫内存树里的 ses.md：快（0.16 秒），但**结果是错的**——
+	//     refreshPath 只更新被写的那个文件，sidecar 要等整分支重扫才
+	//     进 Blocks。实测 main.chat 里 ses.md 数量为 0，dogfood.0 有
+	//     20 多轮却只有 1 个。快的代价是漏。
+	//  3. 现在：写入时把 session 放进路径（见 writenote.go），
+	//     路径本身就是完整的、与写盘同一时刻生效的事实。存量数据
+	//     已按同一规则重洗，所以新旧数据走同一条路。
+	//
+	// 判据是「路径里有一段正好等于会话 id」，不是 strings.Contains：
+	// 后者会让会话 `abc` 命中 `2026-abc-01` 这种不相关的段。
+	want := sanitizeSession(session)
 	var keep func(memory.Block) bool
-	if scope != "" {
+	if scope == "" {
+		keep = func(b memory.Block) bool { return pathHasSegment(b.Path, want) }
+	} else {
 		keep = func(b memory.Block) bool {
-			return addrUnderScope(memory.MakeID(b.Project, b.Branch, b.Path), scope)
+			return pathHasSegment(b.Path, want) &&
+				addrUnderScope(memory.MakeID(b.Project, b.Branch, b.Path), scope)
 		}
 	}
-	all := s.turnsUnder(c, keep)
+	return s.turnsUnder(c, keep)
+}
 
-	type key struct{ project, branch, dir string }
-	seen := map[key]bool{}
-	var out []*turn
-	for _, t := range all {
-		k := key{t.rep.Project, t.rep.Branch, t.dir}
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
-		repo, err := s.projects.Get(t.rep.Project)
-		if err != nil {
-			continue
-		}
-		// 出处取这一轮的代表块：轮次部件走目录级 src/ses，
-		// 单篇走同名 .meta。provFor 两种都认。
-		prov, ok := s.provFor(repo, t.rep.Branch, t.rep.Path)
-		if !ok || !strings.Contains(prov.Session, session) {
-			continue
-		}
-		out = append(out, t)
+// pathHasSegment 判断路径的前两段是否正好是 `sessions/<want>`。
+//
+// 只认这一个位置，不做「任意一段相等」：那样会话 `record` 会命中所有
+// 落在 record 层的记忆——那不是「这条会话的记录」，而是「所有记录」。
+// 会话的写法是 `sessions/<session>/<层>/<日期>/<槽>/<轮次id>`，
+// 所以前缀是唯一且精确的判据。
+func pathHasSegment(path, want string) bool {
+	if want == "" {
+		return false
 	}
-	return out
+	rest, ok := strings.CutPrefix(path, "sessions/")
+	if !ok {
+		return false
+	}
+	i := strings.IndexByte(rest, '/')
+	if i < 0 {
+		return false
+	}
+	return rest[:i] == want
+}
+
+// repoOf 按项目取仓库，同一项目只 Get 一次。
+func repoOf(cache map[string]*gitstore.Repo, s *Server, project string) *gitstore.Repo {
+	if r, ok := cache[project]; ok {
+		return r
+	}
+	r, err := s.projects.Get(project)
+	if err != nil {
+		r = nil
+	}
+	cache[project] = r
+	return r
 }
 
 // execSession 列出一条会话的全部轮次。

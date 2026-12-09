@@ -29,7 +29,7 @@ async   = true
 interval = "0s"
 count    = 0
 
-# 语义检索。ck-main 那台 4090 比本机 ollama 快三倍。
+# 语义检索。两台机器各跑一份模型，按延迟自动挑。
 [semantic]
 vectors          = "/Users/x/.zero-memcp/data/vectors"
 batch_size       = 4
@@ -44,9 +44,9 @@ dim      = 1024
 timeout  = "5s"
 
 [[semantic.provider]]
-label    = "ck-main-4090"
+label    = "remote-gpu"
 kind     = "http"
-endpoint = "http://10.126.160.199:11434"
+endpoint = "http://192.0.2.10:11434"
 model    = "bge-m3"
 dim      = 1024
 timeout  = "5s"
@@ -117,7 +117,7 @@ func TestSettingsSavePreservesUnmanagedBytes(t *testing.T) {
 	for _, want := range []string{
 		"# 这份文件手改过很多次，每一条注释都是踩过的坑。",
 		"# async 默认开：进程立刻可服务，索引在后台建。",
-		"# 语义检索。ck-main 那台 4090 比本机 ollama 快三倍。",
+		"# 语义检索。两台机器各跑一份模型，按延迟自动挑。",
 		"# 出现在 synclog 里，短名更好读",
 	} {
 		if !strings.Contains(after, want) {
@@ -179,7 +179,7 @@ func TestSettingsSaveIgnoresArrayTableKeys(t *testing.T) {
 	if strings.Count(after, "[[semantic.provider]]") != 2 {
 		t.Errorf("provider 块数量变了: %d", strings.Count(after, "[[semantic.provider]]"))
 	}
-	if !strings.Contains(after, `endpoint = "http://10.126.160.199:11434"`) {
+	if !strings.Contains(after, `endpoint = "http://192.0.2.10:11434"`) {
 		t.Error("第二个 provider 的 endpoint 被动了")
 	}
 	if !strings.Contains(after, `label    = "local-ollama"`) {

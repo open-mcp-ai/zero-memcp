@@ -817,7 +817,7 @@ func semanticText(raw string) string {
 }
 
 // semanticSearch 在向量索引上查一次。返回空表示未启用或未就绪。
-func (s *Server) semanticSearch(query string) []vecindex.Hit {
+func (s *Server) semanticSearch(query string, floor float64) []vecindex.Hit {
 	snap := s.semantic.getActive()
 	emb := s.semantic.getEmb()
 	if snap == nil || snap.idx == nil || emb == nil {
@@ -832,7 +832,7 @@ func (s *Server) semanticSearch(query string) []vecindex.Hit {
 	// 扩大候选池到 30：实测 1729 案的 P0 排第 21、L2 种子排第 25，
 	// 如果只取 8 个，它们在向量路全被掐掉，RRF 叠加失效。
 	// 3,300 篇向量扫描只耗 2ms，取 30 个几乎没有额外开销。
-	return ix.Search(qv, 30, semanticMinScore)
+	return ix.Search(qv, 30, float32(floor))
 }
 
 // companionRecord 找出与一条思维链切片同轮的问答。

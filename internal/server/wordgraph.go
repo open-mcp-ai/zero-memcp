@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -118,6 +119,17 @@ func (s *Server) EnableWordGraph(cfg config.WordGraphConfig) error {
 	g, err := wordgraph.New(opts, graphCorpus{s}, graphVectors{s})
 	if err != nil {
 		return err
+	}
+	// 邻居表落盘：算过一次的词重启后直接读，不再重算。
+	// 关不掉是刻意的——它是 warm=false 下唯一避免「每次查询几秒」的路。
+	if s.cfg.DataDir != "" {
+		st, err := wordgraph.OpenNBStore(filepath.Join(s.cfg.DataDir, "wordgraph.nb"))
+		if err != nil {
+			s.logf("wordgraph: neighbor table on disk unavailable (%v); every query recomputes", err)
+		} else {
+			g.UseStore(st)
+			s.logf("wordgraph: neighbor table on disk: %s", st.String())
+		}
 	}
 	s.wordGraph.Store(g)
 	s.logf("wordgraph: enabled (min_df=%d max_df=%d min_idf=%.2f semantic_min_df=%d top_k=%d warm=%v)",
@@ -248,7 +260,9 @@ func (s *Server) RelatedWordsFor(tokens []string, limit int, th wordgraph.Thresh
 	// 留的是先出现的那个（调用方按查询词顺序传，第一个是更靠前的切分）。
 	sigs := make(map[string]bool, len(tokens))
 	for _, tk := range tokens {
-		nb := g.NeighborsWith(index.Token(tk), th)
+		// 只读缓存：联想词是参考信息，一条正文结果都不依赖它，
+		// 因此绝不为了它现算（冷词 5-16s）。没有就少一行。
+		nb := g.NeighborsCached(index.Token(tk), th)
 		if len(nb) == 0 {
 			continue
 		}

@@ -1,7 +1,9 @@
 package server
 
 import (
+	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/open-mcp-ai/termcp/term"
@@ -9,13 +11,11 @@ import (
 
 // 入口规整：把调用方的值与语法分开，剩下的都交给 termcp。
 //
-// # 这里只做两件事
+// # 这里只做一件事
 //
-//  1. 校验引用：行内出现的每个 $REF 必须在 vars/args 里有值。未声明的引用
-//     静默当字面量处理，会让调用方把拼错的变量名写进记忆库，而它以为写的
-//     是值。termcp 自己不管这件事（缺值时报 "vars does not define"），但
-//     「行内引用必须独成词、且必须已声明」这一条在这里补齐。
-//  2. 补 target 哨兵：见 noTargetSentinel。
+// 补齐 termcp 不管、却会让调用方悄悄写错的那条：行内引用必须独成词、且
+// 必须已声明。拼错的变量名静默当字面量处理，后果是那个字面量被当成正文
+// 存进记忆库——而调用方以为写进去的是值。
 //
 // # 这里不再做什么
 //
@@ -27,25 +27,134 @@ import (
 //	ref <tree> <addr>                  引用写入是独立动词，不再借 put --ref
 //	diff/cp/mv a --to b                `->` 在 shell 语法里是重定向符
 //	remote-key put --name <n> $KEY     位置参数与引用不能同 payload
-
-// noTargetSentinel 是「这个 payload 动词没有写 target」的占位符。
 //
-// termcp 的 KindPayload 要求 payload 引用之前必须有一个显式 target：
-// `put $1` 会被它拒绝（"takes a VARIABLE, not a command line"），因为
-// 那个引用被当成 target 消费掉了，payload 变空。
+// 曾经还有第五段：给 `put $TEXT` 补一个 ~NOMEMTREE~ 哨兵。
 //
-// 这是上游 issue #296（TargetOptional 与 payload 组合时单个引用被当作
-// target）。上游修好之前用哨兵补位：协议看到一个合法的带 target 语句，
-// reconstructCmd 在派发回动词之前把它剥掉。
-//
-// 注意：带了 --session 之类的 flag 时不需要哨兵——那属于「以 flag 开头」，
-// termcp 的 TargetOptional 正好覆盖这种形态。
-const noTargetSentinel = "~NOMEMTREE~"
+// 那是 #296 的绕行——TargetOptional 与 payload 组合时，单个引用被当成
+// target 消费掉，payload 变空（`deploy $1` 报 Target="make release"、
+// payload 空，成功，无报错，值放错了字段）。rc.2 已修：单独的整引用现在
+// 落到 payload。2026-12-08 摘掉哨兵跑全量测试 363.9s 全绿，
+// 于是整段删除——一个绕行留在原地，下一次读它的人会以为问题还在。
 
 // payloadVerbs 是 payload 动词：它们的正文只能是一个引用。
 var payloadVerbs = map[string]bool{
 	"put": true, "write": true, "apply": true, "replace": true,
+	"round":      true,
 	"remote-key": true, "remote-secret": true,
+}
+
+// readArgsArg 把 MCP 层的 args 拆成位置值与命名值。
+//
+// 两种形状都收，因为调用方两种都写：
+//
+//	["first", "second"]        -> $1, $2
+//	{"q": "…", "a": "…"}     -> $q, $a（并进 vars）
+//
+// 为什么对象要并进 vars 而不是自己再建一张表：$NAME 的插入规则由引用本身
+// 决定，与值来自哪张表无关（termcp 的 Subst 就是这个语义）。两张表只是
+// 两种拼写，下游只认一张。
+//
+// 纯数字 key 必须拒：$1 是位置引用，一个叫 "1" 的名字没有任何引用能到达。
+// 静默接受它等于接受一个永远用不上的值，而调用方以为它生效了。
+func readArgsArg(raw json.RawMessage, vars map[string]string) ([]string, map[string]string, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, vars, nil
+	}
+	var list []any
+	if err := json.Unmarshal(raw, &list); err == nil {
+		out := make([]string, len(list))
+		for i, v := range list {
+			s, verr := argValueText(v)
+			if verr != nil {
+				return nil, nil, fmt.Errorf("args[%d]: %w", i, verr)
+			}
+			out[i] = s
+		}
+		return out, vars, nil
+	}
+	var table map[string]any
+	if err := json.Unmarshal(raw, &table); err != nil {
+		return nil, nil, fmt.Errorf("args must be a list (positional: $1, $2 …) or an object by name ($q, $a …), got %s", strings.TrimSpace(string(raw)))
+	}
+	if vars == nil {
+		vars = make(map[string]string, len(table))
+	}
+	for k, v := range table {
+		if isPositionalKey(k) {
+			return nil, nil, fmt.Errorf("args key %q looks positional: $%s is the %sth value of a list, so this entry names nothing a reference can reach; write args: [\"first\", \"second\"] for positionals, or give it a non-numeric name", k, k, k)
+		}
+		if _, dup := vars[k]; dup {
+			return nil, nil, fmt.Errorf("args[%q] is already defined in vars; a name may appear in one table only", k)
+		}
+		s, verr := argValueText(v)
+		if verr != nil {
+			return nil, nil, fmt.Errorf("args[%q]: %w", k, verr)
+		}
+		vars[k] = s
+	}
+	return nil, vars, nil
+}
+
+// argValueText 把一个 JSON 值写成引用展开后的文本。
+//
+// 字符串原样（调用方写的字节，不加引号不转义）；其它值取紧凑 JSON。
+// 这个规则与 termcp 一致，两边不能有两套——同一份 payload 在两处
+// 得到不同文本，调用方永远查不出哪个是对的。
+func argValueText(v any) (string, error) {
+	if s, ok := v.(string); ok {
+		return s, nil
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "", fmt.Errorf("value cannot be written as JSON: %w", err)
+	}
+	return string(b), nil
+}
+
+// isPositionalKey 判断一个 key 是否与位置引用撞名。
+func isPositionalKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	if _, err := strconv.Atoi(k); err != nil {
+		return false
+	}
+	return true
+}
+
+// bagPayload 回答：这一调是不是「一个不带引用的动词 + 一整张表就是载荷」。
+//
+// 规则收得很紧，因为猜错的代价不对称：猜对了省一次拼串，猜错了
+// 就把参数当正文写进库。三条同时成立才算：
+//
+//  1. cmd 里没有任何 $（一旦有引用，调用方已经在说「这个值放哪里」）；
+//  2. cmd 是单句，首词是 round；
+//  3. args 是一个非空对象。
+//
+// 第 2 条只要求**首词**，不要求整行只有一个词：round 的载荷本来
+// 就是一张有字段的表，后面的 flag（--session、--at）不会让它变成
+// 别的东西——表在 round 这个位置上只有一个读法。
+//
+// 数组不走这条路：位置值的个数与含义由动词自己定义，一个三元素
+// 数组到底是 (q,a,t) 还是别的，只有动词知道，边界层不猜。
+func bagPayload(cmd string, raw json.RawMessage) (string, bool) {
+	trimmed := strings.TrimSpace(cmd)
+	if strings.ContainsRune(trimmed, '$') || strings.ContainsAny(trimmed, ";\n") {
+		return "", false
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 || fields[0] != "round" {
+		return "", false
+	}
+	body := strings.TrimSpace(string(raw))
+	if !strings.HasPrefix(body, "{") {
+		return "", false
+	}
+	var table map[string]any
+	if err := json.Unmarshal(raw, &table); err != nil || len(table) == 0 {
+		return "", false
+	}
+	return body, true
 }
 
 // normalizeTermInput 把一行的 vars/args 装配成 term.Subst，并做上面几件事。
@@ -89,12 +198,11 @@ func normalizeTermInput(cmd string, vars map[string]string, args []string) (stri
 	// 规整顺序有讲究：
 	//	1. scope 折叠：先把 `--scope a||b` 收掉，否则 `||` 会被当成语句分隔符；
 	//	2. 箭头归一：`mv a -> b` → `mv a --to b`；
-	//	3. 多余 `--` 剥离：`write p $X` 前的 `--` 不是 flag；
-	//	4. 哨兵补位：得在箭头归一之后，否则位置词的个数还没定。
+	//	3. 多余 `--` 剥离：`write p $X` 前的 `--` 不是 flag。
 	cmd = protectLayeredScope(cmd)
 	cmd = normalizeArrowSeparator(cmd)
 	cmd = stripStrayDashBeforeRef(cmd)
-	return injectMissingTarget(cmd), sub, nil
+	return cmd, sub, nil
 }
 
 // arrowVerbs 是以 `--to` 声明目标的动词。
@@ -285,27 +393,9 @@ func validateReferences(cmd string, vars map[string]string, args []string) error
 	return nil
 }
 
-// injectMissingTarget 为「payload 动词 + 只有一个引用 + 没有 target」的行补哨兵。
-//
-// 只处理裸写形态 `put $TEXT`、`put $1`。带 flag 的形态（`put --session S $TEXT`）
-// termcp 自己能处理，不要动它——给 flag 形态补哨兵会变成
-// `put ~NOMEMTREE~ --session S $TEXT`，那是两个位置词，反而更糟。
-func injectMissingTarget(cmd string) string {
-	var out []string
-	for _, raw := range splitStatements(cmd) {
-		fields := strings.Fields(raw)
-		if len(fields) == 2 && payloadVerbs[fields[0]] && strings.HasPrefix(fields[1], "$") {
-			out = append(out, fields[0]+" "+noTargetSentinel+" "+fields[1])
-			continue
-		}
-		out = append(out, raw)
-	}
-	return joinWithOperators(cmd, out)
-}
-
 // splitStatements 按 `;` / 换行 切出各分句，但保留 `&&` / `||` 在原文里。
 //
-// 它只服务于上面两个函数（校验与哨兵补位），不参与执行——执行的切分
+// 它只服务于上面两个函数（引用校验与多余 `--` 剥离），不参与执行——执行的切分
 // 由 termcp 的 Parse 负责，那份才是唯一的真相。这里的关系必须保持
 // 「粗粒度、宁可少切」：多切一次会让一个合法语句被拆开，而漏切只是
 // 少做一次校验。

@@ -1,7 +1,6 @@
 package server
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -254,74 +253,3 @@ func TestIndexMidBuildRecallBehavesHonesty(t *testing.T) {
 
 // 被排除的分支不进正文缓存：否则预热会把那几万条大分支的正文全解压进内存
 // （实测 201 MB / 6 GB 常驻里的大头），「排除」就只排掉了倒排表。
-func TestExcludedBranchIsNotWarmedIntoBodyCache(t *testing.T) {
-	dataDir := t.TempDir()
-	cfg := `
-[server]
-data = "__DATA__"
-
-[index]
-enabled = true
-exclude = ["BlackEggAI/zero@big"]
-
-[search]
-body_cache_mb = 64
-
-[[user]]
-name = "zero"
-root = true
-
-[[project]]
-name  = "BlackEggAI/zero"
-owner = "zero"
-mode  = "rwxr-xr-x"
-`
-	cfg = strings.ReplaceAll(cfg, "__DATA__", filepath.ToSlash(dataDir))
-	if err := os.WriteFile(filepath.Join(dataDir, "zero-memcp.toml"), []byte(cfg), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	repo, err := gitstore.Init(filepath.Join(dataDir, "repos", "BlackEggAI", "zero.git"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := repo.Write("zero", "kept.md", []byte("保留的内容 KEPT\n"), gitstore.ModeContent); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := repo.Commit("zero", "seed"); err != nil {
-		t.Fatal(err)
-	}
-	if err := repo.Fork("zero", "big"); err != nil {
-		t.Fatal(err)
-	}
-	// 被排除分支放 6 篇，保留分支只有 1 篇：数量差异让断言能分辨。
-	for i := 0; i < 6; i++ {
-		if err := repo.Write("big", fmt.Sprintf("2020-01-01/big-%d.md", i),
-			[]byte(fmt.Sprintf("大分支内容 BIG-%d\n", i)), gitstore.ModeContent); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := repo.Commit("big", "seed big"); err != nil {
-		t.Fatal(err)
-	}
-
-	srv, err := New(Config{
-		DataDir: dataDir, ConfigFile: filepath.Join(dataDir, "zero-memcp.toml"), Listen: "127.0.0.1:0",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = srv.Close() })
-	for i := 0; i < 400 && srv.indexProgressNow().Building(); i++ {
-		time.Sleep(25 * time.Millisecond)
-	}
-
-	srv.warmBodyCacheNow()
-	stored, _, _, _ := srv.bodies.stats()
-	// 保留分支 1 篇（+ SKILL.md 之类若存在）；被排除的 6 篇一篇都不该进来。
-	if stored > 2 {
-		t.Fatalf("被排除的分支不该被预热进正文缓存：stored=%d（保留分支只有 1 篇）", stored)
-	}
-	if stored == 0 {
-		t.Fatal("保留分支的内容应被预热（否则这条断言分不清「跳过」和「没跑」）")
-	}
-}

@@ -1,6 +1,9 @@
 package server
 
-import "strings"
+import (
+	"sort"
+	"strings"
+)
 
 // helpOverview 是空调用与 help 的默认输出：有什么、怎么选。
 //
@@ -11,6 +14,7 @@ func helpOverview() string {
 zero-memcp: persistent memory. Writes are stored locally and remain available after restart.
 
 put [<tree>] $TEXT           write to a tree (put --where [<tree>] probes destination without writing)
+round [<tree>] $ROUND        write a whole turn at once: {"q":…,"a":…,"t":[…]} into one round directory
 ref <tree> <addr>            add a reference to existing memory in a tree without copying its content
 recall <text> [--scope T] [--role q,a,t]  search; --role picks a layer of a turn (question / answer / reasoning)
 read <addr> [<addr>...]     read full text; a turn's directory gives the whole turn (q + a + reasoning)
@@ -85,11 +89,24 @@ func helpVerb(verb string) (string, bool) {
 }
 
 // helpAll 把所有动词的细节一次给全。
+//
+// 顺序与成员都从语法表来，不再手写一份清单：这里曾经是一个 42 项的
+// []string，而 zeroGrammar 有 55 个动词——apply、rule、tune、srecall 等
+// 13 个在 `help --all` 里根本没有页面。一份要手工跟着另一份走的列表，
+// 迟早会掉队，而掉队的那几个正好是最少被读到的。
+//
+// 排序按动词名，让同一份表在两次调用之间给出同一个顺序（map 遍历不保证）。
 func helpAll() string {
 	var b strings.Builder
 	b.WriteString(helpOverview())
-	b.WriteString("\n\n")
-	for _, v := range []string{"recall", "read", "grep", "log", "ls", "put", "ref", "write", "remind", "trees", "since", "status", "chmod", "lock", "unlock", "remote-key", "remote-secret", "remote", "fetch", "push", "sync", "merge", "commit", "diff", "branch", "tag", "cp", "mv", "delete", "erase", "replace", "archive", "reset", "acl", "role", "ledger", "config", "reload", "whoami", "users", "help"} {
+	names := make([]string, 0, 64)
+	for _, op := range zeroGrammar.Ops() {
+		if op.Detail != "" {
+			names = append(names, op.Name)
+		}
+	}
+	sort.Strings(names)
+	for _, v := range names {
 		if d, ok := helpVerb(v); ok {
 			b.WriteString("\n-- " + v + " ")
 			b.WriteString(strings.Repeat("-", max(0, 60-len(v))))

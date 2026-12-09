@@ -194,7 +194,26 @@ func (s *Server) maintain(done chan struct{}) {
 			// 锚点晚几十秒打上没有任何影响——它只是让下次启动便宜。
 			s.startAnchorWriter(projects)
 
-			s.checkExternalUpdates()
+			// 索引还在建（冷建或重建中）时不查外部推进。
+			//
+			// # 为什么必须门禁
+			//
+			// checkExternalUpdates 发现分支 head 动了会走 refreshBranches，
+			// 那条路把整条分支 AddBatch 进内存索引。冷建期间这么做是双重
+			// 浪费，而且结果会被丢掉：
+			//
+			//   ① 建完之后基座整个换上，refreshBranches 加进去的那批
+			//      要么与基座重复（查询时多走一遍去重），要么就是同内容。
+			//   ② 实测（2026-12-10 冷建 140753 篇）维护环加进来 9039 篇，
+			//      内存索引因此多占 113 MB，还触发了
+			//      「index mem layer overgrown (9039 docs > 8000); compacting now」
+			//      ——一次全量压缩，而它压掉的东西本来就不该存在。
+			//
+			// 冷建结束后 reconcileAfterAsyncScan 会补「扫描期间发生的写入」，
+			// 所以这里不查不会漏掉任何东西。
+			if p := s.indexProgressNow(); !p.Building() && p.Phase != "scanning" {
+				s.checkExternalUpdates()
+			}
 
 			// 定期把索引快照落盘：下次启动就不必重扫重分词。
 			//
@@ -209,7 +228,33 @@ func (s *Server) maintain(done chan struct{}) {
 			if !snapDone {
 				snapEvery = 60 * time.Second
 			}
-			if s.indexSnapshotDue(lastSnapAt, snapEvery) {
+			// mem 层堆到阈值就立刻合并，不等周期。
+			//
+			// # 为什么这一条必须有
+			//
+			// 索引是「disk 层只读基座 + mem 层新写入」两层。基座是
+			// mmap，查过的页才占内存；而 mem 层是普通的 Go 堆——
+			// 一篇文档一份 []Token，每个中文二元组一个独立 string，
+			// 实测每篇约 17 KB（2026-12-08：71804 篇 = 1223 MB，
+			// 其中分词串 1.09 GB、倒排 478 MB）。
+			//
+			// mem 层的**唯一**出口就是「写一份新基座，然后收缩」，
+			// 而早先那个出口只有十分钟一次的周期保存。于是任何一次
+			// 突发写入——外部 head 变化刷新 19 条分支、一次批量导入、
+			// 一条分支被重扫——都会把十几万篇塞进 mem 层，然后卡在
+			// 那儿十几分钟。实测就这么从 2.6 GB 涨到 5.1 GB，最后
+			// 被 OOM 杀掉（进程无声消失，日志没有报错）。
+			//
+			// 阈值取 8000 篇：约 140 MB，落在「手机装得下」的量级，
+			// 同时把 566 MB 的快照重写频率控制在「每 8000 篇一次」，
+			// 不会变成每次写盘都重写一遍。
+			const memDocLimit = 8000
+			overgrown := false
+			if ix := s.idxNow(); ix != nil && ix.MemDocs() > memDocLimit {
+				overgrown = true
+				s.logf("index mem layer overgrown (%d docs > %d); compacting now", ix.MemDocs(), memDocLimit)
+			}
+			if overgrown || s.indexSnapshotDue(lastSnapAt, snapEvery) {
 				if err := s.saveIndexSnapshot(); err != nil {
 					s.logf("index snapshot save failed: %v", err)
 				} else {
@@ -426,7 +471,17 @@ func (s *Server) checkExternalUpdates() {
 		for project, branches := range byProject {
 			s.refreshBranches(project, branches, "external head movement")
 		}
-		s.rememberTreeHeads()
+		// 水位只推进到**本轮真正扫过的那个 head**，用本轮比对时的快照，
+		// 不重新快照一遍。
+		//
+		// 这里曾经调用 rememberTreeHeads()，它重新读全部 refs 再写水位。
+		// 于是一个落在扫描窗口里的推进（扫描 96k 路径要 55 秒，另一台
+		// 机器的 push 完全可能正好落进来）会被记成「已看过」——它的内容
+		// 从没进过内存树，而下一轮比对又看不出差异，那条分支就一直隐形。
+		// 实测（2026-12-08，laptop）：main.chat 重扫的 55 秒内推了 main 和
+		// main.dev，日志里一行 refresh 都没有，read 能读（走 git），ls 读不到
+		// （走内存树）。症状与「写进去了但搜不到」同一类：不报错，只是搜不到。
+		s.recordScannedHeads(current, byProject)
 	}
 }
 

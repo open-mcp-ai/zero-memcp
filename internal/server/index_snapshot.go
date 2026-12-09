@@ -155,10 +155,65 @@ func (s *Server) tryLoadIndexSnapshot(defaultBranch string) bool {
 		}
 	}
 
-	idx, err := index.ReadBinary(index.SnapshotPath(dir))
-	if err != nil {
-		startupStage("reload: snapshot data unreadable (%v); full rebuild", err)
-		return false
+	// 优先用 zmb2 只读基座：mmap 打开，不解码进内存。
+	//
+	// # 为什么换掉 ReadBinary
+	//
+	// ReadBinary 把整个倒排表解码成 Go 对象：实测（2026-12-08）
+	// 140047 篇时占 2058 MB —— []Token 5944 万个 × 16B = 907 MB、
+	// postingEntry 3578 万条 × 24B = 819 MB，其余是地址表与词表。
+	// 这些全是**只读的常量表**，没有任何一项需要是可变的。
+	//
+	// zmb2 把同样的数据按「定宽偏移表 + 变长串区」摆好，于是它可以
+	// mmap 进来按偏移直读：查一个词是两次数组访问，不分配、不复制、
+	// 不进 Go 堆。常驻成本从 2058 MB 降到「真正被查到的那些页」——
+	// 没被搜过的词一个字节都不占。
+	//
+	// 新写入的东西塞不进只读映射，所以完整形态是两层：
+	// 「mem 层（本次运行新写的）+ disk 层（这份基座）」。读时先查
+	// mem 再查 disk，见 internal/index/diskindex.go。
+	idx := index.New()
+	// 文件名从头部取（换代写法，见 SnapshotHeader.DataFile）。
+	// 头部为空表示老快照，回落到固定名。
+	dataPath := index.SnapshotPathFor(dir, hdr.DataFile)
+	baseDocs, baseTerms, aerr := idx.AttachBase(dataPath)
+	if aerr != nil {
+		// 回落到 v1（gzip 的旧格式）：把它读进内存。
+		//
+		// 这条路径是为了让旧快照不用手工删除就能平滑过渡——读进来之后
+		// 下一次保存会写成 zmb2，再下次启动就走 mmap 了。
+		// 一次性代价是多占一次 2058 MB，而不是「启动即失效、重建 40 分钟」。
+		legacy, rerr := index.ReadBinary(dataPath)
+		if rerr != nil {
+			startupStage("reload: snapshot data unreadable (%v); full rebuild", rerr)
+			return false
+		}
+		startupStage("reload: legacy (gzip) snapshot adopted in memory; it will be rewritten as zmb2 on the next save")
+		idx = legacy
+	} else {
+		startupStage("reload: mmap'd index base: %d docs, %d terms (no decode into heap)", baseDocs, baseTerms)
+		// 删掉不再被头部引用的旧快照文件。
+		//
+		// 换代写法（每次保存写一个新文件名）会在磁盘上留下上一代
+		// 那份 566 MB。保存路径只删「它自己换下来的那一份」，而在
+		// 离线转换/手工替换之后，旧名字可能已经不在这条链上——
+		// 于是它永远留着。启动时扫一遍是唯一能兜住所有来源的地方。
+		//
+		// 此刻新基座已经挂上，旧文件没有任何映射，删它是安全的。
+		if ents, derr := os.ReadDir(dir); derr == nil {
+			for _, e := range ents {
+				name := e.Name()
+				if !strings.HasPrefix(name, "index-data.") || !strings.HasSuffix(name, ".bin") {
+					continue
+				}
+				if name == hdr.DataFile {
+					continue
+				}
+				if rerr := os.Remove(filepath.Join(dir, name)); rerr == nil {
+					startupStage("reload: removed superseded snapshot %s", name)
+				}
+			}
+		}
 	}
 	// 文档数不一致 → 治愈，不弃用。
 	//
@@ -284,7 +339,7 @@ func (s *Server) tryLoadIndexSnapshot(defaultBranch string) bool {
 	// 无条件跑也不亏：这条路只遍历内存里的 Blocks，不读盘。
 	liveDocs := 0
 	for _, t := range trees {
-		liveDocs += len(t.Indexable())
+		liveDocs += t.CountIndexable()
 	}
 	if rescanned > 0 {
 		startupStage("reload: %d branch(es) rescanned without a diff; aligning index to the new trees", rescanned)
@@ -319,6 +374,42 @@ func (s *Server) tryLoadIndexSnapshot(defaultBranch string) bool {
 
 	s.publishTrees(trees, idx)
 
+	// 启动对齐之后立刻把 mem 层收回去。
+	//
+	// # 为什么必须在这里做
+	//
+	// 回放差量（以及 heal 补的那些篇）全部落在 mem 层——那是一张
+	// 普通的 Go 堆上的 map，一篇文档一份 []Token。实测（2026-12-08）
+	// 某次启动回放了 16871 个变更，进程常驻从 2.6 GB 涨到 5.1 GB，
+	// 而**磁盘上的基座一点没变**：这些内容要等下一次快照保存
+	// （60 秒后首次、之后 10 分钟一次）才写进新基座并释放。
+	//
+	// 也就是说「mmap 基座把常驻压到 200 MB 级」的效果，在每次启动后
+	// 都要被这段窗口抵消十几分钟。移动端开着这十几分钟就直接被杀了。
+	//
+	// 这里紧跟对齐做一次「写新基座 + 收缩 mem 层」，把窗口关掉：
+	// 只有真出错（写盘失败）才退回到「等周期保存」的老行为。
+	if patched > 0 || added > 0 || removed > 0 {
+		if err := s.saveIndexSnapshot(); err != nil {
+			startupStage("reload: compaction after alignment failed (%v); mem layer will persist until the next periodic save", err)
+		} else {
+			startupStage("reload: compacted mem layer into the base right after alignment (%d docs now)", idx.Docs())
+			// 刚写出的快照与内存一致，指纹现在就记上，
+			// 免得 60 秒后的首次维护再原样写一遍。
+			snaps := make([]index.TreeSnapshot, 0, len(trees))
+			for _, t := range trees {
+				snaps = append(snaps, index.TreeSnapshot{
+					Project: t.Project, Branch: t.Branch,
+					Blocks: make([]index.BlockSnapshot, len(t.Blocks)),
+				})
+			}
+			fp := fingerprintOf(&index.SnapshotHeader{
+				Heads: current, Docs: idx.Docs(), Terms: idx.Terms(),
+			}, snaps).withMem(idx.MemDocs())
+			s.lastSnapFP.Store(&fp)
+		}
+	}
+
 	// 快照与内存完全一致时先把指纹记下。
 	//
 	// 不记的后果：每次启动后第一次维护（60 秒后）会把磁盘上那份
@@ -336,7 +427,7 @@ func (s *Server) tryLoadIndexSnapshot(defaultBranch string) bool {
 		}
 		fp := fingerprintOf(&index.SnapshotHeader{
 			Heads: current, Docs: idx.Docs(), Terms: idx.Terms(),
-		}, snaps)
+		}, snaps).withMem(idx.MemDocs())
 		s.lastSnapFP.Store(&fp)
 	}
 
@@ -381,7 +472,27 @@ func (s *Server) saveIndexSnapshot() error {
 type snapshotFingerprint struct {
 	docs  int
 	terms int
+	mem   int
 	sum   uint64
+}
+
+// withMem 补上 mem 层篇数。
+//
+// # 为什么必须进指纹
+//
+// docs 是「基座 + mem - 墓碑」，而**改写**一篇已存在的文档正好抵消：
+// 基座侧 -1、mem 侧 +1，总数一动不动。于是「mem 层堆了 7 万篇改写」
+// 这件事在 docs 上看不出来。
+//
+// 症状（2026-12-08 实测）：外部 head 变化刷新了 19 条分支，mem 层
+// 涨到 1223 MB，而维护环每次比对指纹都得出「内容没变」，直接
+// "index snapshot unchanged, skipped" —— mem 层于是永远不收缩，
+// 内存从 2.6 GB 涨到 5.1 GB，最后被 OOM 杀掉。
+//
+// 把 mem 篇数编进指纹，改写就等于改指纹，快照自己会作废重写。
+func (f snapshotFingerprint) withMem(mem int) snapshotFingerprint {
+	f.mem = mem
+	return f
 }
 
 func fingerprintOf(hdr *index.SnapshotHeader, treeSnaps []index.TreeSnapshot) snapshotFingerprint {
@@ -445,6 +556,20 @@ func (s *Server) saveIndexSnapshotForced(force bool) error {
 	// 早先这段必须持 s.mu.RLock()，因为 Index 内部是裸 map、
 	// 靠那把锁保护。教训记在这里：那把锁漏过两次，第二次是
 	// 进程直接没掉，没有任何 recover 机会。
+	// 索引还在建的时候不写快照。
+	//
+	// # 为什么
+	//
+	// 冷建期间维护环每 10 分钟跑一次，每次都把「建到一半的全量」写成
+	// 一份 344 MB 的文件：实测 140753 篇那次连写了 101376 / 118784 /
+	// 133120 三份（380 MB / 458 MB / 525 MB），峰值常驻因此多出 1 GB，
+	// 而这三份没有一份是完整的——下次启动会因为头部对不上而全部作废。
+	//
+	// 建完之后 Reload 自己会写一份正确的（它知道确切的文档数），
+	// 所以这里跳过不会有任何损失。
+	if p := s.indexProgressNow(); p.Building() || p.Phase == "scanning" {
+		return nil
+	}
 	ix := s.idxNow()
 	if ix == nil {
 		return nil
@@ -469,8 +594,6 @@ func (s *Server) saveIndexSnapshotForced(force bool) error {
 			Project: t.Project, Branch: t.Branch, Blocks: bs,
 		})
 	}
-	snap := ix.TakeSnapshot()
-
 	// heads 从仓库读，不从内存猜：内存里的 head 是「上次刷新时」的，
 	// 而快照必须精确记录「这份索引对应哪个 commit」。
 	for _, key := range trees {
@@ -497,8 +620,15 @@ func (s *Server) saveIndexSnapshotForced(force bool) error {
 	// 并发写入会让「账本」和「数据」差一两篇，下次启动就被判为损坏、
 	// 整份快照作废、全量冷建 40 分钟。同一份 snap 里的 Addrs/Terms
 	// 就是写进文件的那两样东西，用它们的长度记账，头部与数据永远同源。
+	// Docs/Terms 这里先取索引当前口径，只用于**指纹比对**（判断内容
+	// 有没有变）。写盘之后会用 WriteV2Merged 回报的真实计数覆盖它们，
+	// 保证头部与文件里真正写的东西同源。
+	//
+	// 早先这里用的是 TakeSnapshot() 的长度，而 TakeSnapshot 本身就是
+	// 几个 GB 的临时峰值。现在改成「指纹用估值、头部用回报值」：
+	// 指纹只要对「变没变」敏感即可，差一两篇不影响它的用途。
 	hdr := &index.SnapshotHeader{
-		Heads: heads, Docs: len(snap.Addrs), Terms: len(snap.Terms),
+		Heads: heads, Docs: ix.Docs(), Terms: ix.Terms(),
 		TreeFile:   "index-trees.gob",
 		IndexScope: s.indexScopeFingerprint(),
 	}
@@ -507,7 +637,7 @@ func (s *Server) saveIndexSnapshotForced(force bool) error {
 	// 重写一份一模一样的 205 MB 只是磨损磁盘。
 	//
 	// 退出路径传 force=true，因为发版靠的正是那一次。
-	fp := fingerprintOf(hdr, treeSnaps)
+	fp := fingerprintOf(hdr, treeSnaps).withMem(ix.MemDocs())
 	if !force {
 		if last := s.lastSnapFP.Load(); last != nil && *last == fp {
 			// 出声是故意的：不打这一行就无法区分「快照没变所以跳过」
@@ -524,17 +654,99 @@ func (s *Server) saveIndexSnapshotForced(force bool) error {
 	// 先写倒排表（紧凑格式），再写头部——头部的存在等于「这份快照可用」。
 	// 顺序反了的话，进程在两步之间被杀会留下「头部说有、数据却没有」。
 	// 锁外写盘：用的是刚才复制出来的 snap，不碰 *Index。
-	if err := index.WriteSnapshot(snap, index.SnapshotPath(dir)); err != nil {
+	// 写 zmb2（不带 gzip、可 mmap）。
+	//
+	// 与旧的 WriteSnapshot 相比有两点不同：
+	//
+	//  1. 不压缩。gzip 让文件从 344 MB 缩到 293 MB，但代价是
+	//     **无法随机访问**——只能整个解压成对象，那正是要消除的
+	//     2058 MB。无压缩换来按偏移直读，多占的 51 MB 在磁盘上，
+	//     不在内存里。
+	//  2. 写的是 Snapshot 的紧凑并行切片，不经过 RawView 的
+	//     map 套 map。后者在 140047 篇时要在内存里造 3578 万个
+	//     map 条目，写盘时峰值比索引本身还大——而这个函数存在的
+	//     意义就是「写盘不比索引更占内存」。
+	// 走流式合并写：直接 mmap 基座 + mem 层 → 输出缓冲区。
+	//
+	// # 为什么不用 snap（TakeSnapshot 的产物）
+	//
+	// TakeSnapshot → View() 会造 map 套 map：140047 篇时是 3578 万个
+	// map 条目，写一次快照就是几个 GB 的临时峰值。用几 GB 的峰值
+	// 去保存一份「本来就是为了省内存」的快照，等于白改。
+	//
+	// WriteV2Merged 两遍扫描、直接填预分配的缓冲区，峰值只有输出
+	// 本身（约 344 MB）。它自己处理两层的合并与墓碑过滤。
+	// 头部的计数必须来自「刚刚写了什么」，不是「写之前数了多少」。
+	// 两者之间隔着整个写盘过程，而索引是活的、随时可能被写入——
+	// 差一篇就让整份快照在下次启动时被判为损坏（实测代价 40 分钟冷建）。
+	// 新一代文件名：不覆盖正在被映射的那份（见 SnapshotHeader.DataFile）。
+	dataName := index.NextDataFileName()
+	dataPath := index.SnapshotPathFor(dir, dataName)
+	savedDocs, savedTerms, written, err := ix.WriteV2Merged(dataPath)
+	if err != nil {
 		return err
 	}
+	// 换下来的旧文件名：挂上新基座之后要删它（否则每代留一份 344MB）。
+	//
+	// 删除时机很关键：必须在**新映射建立、旧映射解除之后**。
+	// 提前删的话，正在读旧映射的查询会拿到已删除文件的页——Windows
+	// 上表现为访问冲突。所以顺序固定为：写新文件 → 挂新基座（内部
+	// 解除旧映射）→ 删旧文件。
+	oldName := ""
+	if oldHdr, herr := index.LoadSnapshotHeader(dir); herr == nil {
+		oldName = oldHdr.DataFile
+	}
+	hdr.Docs = savedDocs
+	hdr.Terms = savedTerms
+	hdr.DataFile = dataName
 	if err := index.SaveSnapshot(dir, hdr, nil); err != nil {
 		return err
 	}
-	s.lastSnapFP.Store(&fp)
-	if st, err := os.Stat(index.SnapshotPath(dir)); err == nil {
-		s.logf("index snapshot saved: %d docs, %d terms, %.1f MB",
-			hdr.Docs, hdr.Terms, float64(st.Size())/(1<<20))
+
+	// 把刚写出的文件挂成新基座，并收缩 mem 层。
+	//
+	// # 为什么这两步连在一起
+	//
+	// 新文件的内容 = 旧基座 + mem。所以挂上它之后，mem 层里那些
+	// 「已经被写进新基座」的文档就只是副本了——留着白占内存，还会让
+	// 每次合并查询多走一遍去重。不收缩的话，长期运行的实例 mem 层
+	// 会重新长回全量大小，这轮改造等于白做。
+	//
+	// 顺序不能反：先收缩再挂新基座的话，被清掉的 mem 文档在新基座里
+	// **还没有**，那一瞬间它们就查不到了。
+	//
+	// 收缩的判据是「两层对这篇文档的记录完全等价」（词序列/词数/
+	// 字节数/时间四项全同），那是可证明的等价——删除不可能改变任何
+	// 查询结果。并发改写会被这四项比对区分出来并保留在 mem 层。
+	if _, _, freed, tombs, err := ix.SwapToMergedBase(dataPath); err == nil {
+		if freed > 0 || tombs > 0 {
+			s.logf("index memory compacted: %d doc(s) handed over to the mmap base, %d tombstone(s) cleared; %d docs now",
+				freed, tombs, ix.Docs())
+		}
+		// 旧映射已在这一步解除，现在可以安全删掉上一代文件。
+		// 删失败不算错（可能是另一个进程正在读），只是占点磁盘。
+		if oldName != "" && oldName != dataName {
+			_ = os.Remove(index.SnapshotPathFor(dir, oldName))
+		}
+	} else {
+		// 挂不上不影响正确性：旧基座 + mem 层仍然服务全部查询，
+		// 只是下次启动会读到这份新文件（它本来就是完整内容）。
+		s.logf("index base swap after save failed (%v); continuing with the in-memory layer", err)
 	}
+
+	// 指纹要在**合并之后**重算并存下。
+	//
+	// 存合并前那一份的后果：上面刚把 mem 层收缩到 0，而 fp 里还记着
+	// 收缩前的 mem 篇数，于是下一次比对永远不相等——每 10 分钟把
+	// 566 MB 原样重写一遍。测试 TestIndexSnapshotSkippedWhenUnchanged
+	// 直接钉住这条（它就是为这轮改造写的守卫）。
+	//
+	// 重算必须用合并后的 mem 篇数：SwapToMergedBase 可能保留了几篇
+	// 并发改写的（与基座不等价），那些是真实残留，得算进去。
+	fp = fingerprintOf(hdr, treeSnaps).withMem(ix.MemDocs())
+	s.lastSnapFP.Store(&fp)
+	s.logf("index snapshot saved: %d docs, %d terms, %.1f MB",
+		hdr.Docs, hdr.Terms, float64(written)/(1<<20))
 	return nil
 }
 

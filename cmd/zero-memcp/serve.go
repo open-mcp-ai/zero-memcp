@@ -3,9 +3,12 @@ package main
 import (
 	"flag"
 	"fmt"
+	"github.com/open-mcp-ai/zero-memcp/internal/index"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -13,6 +16,59 @@ import (
 	"github.com/open-mcp-ai/zero-memcp/internal/server"
 	"github.com/open-mcp-ai/zero-memcp/internal/weights"
 )
+
+// tuneGC 按环境变量收紧 GC，让常驻内存贴近活数据而不是它的两倍。
+//
+// # 为什么必须显式设
+//
+// Go 默认 GOGC=100，意思是「堆涨到活数据的两倍才回收」。实测
+// （2026-12-08）活数据 5233 MB（pprof inuse_space 总计），而进程
+// WorkingSet 是 8480 MB —— 差的 3.2 GB 全是没被回收的垃圾，不是
+// 数据本身。一个「装得下手机」的服务不该有 3 GB 垃圾。
+//
+// GOMEMLIMIT 是 Go 1.19 起的软上限：给一个目标值，GC 会主动往回收，
+// 而不是被动等翻倍。设成活数据 + 余量，既能把 RSS 压下来，
+// 又不会因为设太小导致 GC 抖动（抖动会烧 CPU，比多占内存更糟）。
+//
+// 用环境变量而不是写死：不同机器余量不同（手机 512 MB 余量，
+// 开发机给 4 GB 都行），而这是部署参数，不是代码常量。
+func tuneGC() {
+	if v := strings.TrimSpace(os.Getenv("GOMEMLIMIT")); v != "" {
+		if n, err := parseBytes(v); err == nil && n > 0 {
+			debug.SetMemoryLimit(n)
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("GOGC")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			debug.SetGCPercent(n)
+		}
+	}
+}
+
+// parseBytes 解析 "1200MiB" / "800MB" / "1GiB" / 纯数字。
+//
+// 不引第三方库：只有这几个单位，五行够用。认不出就报错，
+// 不静默回落到默认值——静默回落会让「我明明设了上限」变成一句空话。
+func parseBytes(s string) (int64, error) {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	mult := int64(1)
+	for suffix, m := range map[string]int64{
+		"gib": 1 << 30, "gb": 1e9, "g": 1 << 30,
+		"mib": 1 << 20, "mb": 1e6, "m": 1 << 20,
+		"kib": 1 << 10, "kb": 1e3, "k": 1 << 10,
+	} {
+		if strings.HasSuffix(lower, suffix) {
+			lower = strings.TrimSpace(strings.TrimSuffix(lower, suffix))
+			mult = m
+			break
+		}
+	}
+	n, err := strconv.ParseFloat(lower, 64)
+	if err != nil {
+		return 0, fmt.Errorf("bad size %q", s)
+	}
+	return int64(n * float64(mult)), nil
+}
 
 // runServe 是默认行为：起服务。
 func runServe(args []string) int {
@@ -30,6 +86,17 @@ func runServe(args []string) int {
 		vecDir     = fs.String("vector-dir", "", "Vector cache directory (default: <data>/vectors)")
 	)
 	_ = fs.Parse(args)
+
+	tuneGC()
+
+	// 把「换基座等不到读者」这件事接到 stderr。
+	//
+	// index 包不依赖日志框架，只留一个注入点；不接的话这条唯一的
+	// 泄漏信号会静默消失，而它的表现是「内存缓慢上涨 + 每次换基座
+	// 卡 30 秒」——两个症状都不会自己指向借还计数。
+	index.SetBaseSwapLogger(func(format string, args ...any) {
+		fmt.Fprintf(os.Stderr, "zero-memcp: "+format+"\n", args...)
+	})
 
 	data := expandHome(*dataDir)
 	cfgPth := expandHome(*configFile)

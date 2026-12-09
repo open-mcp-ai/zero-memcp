@@ -196,8 +196,3 @@ func restorePayload(value string) string {
 	}
 	return out.String()
 }
-
-// ExpandArgs 是给 pkg/zeromem 等内嵌调用者使用的协议入口。
-func ExpandArgs(cmd string, vars map[string]string, args []string) (string, error) {
-	return expandArgs(cmd, vars, args)
-}

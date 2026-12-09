@@ -3,7 +3,7 @@ package server
 // 动词帮助页：每条动词的 Detail 常量。
 // 共用页面的动词（remote/fetch/push/sync/merge 等）共用一个常量。
 
-const detail_put = `put [<tree>] [--session <id>] [--where] $TEXT
+const detail_put = `put [<tree>] [--session <id>] [--where] [--at <RFC3339>] [--as <name>] $TEXT
 
 Store content in a memory tree. If no target is given, the service chooses a default destination based on the stream declaration in SKILL.md;
 when a tree path is specified, content is written as a new entry in that subtree.
@@ -18,6 +18,20 @@ Reference mode does not copy content:
 
 Probe destination without writing:
   cmd:  put --where [<tree>]
+
+Write one piece of a turn instead of a standalone entry:
+  cmd: put notes/todo --at 2026-11-11T11:30:32.322+08:00 --as q.md $TEXT
+
+--at <RFC3339> names which turn this piece belongs to: the same --at always
+lands in the same turn directory, and does not consume a sequence number.
+--as <name> is this piece's file name inside that turn directory (q.md, a.md,
+t/000.md). It must be a relative path inside the turn, and it requires --at.
+
+The point of both is that a turn's pieces must share one directory: read on
+that directory reassembles the whole turn, and recall uses it to say "same
+turn". Leaving the directory name to the caller would be a copy of the server's
+layout, and a copy drifts. round (see 'help round') writes a whole turn in one
+call and is usually what you want instead.
 
 A successful write returns: ok <address> (<project>@<branch>:<path>; base <sha>)
 The FIRST token after "ok " is the address to read back; the parenthetical is context,
@@ -294,9 +308,23 @@ provide native grep and there is no need to switch tools.
 --scope narrows the search; use project, project@branch, or project@branch/subtree:
 As the memory tree grows, an unscoped search can return matches from projects unrelated to the current task.
 
+**A pattern containing '|' must be passed through vars or args.** The '|' character
+is the output-pipe operator ('| head [N]' / '| tail [N]' / '| less'), so an inline
+pattern with alternation is parsed as a pipeline and rejected:
+
+    grep 'a|b'            -> error: unsupported pipe stage
+    grep $RE  vars={"RE":"a|b"}          -> works
+    grep $1   args=["a|b"]               -> works
+
+The DSL line is split into pipe stages *before* variables are substituted, so a
+reference in the command is opaque to the parser and the real pattern only appears
+after it has already been tokenised. This is also why payloads go through vars:
+data never becomes syntax.
+
 Example: grep 1729
     grep 1729 --scope proj/memories
     grep func.*Server --scope proj/notes@main/rules
+    grep $RE --scope proj/notes@main/rules    vars={"RE":"职责|巡逻"}
 `
 
 const detail_log = `

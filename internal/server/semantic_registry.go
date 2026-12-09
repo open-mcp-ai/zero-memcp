@@ -143,6 +143,28 @@ func (s *Server) loadLiveIndexes() {
 		if p.IndexDir != "" {
 			dir = s.semanticDir + "/" + p.IndexDir
 		}
+		// 主链已经载入过同一个模型：直接复用那份索引对象。
+		//
+		// # 为什么必须复用而不是再 load 一次
+		//
+		// LoadRev 会把全部分片解码进内存分块（140047 × 1024 × 4B = 547 MB）。
+		// 再 load 一次就是再吃 547 MB，而两份内容完全相同。
+		//
+		// 实测（2026-12-08）：pprof 里 vecindex.loadFrom 占 1112 MB ——
+		// 正好是 547 的两倍。这一份纯重复，没有任何功能价值。
+		//
+		// 复用还有一个正确性好处：两处指向同一个 Index 时，增量写入
+		// （流式索引往 s.semantic 里 Add）对多路检索立即可见；
+		// 两份独立副本则会出现「主链搜得到、多路搜不到」的静默不一致。
+		if act := s.semantic.getActive(); act != nil && act.idx != nil &&
+			primaryEmb != nil && primaryEmb.Name() == emb.Name() &&
+			act.idx.Dim() == emb.Dim() && act.idx.Len() > 0 {
+			li := &liveIndex{key: vecindex.ModelKeyFor(emb.Name(), embed.Revision(emb)), model: emb.Name(), rev: embed.Revision(emb), lang: p.Lang, dir: dir, emb: emb}
+			li.store(act.idx)
+			s.liveIdx.put(li)
+			s.logf("semantic: multi-index %s shares the primary index (%d vectors)", emb.Name(), act.idx.Len())
+			continue
+		}
 		ix, _, lerr := vecindex.LoadRev(dir, emb.Name(), embed.Revision(emb))
 		if lerr != nil {
 			// 出声：目录里没东西不是错误（首次运行必然如此），
@@ -170,12 +192,12 @@ func (s *Server) loadLiveIndexes() {
 // 为什么不是「先判语言、只查那一路」：本项目最常见的查询是
 // 「中文叙述夹英文标识符」，按语言硬路由一定会漏。两路都查 + 按名次
 // 融合，漏掉的概率最小，代价只是多一次嵌入调用。
-func (s *Server) semanticSearchAll(query string) []vecindex.Hit {
+func (s *Server) semanticSearchAll(query string, floor float64) []vecindex.Hit {
 	lists := make([][]vecindex.Hit, 0, 2)
 	cands := s.liveIdx.all()
 	if len(cands) == 0 {
 		// 回落到上一版的单索引路径（老部署没有 [[semantic.provider]] 列表）。
-		if hits := s.semanticSearch(query); len(hits) > 0 {
+		if hits := s.semanticSearch(query, floor); len(hits) > 0 {
 			return hits
 		}
 		return nil
@@ -186,7 +208,7 @@ func (s *Server) semanticSearchAll(query string) []vecindex.Hit {
 			s.logf("semantic: index %s skipped this query: %v", li.model, err)
 			continue
 		}
-		hits := li.index().Search(qv, 30, semanticMinScore)
+		hits := li.index().Search(qv, 30, float32(floor))
 		if len(hits) > 0 {
 			lists = append(lists, hits)
 		}

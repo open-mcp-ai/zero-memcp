@@ -62,10 +62,11 @@ func TestHealByMembershipNotByCount(t *testing.T) {
 	// 断言写入磁盘的快照确实是「计数相等、集合不等」——
 	// 否则这个测试会退化成「计数不等」那条早就覆盖过的情况，锁不住任何东西。
 	dir := filepath.Join(dataDir, "system", "indexsnap")
-	snap, err := index.ReadBinary(index.SnapshotPath(dir))
+	snap, err := index.OpenSnapshotFile(currentDataPath(t, dataDir))
 	if err != nil {
 		t.Fatalf("read index snapshot: %v", err)
 	}
+	defer snap.Close()
 	trees, err := index.LoadTrees(dir)
 	if err != nil {
 		t.Fatalf("load tree snapshot: %v", err)
@@ -82,10 +83,14 @@ func TestHealByMembershipNotByCount(t *testing.T) {
 		t.Fatalf("前置条件不成立：计数已经不等了（索引 %d vs 树 %d），锁不住「计数相等」的情形",
 			snap.Docs(), live)
 	}
-	if _, ok := snap.AllDocs()[ghost]; !ok {
+	inFile := map[string]bool{}
+	for _, a := range snap.AllDocs() {
+		inFile[a] = true
+	}
+	if !inFile[ghost] {
 		t.Fatal("前置条件不成立：幽灵没进快照文件")
 	}
-	if _, ok := snap.AllDocs()["blackegg/me@fact:lost.md"]; ok {
+	if inFile["blackegg/me@fact:lost.md"] {
 		t.Fatal("前置条件不成立：真数据还在快照文件里")
 	}
 

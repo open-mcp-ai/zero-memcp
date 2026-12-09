@@ -99,7 +99,7 @@ func TestMultiIndexFanOutAndRRF(t *testing.T) {
 		t.Fatalf("应当同时持有 2 套索引，实际 %d", got)
 	}
 
-	hits := srv.semanticSearchAll("中文记忆片段 english memory slice")
+	hits := srv.semanticSearchAll("中文记忆片段 english memory slice", semanticMinScore)
 	if len(hits) == 0 {
 		t.Fatal("多索引扇出没有任何命中")
 	}

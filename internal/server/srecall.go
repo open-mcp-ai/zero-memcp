@@ -84,6 +84,14 @@ func layerOfAddr(addr string) string {
 	if !ok {
 		return ""
 	}
+	// 会话数据的路径是 `sessions/<session>/<原路径>`，多出来的两段会让下面的
+	// 「第一段目录」规则判成 "sessions"——所有轮次外的文件（thought 切片、
+	// 旧桶里的文档）塌进同一层，分层 RRF 静默退化。先剥掉这两段再判。
+	if rest, ok := strings.CutPrefix(path, "sessions/"); ok {
+		if i := strings.Index(rest, "/"); i > 0 {
+			path = rest[i+1:]
+		}
+	}
 	dir, base := pathDirBase(path)
 
 	// 轮次部件：父目录是轮次 id（q.md / a.md），或祖父目录是（t/000.md）。
@@ -204,7 +212,10 @@ func (s *Server) execSRecall(rest string, c Caller) (TermResult, error) {
 	qLang := langdetect.Detect(query)
 
 	// 1) 向量路：多索引并存时各查各的再按名次融合，单索引退回原路径
-	vHits := s.semanticSearchAll(query)
+	// 语义阈值走 tune（`tune set semantic_min=N`）：它是「语义路要不要
+	// 交出这条」的唯一判据，紧一档筛掉无关，松一档放进跨语言正解。
+	tn := s.tuningNow(c)
+	vHits := s.semanticSearchAll(query, tn.SemanticMinScore)
 
 	// 2) BM25 路：照常在当前凭证可见范围内跑
 	allowedHit := func(addr string) bool {

@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -35,6 +36,41 @@ type roundAnchor struct {
 
 func (s *Server) writeNoteGit(kind, text, session, source string, c Caller, explicit, treePrefix string) (addr, project, branch string, newBranch bool, err error) {
 	return s.writeNoteGitAt(kind, text, session, source, c, explicit, treePrefix, nil)
+}
+
+// sanitizeSession 把一个自由文本的会话 id 变成安全的路径段。
+//
+// 会话 id 由调用方给（dsh 给的是 UUID，测试给的是任意串），它要当
+// 目录名就必须先过一遍：路径分隔符、`..`、控制字符、超长都得挡掉。
+// 不做这一步的后果不是报错，而是写到意料之外的位置——那是最难查的
+// 一类 bug，因为它看起来「写入成功」。
+//
+// 允许的字符集故意收窄到 [A-Za-z0-9._-]：UUID、时间戳、常见的
+// `sess-1` / `dog9-0` 全部原样保留（路径可读，人能直接照着 ls）。
+// 其余字节按 %XX 编码，编码后可逆、不产生分隔符。
+// 超过 96 字节时改用前缀 + sha256 短码：长 id 会把路径顶到
+// Windows 的 260 字符上限，而截断不加哈希会撞车。
+func sanitizeSession(session string) string {
+	session = strings.TrimSpace(session)
+	if session == "" {
+		return ""
+	}
+	var b strings.Builder
+	for i := 0; i < len(session); i++ {
+		c := session[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '.', c == '_', c == '-':
+			b.WriteByte(c)
+		default:
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	out := b.String()
+	if len(out) <= 96 {
+		return out
+	}
+	sum := sha256.Sum256([]byte(session))
+	return out[:64] + "-" + hex.EncodeToString(sum[:8])
 }
 
 func (s *Server) writeNoteGitAt(kind, text, session, source string, c Caller, explicit, treePrefix string, anchor *roundAnchor) (addr, project, branch string, newBranch bool, err error) {
@@ -158,21 +194,61 @@ func (s *Server) writeNoteGitAt(kind, text, session, source string, c Caller, ex
 		// 绝不产生越界槽号（那会让路径随时间倒退）。
 		slot = maxSlot
 	}
-	path := now.Format("2006-01-02") + "/" + fmt.Sprintf("%03d", slot) + "/" + stamp
-	// 树前缀把切片放进指定子树：树路径即语义，不另设 kind 分类。
-	if treePrefix = strings.Trim(treePrefix, "/"); treePrefix != "" {
-		// 树前缀已经以日期结尾时不再叠日期。
-		//
-		// 写入目标的写法是自由的（贴合 `record` 也贴合 `record/2026-12-05`），
-		// 而无条件拼日期会把后者变成 `record/2026-12-05/2026-12-05/…`：
-		// 同一层意思说两遍，路径越走越深，而调用方只能从地址看出不对劲。
-		// 他先写了日期就是要写在那一天，尊重它比纠正它便宜。
-		if base := treePrefix[strings.LastIndex(treePrefix, "/")+1:]; looksLikeDate(base) {
-			path = treePrefix + "/" + fmt.Sprintf("%03d", slot) + "/" + stamp
-		} else {
-			path = treePrefix + "/" + path
+	// 会话写进独立的顶层命名空间：
+	// `sessions/<session>/<日期>/<槽>/<轮次id>/<文件>`。
+	//
+	// # 为什么不再用 ses.md 侧挂文件
+	//
+	// 早先会话 id 写在轮次目录的 ses.md 里（内容寻址，git 天然去重）。
+	// 这个设计的代价实测是致命的：`log --session <id>` 得先建一张全量
+	// path->hash 表才知道哪一轮属于哪条会话，而 main.chat 的 96,072 条
+	// 路径要 **38.6 秒**（逐层解压 tree 对象），加逐轮判定共 43–72 秒。
+	// 会话 id 又不在索引里（进了会污染检索），也不完整出现在内存树里
+	// （refreshPath 只更新被写的那个文件，实测 main.chat 的 ses.md 数量
+	// 为 0、dogfood.0 有 20 多轮却只有 1 个）。
+	//
+	// 写进路径之后三件事同时解决：查询变成前缀定位 O(命中)、写入不再多
+	// 一个文件、路径即事实不可能出现「20 轮只有 1 个 ses.md」。
+	//
+	// # 为什么单独开 sessions/ 顶层
+	//
+	// `record/`、`thought/` 装的是**非会话**内容（实测 main.chat 里
+	// thought 67,504 条、record 24,473 条），它们的路径保持原样不动。
+	// 会话单独一层，两件事互不干扰：`ls sessions/` 是「有哪些会话」，
+	// `ls record/` 还是「最近记了什么」。
+	//
+	// # 为什么会话目录下直接就是时间桶（不再夹一层 record/）
+	//
+	// 会话目录里的东西**本来就只有一种**：这一轮的存档。再夹一层
+	// `record/` 是把「记录的种类」说第二遍，而它带不来任何区分度——
+	// 实测 main.chat 的 35,993 条会话路径下 100% 都在 record/ 里。
+	// 更早的版本把层名留在里面是为了 `...@branch:record` 这类带路径的
+	// scope，但仓库里一个都没配（grep 过全部 toml/json/yml）：persona
+	// 用的都是不带路径的 scope。所以这一层是为一个不存在的用法付代价。
+	//
+	// 非轮次的会话内容（配不上轮次的思维链等）仍留在 thought/ 下：
+	// 它们确实不是「某一轮」，需要与时间桶区分开。
+	//
+	// 轮次目录名本身没变，所以 isRoundDirName / roundDirOf 都不用改。
+	stampPath := now.Format("2006-01-02") + "/" + fmt.Sprintf("%03d", slot) + "/" + stamp
+	var path string
+	if sess := sanitizeSession(session); sess != "" {
+		path = "sessions/" + sess + "/" + stampPath
+	} else {
+		// 非会话写入：路径与之前完全一致，存量一条都不用搬。
+		path = stampPath
+		if treePrefix = strings.Trim(treePrefix, "/"); treePrefix != "" {
+			// 前缀已经以日期结尾时不再叠日期：`record` 与 `record/2026-12-05`
+			// 都是合理写法，无条件拼日期会把后者变成
+			// `record/2026-12-05/2026-12-05/…`——同一层意思说两遍。
+			if looksLikeDate(pathBase(treePrefix)) {
+				path = treePrefix + "/" + fmt.Sprintf("%03d", slot) + "/" + stamp
+			} else {
+				path = treePrefix + "/" + path
+			}
 		}
 	}
+
 	// 轮次相对名接在**时间戳之后**：`<树>/<日期>/<槽>/<轮次id>/q.md`。
 	//
 	// 位置不能反过来（`<树>/q.md/<日期>/…`）：轮次目录必须是第一层间隔，
@@ -189,7 +265,22 @@ func (s *Server) writeNoteGitAt(kind, text, session, source string, c Caller, ex
 	// 表里的路径可能已经不存在了（刚被 delete 掉），此时穿透去真写。
 	// 没这一步的话，删除后重写会返回一个不存在的地址，紧接着的回读校验
 	// 报 "write reported success but … cannot be read back"。
-	dk := s.dedupKey(targetProject, writeBranch, treePrefix, body)
+	//
+	// 锚定写入（--at/--as）的指纹里必须带上 path。
+	//
+	// 只拿正文当指纹会把**不同的片**判成同一片：实测 round 写
+	// {"q":"同一段文字","a":"同一段文字","t":["同一段文字"]}，
+	// 回复说 3 片都写了，read 回来只剩问那一片——因为 a.md 与 t/000.md
+	// 命中 q.md 的指纹，两次写入被当作重复跳过了。中间没有任何一句报错。
+	//
+	// 带 path 之后三种情形都对：同一路径同一正文（重试）= 幂等跳过；
+	// 同一路径不同正文（改稿）= 真写；不同路径同一正文（片名不同）
+	// = 真写。第三条正是上面的 bug。
+	dkText := body
+	if anchor != nil {
+		dkText = path + "\x00" + body
+	}
+	dk := s.dedupKey(targetProject, writeBranch, treePrefix, dkText)
 	if prev, ok := s.dedup.Load(dk); ok {
 		if p, _ := prev.(string); p != "" {
 			switch _, rerr := repo.Read(writeBranch, strings.TrimPrefix(p, targetProject+"/")); rerr {
@@ -218,7 +309,7 @@ func (s *Server) writeNoteGitAt(kind, text, session, source string, c Caller, ex
 	// 一个字节都不用再存。
 	// 摆放分两种，取决于这一篇是不是轮次的部件：
 	//
-	//	轮次部件（带 anchor）-> 目录级 src.md / ses.md，一轮一份
+	//	轮次部件（带 anchor）-> 目录级 src.md，一轮一份（会话在路径里）
 	//	其它（随笔、文档）   -> 同名 .meta，一篇一份
 	//
 	// 轮次为什么必须目录级：一轮有 N 个思维链片，每片一份 .meta 就是
@@ -230,7 +321,7 @@ func (s *Server) writeNoteGitAt(kind, text, session, source string, c Caller, ex
 	if anchor != nil && anchor.Name != "" {
 		// 轮次目录可能是父目录，也可能是祖父——`t/000.md` 的父目录是 `t/`。
 		// 早先用 LastIndex 取父目录，于是思维链片的出处写进了轮次目录下面的
-		// `t/`，一轮因此有两个 src.md、两个 ses.md，而读取时只会命中一个。
+		// `t/`，一轮因此有两个 src.md，而读取时只会命中一个。
 		roundDir := roundDirOf(path)
 		if roundDir == "" {
 			roundDir = path
@@ -254,9 +345,6 @@ func (s *Server) writeNoteGitAt(kind, text, session, source string, c Caller, ex
 		}
 		if source != "" {
 			writeIfAbsent(roundDir+"/src.md", source+"\n")
-		}
-		if session != "" {
-			writeIfAbsent(roundDir+"/ses.md", session+"\n")
 		}
 	} else {
 		metaPath := strings.TrimSuffix(path, ".md") + ".meta"

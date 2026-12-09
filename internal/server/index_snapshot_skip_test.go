@@ -1,7 +1,6 @@
 package server
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -31,29 +30,20 @@ func TestIndexSnapshotSkippedWhenUnchanged(t *testing.T) {
 		t.Fatalf("commit: %v", err)
 	}
 
-	binPath := filepath.Join(dataDir, "system", "indexsnap", "index-data.bin")
-
 	if err := srv.saveIndexSnapshot(); err != nil {
 		t.Fatalf("first save: %v", err)
 	}
-	st1, err := os.Stat(binPath)
-	if err != nil {
-		t.Fatalf("第一次该写出快照: %v", err)
-	}
+	// 换代写法下「有没有重写」不能看 mtime（每代一个新文件名），
+	// 而要看头部指向的文件名有没有变——它变了就说明真的写了一份新的。
+	name1 := currentDataName(t, dataDir)
 
-	// 隔开时间戳：靠 mtime 区分「重写了」和「没碰」。
 	time.Sleep(20 * time.Millisecond)
 
 	if err := srv.saveIndexSnapshot(); err != nil {
 		t.Fatalf("second save: %v", err)
 	}
-	st2, err := os.Stat(binPath)
-	if err != nil {
-		t.Fatalf("stat: %v", err)
-	}
-	if !st2.ModTime().Equal(st1.ModTime()) {
-		t.Fatalf("内容没变却重写了快照：mtime %v -> %v（线上代价是每 13.7 分钟 205 MB）",
-			st1.ModTime(), st2.ModTime())
+	if name2 := currentDataName(t, dataDir); name2 != name1 {
+		t.Fatalf("内容没变却重写了快照：%s -> %s（线上代价是每 13.7 分钟 344 MB）", name1, name2)
 	}
 }
 
@@ -71,11 +61,7 @@ func TestIndexSnapshotWrittenWhenChanged(t *testing.T) {
 	if err := srv.saveIndexSnapshot(); err != nil {
 		t.Fatalf("first save: %v", err)
 	}
-	binPath := filepath.Join(dataDir, "system", "indexsnap", "index-data.bin")
-	st1, err := os.Stat(binPath)
-	if err != nil {
-		t.Fatalf("stat: %v", err)
-	}
+	name1 := currentDataName(t, dataDir)
 
 	if _, err := callMCP(t, srv, tok, "write blackegg/me@fact:b.md -- zzz-after-change"); err != nil {
 		t.Fatalf("write: %v", err)
@@ -88,11 +74,7 @@ func TestIndexSnapshotWrittenWhenChanged(t *testing.T) {
 	if err := srv.saveIndexSnapshot(); err != nil {
 		t.Fatalf("second save: %v", err)
 	}
-	st2, err := os.Stat(binPath)
-	if err != nil {
-		t.Fatalf("stat: %v", err)
-	}
-	if st2.ModTime().Equal(st1.ModTime()) {
+	if name2 := currentDataName(t, dataDir); name2 == name1 {
 		t.Fatal("内容变了却没重写快照——下次启动会少一篇文档")
 	}
 }
@@ -112,21 +94,13 @@ func TestIndexSnapshotForcedOnShutdown(t *testing.T) {
 	if err := srv.saveIndexSnapshot(); err != nil {
 		t.Fatalf("first save: %v", err)
 	}
-	binPath := filepath.Join(dataDir, "system", "indexsnap", "index-data.bin")
-	st1, err := os.Stat(binPath)
-	if err != nil {
-		t.Fatalf("stat: %v", err)
-	}
+	name1 := currentDataName(t, dataDir)
 	time.Sleep(20 * time.Millisecond)
 
 	if err := srv.saveIndexSnapshotForced(true); err != nil {
 		t.Fatalf("forced save: %v", err)
 	}
-	st2, err := os.Stat(binPath)
-	if err != nil {
-		t.Fatalf("stat: %v", err)
-	}
-	if st2.ModTime().Equal(st1.ModTime()) {
+	if name2 := currentDataName(t, dataDir); name2 == name1 {
 		t.Fatal("退出路径被指纹拦住了——发版后下次启动要全量冷建")
 	}
 }
@@ -162,4 +136,26 @@ func TestSnapshotFingerprintOrderIndependent(t *testing.T) {
 	if base == fingerprintOf(&index.SnapshotHeader{Heads: map[string]string{"z@m": "b"}, Docs: 1, Terms: 1}, nil) {
 		t.Fatal("head 动了指纹没变")
 	}
+}
+
+// currentDataPath 返回当前这一代倒排表的路径。
+//
+// 快照改成「每代一个新文件名」了（见 index.SnapshotHeader.DataFile）：
+// 旧写法（固定 index-data.bin + 改名覆盖）在文件正被 mmap 时会被
+// Windows 拒绝，而两层结构的保存恰好就发生在那样的时刻。
+// 所以测试也必须跟着头部走，不能再写死文件名。
+func currentDataName(t *testing.T, dataDir string) string {
+	t.Helper()
+	dir := filepath.Join(dataDir, "system", "indexsnap")
+	hdr, err := index.LoadSnapshotHeader(dir)
+	if err != nil {
+		t.Fatalf("load header: %v", err)
+	}
+	return hdr.DataFile
+}
+
+// currentDataPath 是 currentDataName 的路径版。
+func currentDataPath(t *testing.T, dataDir string) string {
+	t.Helper()
+	return index.SnapshotPathFor(filepath.Join(dataDir, "system", "indexsnap"), currentDataName(t, dataDir))
 }

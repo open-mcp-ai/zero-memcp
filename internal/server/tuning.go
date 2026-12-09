@@ -37,8 +37,27 @@ type Tuning struct {
 	MinCoverage float64
 	// PreviewRatio 是「够得上的」分数线：低于首条这个比例不给预览。默认 0.8。
 	PreviewRatio float64
+	// PreviewSeats 是「分数已融合成 RRF 量纲」时给正文的席位数。默认 3。
+	//
+	// 为什么单列一个键而不是复用 PreviewRatio：RRF 分只有两档
+	// （双路命中 ≈2/61、单路命中 ≈1/61），比值恒为 2:1，任何 ratio>0.5
+	// 的阈值都只会留下第一条。量纲换了，判据就得换，而换了的那个数
+	// 同样是「读真实输出才能定」的——所以它也得能在会话里调。
+	PreviewSeats int
 	// RelatedPerWord 是每个查询词带出多少个联想词。默认 8。
 	RelatedPerWord int
+	// SemanticMinScore 是向量命中的最低余弦相似度。默认 0.35。
+	//
+	// 它决定「语义路要不要把这条交给调用方」，是检索质量最直接的一档：
+	// 调低会放进无关内容，调高会筛掉跨语言的正确答案（那是语义路存在
+	// 的理由）。实测分布：无关 0.19~0.30，跨语言正解 0.45，同语言相关 0.50~0.60。
+	SemanticMinScore float64
+	// LsMaxEntries 是 ls 一次最多列出的条目数。默认 50。
+	LsMaxEntries int
+	// GrepFilesLimit 是 grep -l 清单的条数上限。默认 200。
+	GrepFilesLimit int
+	// PipeLines 是 `| head` / `| tail` 不给数字时的默认行数。默认 10。
+	PipeLines int
 	// Frag 是碎片判据的门槛。
 	Frag wordgraph.Thresholds
 }
@@ -46,12 +65,17 @@ type Tuning struct {
 // DefaultTuning 是出厂门槛。
 func DefaultTuning() Tuning {
 	return Tuning{
-		RecallTop:      recallTop,
-		RecallPool:     recallPool,
-		MinCoverage:    recallMinCoverage,
-		PreviewRatio:   recallPreviewRatio,
-		RelatedPerWord: relatedPerWord,
-		Frag:           wordgraph.DefaultThresholds(),
+		RecallTop:        recallTop,
+		RecallPool:       recallPool,
+		MinCoverage:      recallMinCoverage,
+		PreviewRatio:     recallPreviewRatio,
+		PreviewSeats:     recallPreviewSeats,
+		RelatedPerWord:   relatedPerWord,
+		SemanticMinScore: semanticMinScore,
+		LsMaxEntries:     lsMaxEntries,
+		GrepFilesLimit:   grepFilesLimit,
+		PipeLines:        pipeDefaultLines,
+		Frag:             wordgraph.DefaultThresholds(),
 	}
 }
 
@@ -70,8 +94,48 @@ func (t Tuning) normalized() Tuning {
 	if t.PreviewRatio <= 0 || t.PreviewRatio > 1 {
 		t.PreviewRatio = d.PreviewRatio
 	}
+	if t.PreviewSeats <= 0 {
+		t.PreviewSeats = d.PreviewSeats
+	}
 	if t.RelatedPerWord <= 0 {
 		t.RelatedPerWord = d.RelatedPerWord
+	}
+	if t.SemanticMinScore <= 0 || t.SemanticMinScore > 1 {
+		t.SemanticMinScore = d.SemanticMinScore
+	}
+	if t.LsMaxEntries <= 0 {
+		t.LsMaxEntries = d.LsMaxEntries
+	}
+	if t.GrepFilesLimit <= 0 {
+		t.GrepFilesLimit = d.GrepFilesLimit
+	}
+	if t.PipeLines <= 0 {
+		t.PipeLines = d.PipeLines
+	}
+	// Frag 之前一直没在这里补默认值：它的零值来自「配置文件里没写这几档」，
+	// 而 DefaultTuning 有值。结果 `tune` 回显把 frag_dependent/frag_cooccur
+	// 显示成 0，`tune set` 一次就把它们抹成 0 再存回去——图上的门槛从此
+	// 变成「0 = 每次都用包级常量」，静默回到写死状态（实测 2026-12-10）。
+	if t.Frag.FragmentRatio <= 0 || t.Frag.FragmentRatio > 1 {
+		t.Frag.FragmentRatio = d.Frag.FragmentRatio
+	}
+	if t.Frag.FragmentSample <= 0 {
+		t.Frag.FragmentSample = d.Frag.FragmentSample
+	}
+	if t.Frag.MinIdenticalDocFreq <= 0 {
+		t.Frag.MinIdenticalDocFreq = d.Frag.MinIdenticalDocFreq
+	}
+	// MinIndependentLife 的 0 与「没配」不可分（acl 的 JSON omitempty
+	// 让两者都是 0），所以约定 0 = 用出厂值。想让候选词「只要独立出现过
+	// 就算真词」时写 frag_min_life=0 会被补回 3——想要那个效果写 1。
+	if t.Frag.MinIndependentLife <= 0 {
+		t.Frag.MinIndependentLife = d.Frag.MinIndependentLife
+	}
+	if t.Frag.DependentRatio <= 0 || t.Frag.DependentRatio > 1 {
+		t.Frag.DependentRatio = d.Frag.DependentRatio
+	}
+	if t.Frag.CooccurSample <= 0 {
+		t.Frag.CooccurSample = d.Frag.CooccurSample
 	}
 	return t
 }
@@ -102,16 +166,23 @@ func (s *Server) baseTuning() Tuning {
 // roleTuning 把 role 上的覆盖转成 Tuning。
 func roleTuning(rt acl.RoleTuning) Tuning {
 	return Tuning{
-		RecallTop:      rt.RecallTop,
-		RecallPool:     rt.RecallPool,
-		MinCoverage:    rt.MinCoverage,
-		PreviewRatio:   rt.PreviewRatio,
-		RelatedPerWord: rt.RelatedPerWord,
+		RecallTop:        rt.RecallTop,
+		RecallPool:       rt.RecallPool,
+		MinCoverage:      rt.MinCoverage,
+		PreviewRatio:     rt.PreviewRatio,
+		PreviewSeats:     rt.PreviewSeats,
+		RelatedPerWord:   rt.RelatedPerWord,
+		SemanticMinScore: rt.SemanticMin,
+		LsMaxEntries:     rt.LsMax,
+		GrepFilesLimit:   rt.GrepFiles,
+		PipeLines:        rt.PipeLines,
 		Frag: wordgraph.Thresholds{
 			FragmentRatio:       rt.FragRatio,
 			FragmentSample:      rt.FragSample,
 			MinIdenticalDocFreq: rt.FragMinDocFreq,
 			MinIndependentLife:  rt.FragMinLife,
+			DependentRatio:      rt.FragDependent,
+			CooccurSample:       rt.FragCooccur,
 		},
 	}
 }
@@ -138,8 +209,23 @@ func mergeTuning(base, over Tuning) Tuning {
 	if over.PreviewRatio > 0 {
 		base.PreviewRatio = over.PreviewRatio
 	}
+	if over.PreviewSeats > 0 {
+		base.PreviewSeats = over.PreviewSeats
+	}
 	if over.RelatedPerWord > 0 {
 		base.RelatedPerWord = over.RelatedPerWord
+	}
+	if over.SemanticMinScore > 0 {
+		base.SemanticMinScore = over.SemanticMinScore
+	}
+	if over.LsMaxEntries > 0 {
+		base.LsMaxEntries = over.LsMaxEntries
+	}
+	if over.GrepFilesLimit > 0 {
+		base.GrepFilesLimit = over.GrepFilesLimit
+	}
+	if over.PipeLines > 0 {
+		base.PipeLines = over.PipeLines
 	}
 	if over.Frag.FragmentRatio > 0 {
 		base.Frag.FragmentRatio = over.Frag.FragmentRatio
@@ -153,6 +239,12 @@ func mergeTuning(base, over Tuning) Tuning {
 	if over.Frag.MinIndependentLife > 0 {
 		base.Frag.MinIndependentLife = over.Frag.MinIndependentLife
 	}
+	if over.Frag.DependentRatio > 0 {
+		base.Frag.DependentRatio = over.Frag.DependentRatio
+	}
+	if over.Frag.CooccurSample > 0 {
+		base.Frag.CooccurSample = over.Frag.CooccurSample
+	}
 	return base
 }
 
@@ -163,28 +255,37 @@ func tuningLine(t Tuning) string {
 		"pool=" + strconv.Itoa(t.RecallPool),
 		"min_coverage=" + trimFloat(t.MinCoverage),
 		"preview_ratio=" + trimFloat(t.PreviewRatio),
+		"preview_seats=" + strconv.Itoa(t.PreviewSeats),
 		"related_per_word=" + strconv.Itoa(t.RelatedPerWord),
+		"semantic_min=" + trimFloat(t.SemanticMinScore),
+		"ls_max=" + strconv.Itoa(t.LsMaxEntries),
+		"grep_files=" + strconv.Itoa(t.GrepFilesLimit),
+		"pipe_lines=" + strconv.Itoa(t.PipeLines),
 		"frag_ratio=" + trimFloat(t.Frag.FragmentRatio),
 		"frag_sample=" + strconv.Itoa(t.Frag.FragmentSample),
 		"frag_min_docfreq=" + strconv.Itoa(t.Frag.MinIdenticalDocFreq),
 		"frag_min_life=" + strconv.Itoa(t.Frag.MinIndependentLife),
+		"frag_dependent=" + trimFloat(t.Frag.DependentRatio),
+		"frag_cooccur=" + strconv.Itoa(t.Frag.CooccurSample),
 	}, " ")
 }
 
 // tuneKeys 是 `tune` 动词认的键。名字与 role 上 JSON 的字段一一对应，
 // 这样同一句话在命令行与 roles.json 里读起来是同一个东西。
 var tuneKeys = []string{
-	"top", "pool", "min_coverage", "preview_ratio", "related_per_word",
+	"top", "pool", "min_coverage", "preview_ratio", "preview_seats", "related_per_word",
+	"semantic_min", "ls_max", "grep_files", "pipe_lines",
 	"frag_ratio", "frag_sample", "frag_min_docfreq", "frag_min_life",
+	"frag_dependent", "frag_cooccur",
 }
 
 // tuneUsage 是错误里给的用法。写全，别让人去猜键名。
-const tuneUsage = `usage:
+var tuneUsage = `usage:
   tune                                 show the thresholds in effect
   tune set <key>=<value> [<key>=<value> ...]        change the server defaults (root)
   tune role <name> set <key>=<value> ...            change one role's thresholds (root)
   tune role <name> clear                            drop that role's overrides (root)
-keys: ` + "top pool min_coverage preview_ratio related_per_word frag_ratio frag_sample frag_min_docfreq frag_min_life"
+keys: ` + strings.Join(tuneKeys, " ")
 
 // execTune 实现 tune 动词：看门槛、改门槛。
 //
@@ -305,11 +406,18 @@ func roleTuningOf(t Tuning) acl.RoleTuning {
 		RecallPool:     t.RecallPool,
 		MinCoverage:    t.MinCoverage,
 		PreviewRatio:   t.PreviewRatio,
+		PreviewSeats:   t.PreviewSeats,
 		RelatedPerWord: t.RelatedPerWord,
+		SemanticMin:    t.SemanticMinScore,
+		LsMax:          t.LsMaxEntries,
+		GrepFiles:      t.GrepFilesLimit,
+		PipeLines:      t.PipeLines,
 		FragRatio:      t.Frag.FragmentRatio,
 		FragSample:     t.Frag.FragmentSample,
 		FragMinDocFreq: t.Frag.MinIdenticalDocFreq,
 		FragMinLife:    t.Frag.MinIndependentLife,
+		FragDependent:  t.Frag.DependentRatio,
+		FragCooccur:    t.Frag.CooccurSample,
 	}
 }
 
@@ -353,11 +461,36 @@ func applyTuneKV(cur acl.RoleTuning, kv string) (acl.RoleTuning, error) {
 				return cur, errors.New("preview_ratio must be in (0, 1]")
 			}
 			cur.PreviewRatio = f
+		case "preview_seats":
+			if iv < 1 {
+				return cur, errors.New("preview_seats must be >= 1")
+			}
+			cur.PreviewSeats = iv
 		case "related_per_word":
 			if iv < 1 {
 				return cur, errors.New("related_per_word must be >= 1")
 			}
 			cur.RelatedPerWord = iv
+		case "semantic_min":
+			if f <= 0 || f > 1 {
+				return cur, errors.New("semantic_min must be in (0, 1]")
+			}
+			cur.SemanticMin = f
+		case "ls_max":
+			if iv < 1 {
+				return cur, errors.New("ls_max must be >= 1")
+			}
+			cur.LsMax = iv
+		case "grep_files":
+			if iv < 1 {
+				return cur, errors.New("grep_files must be >= 1")
+			}
+			cur.GrepFiles = iv
+		case "pipe_lines":
+			if iv < 1 {
+				return cur, errors.New("pipe_lines must be >= 1")
+			}
+			cur.PipeLines = iv
 		case "frag_ratio":
 			if f <= 0 || f > 1 {
 				return cur, errors.New("frag_ratio must be in (0, 1]")
@@ -378,6 +511,16 @@ func applyTuneKV(cur acl.RoleTuning, kv string) (acl.RoleTuning, error) {
 				return cur, errors.New("frag_min_life must be >= 0")
 			}
 			cur.FragMinLife = iv
+		case "frag_dependent":
+			if f <= 0 || f > 1 {
+				return cur, errors.New("frag_dependent must be in (0, 1]")
+			}
+			cur.FragDependent = f
+		case "frag_cooccur":
+			if iv < 1 {
+				return cur, errors.New("frag_cooccur must be >= 1")
+			}
+			cur.FragCooccur = iv
 		default:
 			return cur, fmt.Errorf("unknown key %q\n%s", k, tuneUsage)
 		}
@@ -429,3 +572,9 @@ func (s *Server) loadTuning() {
 	}
 	s.logf("tuning: %s", tuningLine(t))
 }
+
+// grepFilesLimit 是 grep -l 清单的条数上限（出厂值，运行时可 tune）。
+const grepFilesLimit = 200
+
+// pipeDefaultLines 是 `| head` / `| tail` 不给数字时的默认行数。
+const pipeDefaultLines = 10

@@ -84,11 +84,18 @@ type RoleTuning struct {
 	RecallPool     int     `json:"recall_pool,omitempty"`
 	MinCoverage    float64 `json:"min_coverage,omitempty"`
 	PreviewRatio   float64 `json:"preview_ratio,omitempty"`
+	PreviewSeats   int     `json:"preview_seats,omitempty"`
+	SemanticMin    float64 `json:"semantic_min,omitempty"`
+	LsMax          int     `json:"ls_max,omitempty"`
+	GrepFiles      int     `json:"grep_files,omitempty"`
+	PipeLines      int     `json:"pipe_lines,omitempty"`
 	RelatedPerWord int     `json:"related_per_word,omitempty"`
 	FragRatio      float64 `json:"frag_ratio,omitempty"`
 	FragSample     int     `json:"frag_sample,omitempty"`
 	FragMinDocFreq int     `json:"frag_min_docfreq,omitempty"`
 	FragMinLife    int     `json:"frag_min_life,omitempty"`
+	FragDependent  float64 `json:"frag_dependent,omitempty"`
+	FragCooccur    int     `json:"frag_cooccur,omitempty"`
 }
 
 // Copy 返回一份深拷贝，避免调用方改到 store 里的条目。

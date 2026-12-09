@@ -121,20 +121,36 @@ func (s *Server) latestDayWith(c Caller, scopeMatch func(string) bool) string {
 }
 
 // parseDayRange 解析 ls 的 --since / --until（只到天，含两端）。
+//
+// 接受两种形状：绝对日期（2026-11-20）和相对时长（30d / 12h / 90m）。
+// 后者是实测（2026-12-10）加上的：模型第一次写的就是 `ls --since 30d`，
+// 报了一句「expected a date like 2026-11-20」之后才改成绝对日期。
+// 而「最近 30 天」本就是这个参数最自然的用法，不应该逼调用方自己算日期。
 func parseDayRange(since, until string) (time.Time, time.Time, error) {
 	var lo, hi time.Time
-	if s := strings.TrimSpace(since); s != "" {
-		t, err := time.ParseInLocation("2006-01-02", s, time.Local)
-		if err != nil {
-			return lo, hi, fmt.Errorf("--since: expected a date like 2026-11-20, got %q", s)
+	// parseBound 先试绝对日期，再试相对时长（相对时长 = 今天减去它）。
+	parseBound := func(flag, s string) (time.Time, error) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return time.Time{}, nil
 		}
+		if t, err := time.ParseInLocation("2006-01-02", s, time.Local); err == nil {
+			return t, nil
+		}
+		if d, err := parseAge(s); err == nil {
+			now := time.Now()
+			return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local).Add(-d), nil
+		}
+		return time.Time{}, fmt.Errorf("%s: expected a date like 2026-11-20 or a duration like 30d, got %q", flag, s)
+	}
+	if t, err := parseBound("--since", since); err != nil {
+		return lo, hi, err
+	} else {
 		lo = t
 	}
-	if s := strings.TrimSpace(until); s != "" {
-		t, err := time.ParseInLocation("2006-01-02", s, time.Local)
-		if err != nil {
-			return lo, hi, fmt.Errorf("--until: expected a date like 2026-11-25, got %q", s)
-		}
+	if t, err := parseBound("--until", until); err != nil {
+		return lo, hi, err
+	} else {
 		hi = t
 	}
 	if !lo.IsZero() && !hi.IsZero() && hi.Before(lo) {

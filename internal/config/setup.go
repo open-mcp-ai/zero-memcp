@@ -217,7 +217,7 @@ enabled = true
 min_idf = 2.2
 min_df  = 3
 max_df  = 30000
-warm    = true
+# warm    = false   # 全库预热在 14 万篇的库上要几十小时，默认关闭
 
 `)
 	user := s.resolveUser()

@@ -30,7 +30,7 @@ func (s *Server) uiOverview(w http.ResponseWriter, r *http.Request) {
 	for _, t := range s.treeList() {
 		projects[t.Project] += len(t.Blocks)
 		branches[t.Project+"@"+t.Branch]++
-		docs += len(t.Indexable())
+		docs += t.CountIndexable()
 	}
 	terms := s.idxNow().Terms()
 

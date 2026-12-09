@@ -11,25 +11,30 @@ import (
 // 症状很轻——`help commit` 回一句「没有 commit 这个动词」，
 // 而动词本身工作正常，所以谁都不会当成 bug 报上来。
 //
-// 维护方式：新增动词时把名字加进 dispatchVerbs。
+// 成员从 zeroGrammar 来，不再手写一份。手写的那份就是它要防的东西：
+// 它自己缺 round、apply、rule、tune，所以那几个动词加进来时这条测试
+// 一声不吐——一份要跟着另一份走的列表，防不住它自己掉队。
+//
+// internalOps 是唯一的例外表：它们是被别的动词调用的内部子操作
+// （`diff --name-only` 底下的 added/modified…），用户不会直接写，
+// 所以没有词条是对的。
 func TestEveryDispatchedVerbHasHelp(t *testing.T) {
-	// 与 server.go 的 switch verb 保持一致（不含内部/调试动词）。
-	dispatchVerbs := []string{
-		"help", "recall", "read", "put", "remind", "trees", "since",
-		"remote-key", "remote-secret", "remote", "fetch", "push", "sync",
-		"branch", "tag", "cp", "mv", "chmod", "delete", "erase", "replace",
-		"lock", "unlock", "archive", "reset", "diff", "ref",
-		"commit", "write", "config", "reload", "whoami", "users", "status", "grep", "log", "ls", "ledger", "role",
+	internalOps := map[string]bool{
+		"srecall": true, "deleted": true, "conflict": true, "merged": true,
+		"ahead": true, "modified": true, "added": true, "content": true,
+		"initialize": true,
 	}
-
-	for _, v := range dispatchVerbs {
-		detail, ok := helpVerb(v)
+	for _, op := range zeroGrammar.Ops() {
+		if internalOps[op.Name] {
+			continue
+		}
+		detail, ok := helpVerb(op.Name)
 		if !ok {
-			t.Errorf("动词 %q 有实现但没有 help 词条（help %s 会报「没有这个动词」）", v, v)
+			t.Errorf("动词 %q 有实现但没有 help 词条（help %s 会报「没有这个动词」）", op.Name, op.Name)
 			continue
 		}
 		if strings.TrimSpace(detail) == "" {
-			t.Errorf("动词 %q 的 help 词条是空的", v)
+			t.Errorf("动词 %q 的 help 词条是空的", op.Name)
 		}
 	}
 }
@@ -37,9 +42,12 @@ func TestEveryDispatchedVerbHasHelp(t *testing.T) {
 // help --all 必须把每个有词条的动词都带上，而不是漏掉几个。
 func TestHelpAllCoversEveryVerb(t *testing.T) {
 	all := helpAll()
-	for _, v := range []string{"commit", "diff", "branch", "tag", "cp", "mv", "delete", "archive", "reset", "ref", "write", "grep"} {
-		if !strings.Contains(all, "-- "+v+" ") {
-			t.Errorf("help --all 缺少 %q 的章节", v)
+	for _, op := range zeroGrammar.Ops() {
+		if op.Detail == "" {
+			continue
+		}
+		if !strings.Contains(all, "-- "+op.Name+" ") {
+			t.Errorf("help --all 缺少 %q 的章节", op.Name)
 		}
 	}
 }

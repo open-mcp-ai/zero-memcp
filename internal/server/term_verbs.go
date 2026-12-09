@@ -288,6 +288,16 @@ var zeroGrammar = term.NewGrammar(dataWordsAreTheCallers([]term.Op{
 		Usage:       "write <p>@<br>/<path> $TEXT",
 	},
 	{
+		Name:           "round",
+		Detail:         detail_round,
+		Kind:           term.KindPayload,
+		Target:         true,
+		TargetOptional: true,
+		PayloadType:    term.PayloadVar,
+		Flags:          []string{"at", "session"},
+		Usage:          "round [<tree>] [--at <RFC3339>] [--session <id>] $ROUND",
+	},
+	{
 		Name:        "apply",
 		Detail:      detail_apply,
 		Kind:        term.KindPayload,
@@ -387,7 +397,17 @@ var zeroGrammar = term.NewGrammar(dataWordsAreTheCallers([]term.Op{
 		Name:   "help",
 		Detail: detail_help,
 		Kind:   term.KindFlags,
-		Usage:  "help [<verb>]",
+		// --all 必须声明，否则它到不了分发层。
+		//
+		// 实测（2026-12-08）：`help --all` 回的是「unknown flag for help: --all」
+		// ——而 helpOverview 里就写着这一行，server.go 的 case "help" 也早就
+		// 处理了它。文档、分发、语法表三处只差了一层声明，而这一层在最后，
+		// 所以整条路一次都没通。
+		//
+		// Valueless 让下一个词不被当成 --all 的值。
+		Flags:     []string{"all"},
+		Valueless: []string{"all"},
+		Usage:     "help [<verb>] [--all]",
 	},
 	{
 		Name:   "whoami",
@@ -605,8 +625,7 @@ func reconstructCmd(st directive.Statement) string {
 	if st.Op != "" {
 		parts = append(parts, st.Op)
 	}
-	// 哨兵剥掉：动词看到的是它原本的无 target 形式。
-	if st.Target != "" && st.Target != noTargetSentinel {
+	if st.Target != "" {
 		parts = append(parts, st.Target)
 	}
 

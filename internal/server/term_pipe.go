@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/open-mcp-ai/termcp/term"
 )
 
 // pipeStage 表示语句末尾的一步轻量输出管道（issue #6）。
@@ -56,6 +58,24 @@ func parseCommandPipes(cmd string) (stmts []pipedStmt, ops []string, hasPipe boo
 		for _, r := range segs[1:] {
 			st, perr := parsePipeStage(r)
 			if perr != nil {
+				// 左侧动词收自由文本时，这个 `|` 几乎一定是正则的「或」，
+				// 不是管道。语法层直接拒掉，并只给一条正确写法。
+				//
+				// 实测（2026-12-10，8 问验证）：模型在 `grep 身份|自我介绍|我是谁`
+				// 和 `grep 贴吧.*职责|贴吧.*巡逻` 上连撞两次。只回
+				// "unsupported pipe stage" 它不知道该改什么——下一条还是错的。
+				//
+				// 为什么必须在语法层拒，而不是放行后再猜：
+				// 管道切分发生在变量替换**之前**，所以只有「整词引用」这一种
+				// 写法能让解析器看不见正则（`grep $RE` 的 $RE 对它是不可见的）。
+				// 内联正则无论长什么样都已经被切开了，没有正确的补法。
+				if v := firstWord(left); freeTextVerbs[v] {
+					return nil, nil, false, invalidf(map[string]any{"verb": v, "pipe": r},
+						"%s takes free text as its argument, so '|' here reads as a regex alternation and is not "+
+							"supported inline: the line is split into pipe stages before variables are substituted. "+
+							"Pass the pattern through vars or args instead - %s $RE with vars={\"RE\":%q}, "+
+							"or %s $1 with args=[%q]", v, v, strings.TrimSpace(raw), v, strings.TrimSpace(raw))
+				}
 				return nil, nil, false, perr
 			}
 			stages = append(stages, st)
@@ -80,6 +100,45 @@ func stripCommandPipes(cmd string) string {
 		parts[i] = st.left
 	}
 	return rebuildChain(parts, ops)
+}
+
+// statementOps 给出「这一行会执行哪些动词」，供端口白名单判定。
+//
+// 优先用 termcp 解析出的 plan（它理解语句结构，能正确处理引号、
+// 变量、条件分支）；plan 不可用时（termcp 不认识 zero 的动词，
+// 这是常态）回落到逐语句取首词。
+//
+// # 为什么必须兜底
+//
+// zero-memcp 的动词 termcp 一个都不认识：Parse("put x $T") 返回
+// "unknown directive: put"、plan==nil。如果那时放弃检查，只读端口的
+// 白名单对**所有** zero 动词都不生效——实测（2026-12-09）
+// TestIssue6LightweightOutputPipes 里一条 `put x $B | head 1` 就从
+// allow=["read","grep",…] 的端口上执行成功并写入了数据。
+//
+// 这不是「更聪明的解析」，而是安全边界上的方向选择：宁可错杀。
+// 取首词会漏掉什么？只有「首词不是动词」的写法——而 zero 的语法里
+// 动词永远是第一个词（没有前置修饰、没有前缀选项），所以不会漏。
+func statementOps(cmd string, plan *term.File) []string {
+	if plan != nil {
+		ops := make([]string, 0, len(plan.Statements))
+		for _, st := range plan.Statements {
+			if st.Op != "" {
+				ops = append(ops, st.Op)
+			}
+		}
+		if len(ops) > 0 {
+			return ops
+		}
+	}
+	stmts, _ := splitTopLevelStatements(cmd)
+	ops := make([]string, 0, len(stmts))
+	for _, st := range stmts {
+		if f := strings.Fields(st); len(f) > 0 {
+			ops = append(ops, f[0])
+		}
+	}
+	return ops
 }
 
 func rebuildChain(parts, ops []string) string {
@@ -130,7 +189,7 @@ func parsePipeStage(raw string) (pipeStage, error) {
 }
 
 func parseLineCount(op string, args []string) (int, error) {
-	const defLines = 10
+	const defLines = pipeDefaultLines
 	switch len(args) {
 	case 0:
 		return defLines, nil
@@ -319,4 +378,28 @@ func splitSinglePipes(stmt string) []string {
 	}
 	out = append(out, cur.String())
 	return out
+}
+
+// firstWord 取一行语句的动词。
+func firstWord(line string) string {
+	f := strings.Fields(line)
+	if len(f) == 0 {
+		return ""
+	}
+	return f[0]
+}
+
+// freeTextVerbs 是「参数是自由文本」的动词。
+//
+// 它们的参数里可以合法出现正则、空格、标点，因此 `|` 在它们的参数里
+// 不是管道，而是数据的一部分。管道切分发生在变量替换之前，所以内联
+// 写出来必然被切开——只有走引用（$RE / $1）解析器才看不见它。
+//
+// 这份表只用来**把错误说清楚**，不用来放行：判定为自由文本动词时，
+// 仍然拒绝，只是拒绝的理由从「不认识的管道阶段」换成
+// 「这个参数必须走 vars」。
+var freeTextVerbs = map[string]bool{
+	"grep":    true,
+	"recall":  true,
+	"srecall": true,
 }

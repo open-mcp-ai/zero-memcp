@@ -19,16 +19,16 @@ func TestRoleMixedEntries(t *testing.T) {
 		perm uint8
 		want bool
 	}{
-		{"law/00-who-speaks.md", 4, true},   // 读规则
-		{"law/00-who-speaks.md", 2, false},  // 写规则 -> 拒
-		{"law", 2, false},                   // 规则目录本身 -> 拒
-		{"laws/x.md", 2, true},              // 前缀不误伤（laws != law/）
+		{"law/00-who-speaks.md", 4, true},  // 读规则
+		{"law/00-who-speaks.md", 2, false}, // 写规则 -> 拒
+		{"law", 2, false},                  // 规则目录本身 -> 拒
+		{"laws/x.md", 2, true},             // 前缀不误伤（laws != law/）
 		{"round/2026-11-11/x/q.md", 4, true},
 		{"round/2026-11-11/x/q.md", 2, false}, // 写轮次 -> 拒
-		{"note/a.md", 2, true},              // 随笔可写
+		{"note/a.md", 2, true},                // 随笔可写
 		{"fact/a.md", 2, true},
 		{"entities/x.md", 2, true},
-		{"", 2, true},                       // 分支级：命中空 path 那条
+		{"", 2, true}, // 分支级：命中空 path 那条
 	}
 	for _, c := range cases {
 		if got := r.Allows("zero", "main.chat", c.path, c.perm); got != c.want {

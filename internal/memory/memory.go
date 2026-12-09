@@ -189,6 +189,37 @@ func (t *Tree) Injectable() []Block {
 }
 
 // Indexable 返回全部进索引的块。
+// CountIndexable 数一下有多少块进倒排索引，不分配切片。
+//
+// # 为什么不能写 len(t.Indexable())
+//
+// Indexable() 返回的是 []Block **值拷贝**，而 Block 有 112 字节。
+// 14 万块就是 15.7 MB——只为得到一个整数。而这条路在 status /
+// docs 统计里被反复调用（实测 pprof：这条分配每次 14 MB 上下）。
+//
+// 原地遍历同样重要：语义增量、grep、快照对齐都在热路径上走它。
+func (t *Tree) CountIndexable() int {
+	n := 0
+	for _, b := range t.Blocks {
+		if b.Indexable() {
+			n++
+		}
+	}
+	return n
+}
+
+// EachIndexable 原地遍历可索引块。fn 返回 false 可提前结束。
+func (t *Tree) EachIndexable(fn func(Block) bool) {
+	for _, b := range t.Blocks {
+		if !b.Indexable() {
+			continue
+		}
+		if !fn(b) {
+			return
+		}
+	}
+}
+
 func (t *Tree) Indexable() []Block {
 	var out []Block
 	for _, b := range t.Blocks {

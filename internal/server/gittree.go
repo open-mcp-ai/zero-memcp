@@ -288,7 +288,7 @@ func (s *Server) makeBlocksParallel(repo *gitstore.Repo, project, branch string,
 					}
 					return r.Read(branch, path)
 				}
-				out[i] = s.makeBlock(project, branch, e, readInitial)
+				out[i] = s.makeBlockKeep(project, branch, e, readInitial, false)
 				// 扫描完后把 Block.Read 闭包换回「按路径读」：
 				// 稳态下的后续读取必须先看工作层，能读到之后写入的未提交改动。
 				out[i].Read = func() ([]byte, error) {
@@ -311,6 +311,24 @@ func (s *Server) makeBlocksParallel(repo *gitstore.Repo, project, branch string,
 // 早先它们调 refreshBranch，整条分支 5233 个文件全部重读重分词，
 // 一次 write 要 19 秒。而它们真正改变的只有一个文件。
 func (s *Server) makeBlock(project, branch string, e gitstore.Entry, read func() ([]byte, error)) memory.Block {
+	return s.makeBlockKeep(project, branch, e, read, true)
+}
+
+// makeBlockKeep 是 makeBlock 的可控版本：keep 决定正文是否留在块里。
+//
+// # 为什么扫描期必须不保留
+//
+// 扫描期一次性给整库每一块都存正文（实测 140753 块），于是「扫描」这一步
+// 的常驻内存等于整个语料。那不是必需的：正文只在一处用到，就是紧接着的
+// 分词，而分词是逐块流式的——读完一块分完就能扔。
+//
+// 早先保留它是为了省一次读盘（「判定要用，索引阶段也要用」），而磁盘上
+// 这些是 Git 对象，解压一次约 1ms。用 1ms × 140753 换整库正文常驻内存，
+// 在桌面端还能忍，在手机上就是起不来。
+//
+// 增量路径（write/delete 的 refreshBranch）要 keep=true：它们只碰一个
+// 文件，省下的这一次读相对整轮开销有意义，而块数只有 1。
+func (s *Server) makeBlockKeep(project, branch string, e gitstore.Entry, read func() ([]byte, error), keep bool) memory.Block {
 	block := memory.Block{
 		Project: project,
 		Branch:  branch,
@@ -322,12 +340,9 @@ func (s *Server) makeBlock(project, branch string, e gitstore.Entry, read func()
 	}
 
 	data, rerr := read()
-	if rerr == nil {
-		// 只读一次：判定要用，索引阶段也要用。
-		//
-		// 早先这里读一次判 frontmatter，索引阶段 readBlock 再读一次——
-		// 同一个文件读两遍。库里 24,000 块绝大多数是 .md，
-		// 启动时这一倍的白读直接摊在不可用窗口里。
+	if rerr == nil && keep {
+		// 正文只在「扫描后紧接着分词」这段窗口里有价值。扫描期不留
+		// （见 makeBlockKeep 的说明），增量路径留（那一次省的是整轮）。
 		block.Body = data
 	}
 	_, rule, hidden := classifyContent(project, e.Path, data, e.Mode)
@@ -586,18 +601,38 @@ func (s *Server) refreshBranch(project, branch string) error {
 
 	idx := s.idxNow()
 	if idx != nil {
-		// 先把旧分支的全部 doc 撇掉，再按新树加回去。
+		// 先算差集，再只对差集做撤与加。
 		//
-		// 先撇后加并不是为了「消息一致」这种抽象理由，而是旧树里被删掉的
-		// 路径必须从索引里消失——否则症状是「文件删了但还能 recall 到」。
-		var oldAddrs []string
+		// 被删掉的路径必须从索引里消失——否则症状是「文件删了但还能
+		// recall 到」。但「变了多少」和「分支多大」是两件事，早先的实现
+		// 把它们混为一谈（整条分支全删全加）。
+		//
+		// 旧分支的 (地址 → blob OID)。
+		//
+		// OID 是内容哈希，所以「OID 没变」等价于「这篇文档一个字节都没变」，
+		// 属于 git 层的保证，不是我们的推测。用它做差集，让「重建这条
+		// 分支」的代价从「分支大小」降到「变更大小」。
+		prev := map[string]string{}
 		for _, old := range s.treeList() {
 			if old.Project != project || old.Branch != branch {
 				continue
 			}
 			for _, blk := range old.Indexable() {
-				oldAddrs = append(oldAddrs, blk.ID())
+				prev[blk.ID()] = blk.Hash
 			}
+		}
+		// 现在这条分支上有哪些地址（内容是否变化后面再分）。
+		cur := map[string]string{}
+		for _, blk := range tree.Indexable() {
+			cur[blk.ID()] = blk.Hash
+		}
+		// 要撤的：被删掉的 + 内容变了的。
+		var oldAddrs []string
+		for addr, h := range prev {
+			if nh, still := cur[addr]; still && nh == h {
+				continue // 内容没动，索引里那份仍然正确，留着
+			}
+			oldAddrs = append(oldAddrs, addr)
 		}
 		// 批量版本：逐条 Remove 在 20k 块上测得 4m33s，按词聚合后 2.7s。
 		// 这个差别不是优化级别的，是「同步一次就卡十分钟」级别的——
@@ -606,8 +641,31 @@ func (s *Server) refreshBranch(project, branch string) error {
 		idx.RemoveBatch(oldAddrs)
 
 		if s.branchIndexed(project, branch) {
-			docs := make([]index.BatchDoc, 0, len(tree.Blocks))
+			// 只重加**内容真的变了**的块。
+			//
+			// # 为什么不能整条分支全删全加
+			//
+			// 旧做法是「撇掉整条分支的全部 doc，再按新树全部加回去」。
+			// 正确，但代价与「变了多少」无关，只与「分支多大」成正比。
+			// 于是外部 head 一推进（另一台机器同步、agent 提交），一条
+			// 51375 篇的分支就要把 51375 篇全部解压、分词、塞进 mem 层
+			// ——实测（2026-12-09）启动后 mem 层堆到 51375 篇、705 MB，
+			// 而这次推进实际只改了十几篇。
+			//
+			// mem 层是 Go 堆（每篇一份 []Token，约 17 KB），它唯一的
+			// 出口是「写快照 + 收缩」。把整条分支灌进去，就是让内存
+			// 随「分支大小」涨，而不是随「变更大小」涨——这正是
+			// 「常驻压到 200 MB」做不到的原因。
+			//
+			// 判据用 Hash：它是 blob 的 OID，内容变则 Hash 变（git 保证）。
+			// 拿不到旧树时退回全加（正确性优先——宁愿多算，不能漏）。
+			docs := make([]index.BatchDoc, 0, len(oldAddrs)+16)
+			unchanged := 0
 			for _, blk := range tree.Indexable() {
+				if h, had := prev[blk.ID()]; had && h == blk.Hash {
+					unchanged++
+					continue
+				}
 				data, rerr := s.readBlock(blk)
 				if rerr != nil {
 					continue
@@ -617,6 +675,10 @@ func (s *Server) refreshBranch(project, branch string) error {
 					stamp = at
 				}
 				docs = append(docs, index.BatchDoc{Addr: blk.ID(), Text: string(data), ModTime: stamp})
+			}
+			if unchanged > 0 {
+				s.logf("incremental refresh %s@%s: %d block(s) unchanged, %d to re-index",
+					project, branch, unchanged, len(docs))
 			}
 			if len(docs) > 0 {
 				idx.AddBatch(docs, runtime.NumCPU())

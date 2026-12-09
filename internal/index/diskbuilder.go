@@ -92,6 +92,12 @@ func NewDiskBuilder(tmpDir string) (*DiskBuilder, error) {
 	if tmpDir == "" {
 		tmpDir = os.TempDir()
 	}
+	// 目录可能还不存在：全新数据目录的第一次冷建就走这条路
+	// （data/system/indexsnap/ 此前只在「保存快照」时才被顺带创建，
+	// 而冷建发生在任何快照存在之前）。
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		return nil, err
+	}
 	tf, err := os.CreateTemp(tmpDir, "zmb2-tok-*.spill")
 	if err != nil {
 		return nil, err

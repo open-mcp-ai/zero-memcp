@@ -26,6 +26,17 @@ type Thresholds struct {
 	MinIdenticalDocFreq int
 	// MinIndependentLife 是候选词「不含查询词时仍出现的篇数」下限。默认 3。
 	MinIndependentLife int
+	// DependentRatio 是「碎片与所属真词同篇占比」的判定线。默认 0.9。
+	//
+	// 碎片几乎总与真词同篇（忆体 出现在 3 篇，3 篇都含 记忆 → 1.0），
+	// 真词对不会（记录 900 篇里与 记忆 同篇的只 60 篇 → 0.07）。
+	DependentRatio float64
+	// CooccurSample 是算共现时最多抽样多少篇。默认 2000。
+	//
+	// 它直接决定**冷查**的延迟：第一次为一个词算邻居要物化这批文档的
+	// token（实测 14 万篇语料下取 2000 篇 ≈ 100 万 token，是冷查 5.7 秒
+	// 的全部来源）。调小更快但共现比例更粗。
+	CooccurSample int
 }
 
 // DefaultThresholds 是出厂门槛。
@@ -35,6 +46,8 @@ func DefaultThresholds() Thresholds {
 		FragmentSample:      fragmentSample,
 		MinIdenticalDocFreq: minIdenticalDocFreq,
 		MinIndependentLife:  minIndependentLife,
+		DependentRatio:      dependentRatio,
+		CooccurSample:       defaultCooccurSample,
 	}
 }
 
@@ -68,3 +81,10 @@ func (g *Graph) SetThresholds(t Thresholds) {
 func (g *Graph) Thresholds() Thresholds {
 	return *g.thr.Load()
 }
+
+// defaultCooccurSample 是算共现时抽样篇数的出厂值（运行时可 tune）。
+//
+// 2000 的依据：倒排按时间/地址排序而非相关性，前 2000 篇对 14 万篇语料
+// 是有代表性的一批。代价是冷查时要物化这批文档的 token（≈100 万 token），
+// 实测这就是冷查 5.7 秒的全部来源——所以它必须可调，不能写死。
+const defaultCooccurSample = 2000

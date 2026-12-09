@@ -111,6 +111,10 @@ func (g *Graph) Warm(ctx context.Context, workers int) (WarmStats, error) {
 					return
 				}
 				nb := g.cooccurNeighbors(jobs[idx].tok, th)
+				// 顺手落盘：下次启动同一批词直接读，不必再花几分钟。
+				if len(nb) > 0 {
+					g.disk.Put(jobs[idx].tok, nb)
+				}
 				out[idx] = result{tok: jobs[idx].tok, nb: nb}
 				done.Add(1)
 			}

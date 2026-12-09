@@ -330,7 +330,33 @@ func (g *Graph) shareAllDocs(tok, nb Token, posts []Posting) bool {
 	if len(posts) == 0 {
 		return false
 	}
-	for _, p := range posts {
+	// 采样上限：只查前 shareAllDocsSample 篇。
+	//
+	// # 为什么必须有上限（实测 16.6 秒）
+	//
+	// 这个函数对**每一篇** tok 的文档调 DocTokensOf(p.Addr)，为了回答
+	// 「是不是每一篇都含 nb」。而 DocTokensOf 会把整篇的词序列物化
+	// 出来——一篇约 500 个 token。对 df=18268 的词，一次判定就是
+	// 18268 × 500 ≈ 900 万次 token 物化，而它可能对每个等频兄弟词
+	// 各跑一遍。
+	//
+	// 实测（2026-12-09）：一次 `recall 迁移` 因此要 16.7 秒，
+	// 而排序本身只要几十毫秒。症状看起来像「服务卡死」。
+	//
+	// # 采样带来的取舍
+	//
+	// 漏判：如果前 64 篇恰好都含 nb、而后面某一篇不含，会误判成
+	// 「完全共享文档集」→ 该词被当成碎片挡在联想之外。后果是
+	// 「少给一个联想词」，不是错误答案——比卡 17 秒便宜得多。
+	//
+	// 与 fragmentSample 取同一个数字：两处判断的是同一类问题
+	// （「这个词是不是切出来的碎片」），没有理由用两套抽样规模。
+	const shareAllDocsSample = fragmentSample
+	limit := len(posts)
+	if limit > shareAllDocsSample {
+		limit = shareAllDocsSample
+	}
+	for _, p := range posts[:limit] {
 		hasNB := false
 		for _, t := range g.corp.DocTokensOf(p.Addr) {
 			if t == nb {

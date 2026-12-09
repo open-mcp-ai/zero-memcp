@@ -99,16 +99,23 @@ const dependentRatio = 0.9
 // cooc 是两词同篇的次数，dfcand 是 cand 自己的文档频次。
 // cooc 恒 <= dfcand（同篇的篇数不可能超过 cand 出现的篇数）。
 func isDependentMorpheme(q, cand Token, cooc, dfcand int) bool {
-	return isDependentMorphemeWith(q, cand, cooc, dfcand, minIndependentLife)
+	return isDependentMorphemeWith(q, cand, cooc, dfcand, minIndependentLife, dependentRatio)
 }
 
-// isDependentMorphemeWith 是同一条判据，独立生命力门槛由调用方给。
-func isDependentMorphemeWith(q, cand Token, cooc, dfcand int, minLife int) bool {
+// isDependentMorphemeWith 是同一条判据，独立生命力门槛与占比线由调用方给。
+//
+// 两个门槛都从 Thresholds 传进来（而不是读包级常量），因为它们都是
+// 「读真实输出才能定」的：占比线紧一档，真词对被误杀；松一档，
+// 滑窗碎片漏进联想行。运行时 `tune set frag_dependent=N` 能改。
+func isDependentMorphemeWith(q, cand Token, cooc, dfcand int, minLife int, ratio float64) bool {
 	if dfcand <= 0 || cooc <= 0 {
 		return false
 	}
+	if ratio <= 0 {
+		ratio = dependentRatio
+	}
 	if siblingBigram(q, cand) {
-		return float64(cooc) >= dependentRatio*float64(dfcand)
+		return float64(cooc) >= ratio*float64(dfcand)
 	}
 	// q 不是汉字二元组时，sibling 判据永远不成立，于是「只在 q 的篇里出现」的
 	// 中文二元组全部漏成了联想词。

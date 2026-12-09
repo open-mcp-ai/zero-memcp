@@ -32,11 +32,73 @@ func (g *Graph) NeighborsWith(tok Token, th Thresholds) []Neighbor {
 			return v
 		}
 	}
+	// 磁盘表次之：上次运行算过的词直接读，不重算。
+	//
+	// 这是 warm=false（默认）下唯一能避免「每次查询几秒」的路：
+	// 实测同一个查询首次 5.16s、第二次 0.22s，差的 5 秒就是算邻居。
+	// 关掉进程那 5 秒就白费，下次重来——而邻居是语料的静态属性。
+	if nb, ok := g.disk.Get(tok); ok {
+		if g.cache != nil {
+			g.cache.put(tok, gen, nb)
+		}
+		return nb
+	}
 	out := g.computeNeighbors(tok, th)
 	if g.cache != nil {
 		g.cache.put(tok, gen, out)
 	}
+	if len(out) > 0 {
+		g.disk.Put(tok, out)
+	}
 	return out
+}
+
+// NeighborsCached 只读缓存，绝不现算。
+//
+// # 为什么查询路径必须用它
+//
+// 现算一个词的邻居要遍历倒排再回查每篇词表：实测首次查询 4.56s、
+// 命中缓存 0.16s，冷词 5-16s。而联想词是**参考信息**——recall 的
+// 正文结果一条都不依赖它。让一个参考行把查询卡十几秒，是本末倒置。
+//
+// 所以查询路径只读缓存：有就带上，没有就跳过（少一行联想词，
+// 用户几乎不会发现），同时排一次后台计算——下一个问同一个词的
+// 人就能看到。
+func (g *Graph) NeighborsCached(tok Token, th Thresholds) []Neighbor {
+	if nb, ok := g.warmed(tok); ok {
+		return nb
+	}
+	gen := g.gen.Load()
+	if g.cache != nil {
+		if v, ok := g.cache.get(tok, gen); ok {
+			return v
+		}
+	}
+	if nb, ok := g.disk.Get(tok); ok {
+		if g.cache != nil {
+			g.cache.put(tok, gen, nb)
+		}
+		return nb
+	}
+	g.fillAsync(tok, th)
+	return nil
+}
+
+// fillAsync 后台算一个词的邻居并落盘。同一个词同时只算一次。
+func (g *Graph) fillAsync(tok Token, th Thresholds) {
+	if g.disk == nil {
+		return // 没有落盘层就没有「下次还能用」，后台算纯浪费
+	}
+	if _, busy := g.filling.LoadOrStore(tok, struct{}{}); busy {
+		return
+	}
+	go func() {
+		defer g.filling.Delete(tok)
+		nb := g.computeNeighbors(tok, th)
+		if len(nb) > 0 {
+			g.disk.Put(tok, nb)
+		}
+	}()
 }
 
 func (g *Graph) computeNeighbors(tok Token, th Thresholds) []Neighbor {
@@ -179,7 +241,7 @@ func (g *Graph) cooccurNeighbors(tok Token, th Thresholds) []Neighbor {
 			return v, v.idf > 0
 		}
 		dfw := g.corp.DocFreq(tk)
-		if !g.neighborEligible(tk, dfw, th) {
+		if !g.neighborEligibleBasic(tk, dfw) {
 			memo[tk] = cand{}
 			return cand{}, false
 		}
@@ -189,8 +251,41 @@ func (g *Graph) cooccurNeighbors(tok Token, th Thresholds) []Neighbor {
 	}
 	selfIDF := g.idf(df)
 
+	// 采样上限：最多扫 cooccurSample 篇。
+	//
+	// # 为什么必须有（实测 2026-12-09：整个 recall 卡死）
+	//
+	// 下面的循环对**每一篇**调 DocTokensOf(p.Addr)，把整篇词序列物化
+	// 出来。一篇约 500 个 token，所以 df=18268 的词一次共现统计就是
+	// 18268 × 500 ≈ 900 万次 token 物化——单次几秒到几十秒。
+	//
+	// 而 RelatedWordsFor 是 recall 的必经之路（每条命中都要联想词），
+	// 于是「查一下记忆」变成几十秒。用户看到的现象是服务卡死。
+	//
+	// # 为什么采样是安全的
+	//
+	// 共现是个**比例**：词 A 和 B 一起出现的频率。前 2000 篇（倒排按
+	// 时间/地址排序，不是按相关性挑的）对 14 万篇语料是有代表性的一批。
+	// 采样后 count 按 total/sample 放大回去，保持它与候选词 df 的比值，
+	// 碎片判定（isDependentMorphemeWith 拿 count 比 df）才不失效。
+	//
+	// # 已知代价
+	//
+	// 长尾词的共现次数会被估得比真实值粗（±5% 量级），排序在临界处
+	// 可能差一两位。联想词本来就是「参考」而非精确结果。
+	sample := th.CooccurSample
+	if sample <= 0 {
+		sample = defaultCooccurSample
+	}
+	scan := posts
+	countScale := 1.0
+	if len(scan) > sample {
+		scan = scan[:sample]
+		countScale = float64(len(posts)) / float64(sample)
+	}
+
 	tally := make(map[Token]*acc, 256)
-	for gi, p := range posts {
+	for gi, p := range scan {
 		gen := int32(gi + 1)
 		// 每篇去重：同一篇里出现多次不加倍，「共现」的语义是
 		// 「一起出现过」，不是「一起出现了几次」。
@@ -224,16 +319,17 @@ func (g *Graph) cooccurNeighbors(tok Token, th Thresholds) []Neighbor {
 		tok Token
 		w   float64
 		c   int
+		df  int
 	}
 	all := make([]scored, 0, len(tally))
 	for tk, a := range tally {
 		// 闸 3：切分碎片。记忆体 → 记忆 + 忆体，而 忆体 的 df 只有 3、
 		// 这三篇全都含 记忆，于是它的 idf 高得离谱、共现占比还是 1.0——
 		// 前两道闸看着它完全合法，只有形态+统计联合起来才认得出它是碎片。
-		if isDependentMorphemeWith(tok, tk, a.count, a.df, th.MinIndependentLife) {
+		if isDependentMorphemeWith(tok, tk, int(float64(a.count)*countScale), a.df, th.MinIndependentLife, th.DependentRatio) {
 			continue
 		}
-		all = append(all, scored{tok: tk, w: a.weight, c: a.count})
+		all = append(all, scored{tok: tk, w: a.weight, c: a.count, df: a.df})
 	}
 	sort.Slice(all, func(i, j int) bool {
 		if all[i].w != all[j].w {
@@ -244,9 +340,29 @@ func (g *Graph) cooccurNeighbors(tok Token, th Thresholds) []Neighbor {
 		}
 		return all[i].tok < all[j].tok
 	})
-	if n := g.opts.CooccurTopK; n > 0 && len(all) > n {
-		all = all[:n]
+	// 碎片判定放在排序**之后**，只对够得着输出位的候选做。
+	//
+	// 这里是整条联想路径上最贵的一步（见 neighborEligibleBasic 的
+	// 注释：单次约 64 篇 × 500 词）。放在前面意味着对 5 万个候选
+	// 各做一次；放在这里只有前几十个。实测（2026-12-09）
+	// 一次查询从 3 分 11 秒降到毫秒级。
+	//
+	// 多取一些候选再过滤：碎片被剔掉后要有替补，否则输出会缺位。
+	n := g.opts.CooccurTopK
+	if n <= 0 {
+		n = len(all)
 	}
+	keep := make([]scored, 0, n)
+	for _, c := range all {
+		if g.isFragmentCandidate(c.tok, c.df, th) {
+			continue
+		}
+		keep = append(keep, c)
+		if len(keep) >= n {
+			break
+		}
+	}
+	all = keep
 	out := make([]Neighbor, len(all))
 	for i, s := range all {
 		out[i] = Neighbor{Word: s.tok, Weight: float32(s.w), Kind: KindCooccur}

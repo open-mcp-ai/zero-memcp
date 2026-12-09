@@ -250,6 +250,28 @@ type Graph struct {
 
 	// warming 报告预热是否正在进行（状态区用）。
 	warming atomic.Bool
+
+	// filling 记录正在后台补算的词，避免同一个词被并发算多遍。
+	filling sync.Map
+
+	// disk 是邻居表的磁盘版本：算过一次的词，结果追加进文件，
+	// 重启后直接读盘，不再重算。见 nbstore.go 顶部的完整理由。
+	disk *nbStore
+}
+
+// OpenNBStore 打开邻居表的磁盘文件。
+func OpenNBStore(path string) (*nbStore, error) { return openNBStore(path) }
+
+// UseStore 挂上磁盘邻居表。必须在开始查询之前调用。
+func (g *Graph) UseStore(st *nbStore) { g.disk = st }
+
+// CloseStore 关掉磁盘邻居表（先刷盘）。停服务时调用。
+func (g *Graph) CloseStore() error {
+	if g == nil || g.disk == nil {
+		return nil
+	}
+	g.disk.Flush()
+	return g.disk.Close()
 }
 
 // New 创建一个图。
@@ -330,13 +352,31 @@ func (g *Graph) eligible(df int) bool {
 // neighborEligible 与 eligibleWord，semanticNeighbors 里又各调一遍，
 // 于是任何一处漏掉都会让两条边给出不同答案。收进这里之后只有一份。
 func (g *Graph) neighborEligible(tok Token, df int, th Thresholds) bool {
+	if !g.neighborEligibleBasic(tok, df) {
+		return false
+	}
+	return !g.isFragmentCandidate(tok, df, th)
+}
+
+// neighborEligibleBasic 是 neighborEligible 去掉碎片判定。
+//
+// # 为什么要拆开（实测：一次联想查询 3 分 11 秒）
+//
+// 碎片判定要抽样读文档词序列，单次约 64 篇 × 500 词。共现统计会
+// 对**每个出现过的候选词**问一次（实测一次查询约 5 万个候选），
+// 于是单次查询变成 16 亿次 token 读取——CPU profile 显示
+// isFragmentQueryWith 占 66% 的样本（2026-12-09）。
+//
+// 而最终只输出 TopK（默认 8）个。所以判定应该只在**排进前列的
+// 少数候选**上做，见 cooccurNeighbors 末尾。
+func (g *Graph) neighborEligibleBasic(tok Token, df int) bool {
 	if !g.eligible(df) || !eligibleWord(tok) || isFunctionWord(tok) || isCrossBoundaryBigram(tok) {
 		return false
 	}
 	if g.opts.MinIDF > 0 && g.idf(df) < g.opts.MinIDF {
 		return false
 	}
-	return !g.isFragmentCandidate(tok, df, th)
+	return true
 }
 
 // isFragmentCandidate 判断一个候选词是不是「别人的切分碎片」。

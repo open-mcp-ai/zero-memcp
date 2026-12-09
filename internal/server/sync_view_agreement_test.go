@@ -15,7 +15,7 @@ import (
 //
 // 真实翻车现场（v0.2.2 上线后实测，三端都是 v0.2.2）：
 //
-//	sync BlackEggAI/zero hub-3060  →  in sync (0 op)
+//	sync BlackEggAI/zero hub-nodeB  →  in sync (0 op)
 //	sync                           →  never synced (peer is at seq 0)
 //
 // 同一条分支、同一时刻、两个视图两种说法。根因两层：
@@ -47,7 +47,7 @@ func TestSyncViewsAgreeOnPeerBranch(t *testing.T) {
 	}
 
 	client := &http.Client{Timeout: 15 * time.Second}
-	// 只推不拉——这是真实形状（hub-3060 是双向配置，但我们从没从它拉到
+	// 只推不拉——这是真实形状（hub-nodeB 是双向配置，但我们从没从它拉到
 	// 任何东西，in 水位恒为 0）。必须复现这一点：如果这里也拉一轮，in
 	// 就非 0，撤回 peer 判据的修复测试照样绿，白测。
 	rm := configRemote{
@@ -161,9 +161,9 @@ func TestPushWatermarkKeyedByOwnerName(t *testing.T) {
 	dstSrv := httptest.NewServer(dst.muxFor(ListenBlock{Addr: "127.0.0.1:0"}))
 	defer dstSrv.Close()
 
-	// 配置里的名字是 "hub"，对端自报的属主名是 "node-3060"。
-	src.learnPeerIdentity("hub", "node-3060")
-	if got := src.resolvePeer("hub"); got != "node-3060" {
+	// 配置里的名字是 "hub"，对端自报的属主名是 "node-hostB"。
+	src.learnPeerIdentity("hub", "node-hostB")
+	if got := src.resolvePeer("hub"); got != "node-hostB" {
 		t.Fatalf("别名没学到: resolvePeer(hub)=%q", got)
 	}
 
@@ -185,13 +185,13 @@ func TestPushWatermarkKeyedByOwnerName(t *testing.T) {
 
 	// lastOutOps 与 out 是两个独立的键写入点（noteOut / noteOutOps），
 	// 两个都必须用属主名。只查 out 会漏掉 noteOutOps 那一处。
-	if _, ran := src.workSync.lastOutOps("blackegg/me", "zero", "node-3060"); !ran {
-		t.Fatal("按属主名 node-3060 读不到「这一轮传了几条」——" +
+	if _, ran := src.workSync.lastOutOps("blackegg/me", "zero", "node-hostB"); !ran {
+		t.Fatal("按属主名 node-hostB 读不到「这一轮传了几条」——" +
 			"noteOutOps 用了配置别名 hub，两个写入点的键必须同时统一")
 	}
-	out, _ := src.workSync.cursors("blackegg/me", "zero", "node-3060")
+	out, _ := src.workSync.cursors("blackegg/me", "zero", "node-hostB")
 	if out == 0 {
-		t.Fatalf("按属主名 node-3060 读不到推送水位（读到 0）——"+
+		t.Fatalf("按属主名 node-hostB 读不到推送水位（读到 0）——"+
 			"写入端用了配置别名 hub（cursors(hub)=%d）；"+
 			"同一台机器换别名后水位会从头重来",
 			func() int64 { o, _ := src.workSync.cursors("blackegg/me", "zero", "hub"); return o }())
@@ -200,7 +200,7 @@ func TestPushWatermarkKeyedByOwnerName(t *testing.T) {
 
 // 配置里声明成双向对端（role=peer）的分支，peerView 也要说 caught up。
 //
-// 真实拓扑就是这样：hub-3060 在配置里 push+pull 都声明，走的是
+// 真实拓扑就是这样：hub-nodeB 在配置里 push+pull 都声明，走的是
 // peerView 的 peer 分支，而不是上文那个由流水补出来的 downstream 分支。
 // 那一条分支只看 in 水位（我拉它到哪），对端从不主动推送时恒为 0，
 // 于是已经对齐的分支被报成落后。撤销 peer 判据即 FAIL。

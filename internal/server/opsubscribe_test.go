@@ -56,28 +56,28 @@ func TestPeerSubscribeURIs(t *testing.T) {
 // 本机推送时 Endpoint 填的是**它自己**。写成 Endpoint 的话永远不会相等，
 // 一次也不会生效，而且不报错。
 func TestIsSelfOrigin(t *testing.T) {
-	self := "laptop"
+	self := "hostA"
 
 	// 对端落地本机推送时的真实形状（见 opapply.go / syncwork.go）。
-	fromPeerLanding := EventOrigin{Identity: "peer:laptop", Endpoint: "3060"}
+	fromPeerLanding := EventOrigin{Identity: "peer:hostA", Endpoint: "hostB"}
 	if !isSelfOrigin(fromPeerLanding, self) {
 		t.Fatal("对端落地本机推送必须认成自己——否则每轮推送换来一次空转拉取")
 	}
 
 	// 对端自己写的内容：本机应当被叫醒。
-	peerOwnWrite := EventOrigin{Identity: "zero", Session: "s1", Endpoint: "3060"}
+	peerOwnWrite := EventOrigin{Identity: "zero", Session: "s1", Endpoint: "hostB"}
 	if isSelfOrigin(peerOwnWrite, self) {
 		t.Fatal("对端自己写的必须叫醒本机，不能跳过")
 	}
 
 	// 外部推进（另一台机器 git push）：也要叫醒。
-	external := EventOrigin{Identity: "external", Endpoint: "3060"}
+	external := EventOrigin{Identity: "external", Endpoint: "hostB"}
 	if isSelfOrigin(external, self) {
 		t.Fatal("外部推进必须叫醒本机")
 	}
 
 	// 判不出来时一律不跳过：少 woke 一次只是慢一点，误跳过是真漏。
-	if isSelfOrigin(EventOrigin{}, "laptop") {
+	if isSelfOrigin(EventOrigin{}, "hostA") {
 		t.Fatal("origin 缺失时不得跳过")
 	}
 	if isSelfOrigin(fromPeerLanding, "") {
@@ -137,7 +137,7 @@ func TestPeerSubscriptionWakesOnPeerChangeAndSkipsSelf(t *testing.T) {
 	peerTok := mintRestricted(t, peerData, auth.Claims{Sub: "zero", Cap: "rwx"})
 
 	self, _ := setupMountServer(t)
-	self.cfg.Endpoint = "laptop"
+	self.cfg.Endpoint = "hostA"
 
 	// 清理顺序必须是：先关本机服务（它持有那条 SSE），再关对端。
 	//
@@ -184,7 +184,7 @@ func TestPeerSubscriptionWakesOnPeerChangeAndSkipsSelf(t *testing.T) {
 
 	// ① 先播一条「本机推过去落地后被对端回播」的事件——必须跳过，不加 kick。
 	peerSrv.publishTreeChange("blackegg/me", "zero", "echo.md", "", "",
-		EventOrigin{Identity: "peer:laptop", Endpoint: "3060"})
+		EventOrigin{Identity: "peer:hostA", Endpoint: "hostB"})
 	// 等一小段看它会不会误触发（同时用紧随其后的真实事件收尾，避免死等）。
 	time.Sleep(100 * time.Millisecond)
 	if got := kicks.Load(); got != 0 {

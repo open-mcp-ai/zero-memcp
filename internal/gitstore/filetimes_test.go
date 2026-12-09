@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// 真实现场（2026-11-13，3060 hub）：
+// 真实现场（2026-11-13，hostB hub）：
 //
 //	inbox 分支 2052 个 commit、4520 个文件，
 //	启动时 List() → fileTimes() 对**每个 commit** 全量展开整棵树，

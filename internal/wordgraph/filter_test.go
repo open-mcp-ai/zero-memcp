@@ -28,7 +28,7 @@ func TestEligibleWord(t *testing.T) {
 	}
 	keep := []string{
 		"装鱼", "冒领", "规则", "记忆",
-		"settle", "wake", "bm25", "rock64", "bge",
+		"settle", "wake", "bm25", "backup-node", "bge",
 		"weft", "zero", "shard", "span",
 	}
 	for _, w := range keep {
@@ -143,7 +143,7 @@ func TestDependentMorphemeNeedsBothShapeAndStats(t *testing.T) {
 		{"记忆", "的记", 4, 4, true, "共享「记」且位置错开，占比 1.0"},
 		{"记忆", "记录", 3, 40, false, "共享「记」但位置相同：不是同一次滑动"},
 		{"装鱼", "冒领", 7, 9, false, "没有共同汉字，占比 0.78 也不到阈值"},
-		{"rock64", "armbian", 5, 5, false, "占比 1.0 但都是真词：形态判据不放行"},
+		{"backup-node", "armbian", 5, 5, false, "占比 1.0 但都是真词：形态判据不放行"},
 		{"记忆", "向量", 9, 9, false, "占比 1.0 但毫不相干：不是相邻二元组"},
 		{"记忆", "忆录", 1, 200, false, "形态对但占比只有 0.005"},
 	}

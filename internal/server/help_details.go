@@ -217,7 +217,7 @@ Addresses are per piece, and a turn lives in a directory holding all its pieces
 (q.md / a.md / t/000.md ...). Reading the directory gives the whole turn at once:
 the question, the answer, every reasoning piece, and the provenance line.
 
-Example: read 记忆体@main:record/2026-11-25/062/102445.583660-1-laptop
+Example: read 记忆体@main:record/2026-11-25/062/102445.583660-1-hostA
 
 Three display rules keep excerpts from crowding out each other:
   ↳ same content xN                 the same text was written on several dates; the body is
@@ -249,7 +249,7 @@ Read full entries. Multiple entries can be read at once to reduce round trips.
 
 A turn stores its pieces as separate files in one directory:
 
-    record/2026-11-25/062/102445.583660-1-laptop/
+    record/2026-11-25/062/102445.583660-1-hostA/
         q.md        the question
         a.md        the answer
         t/000.md    reasoning, piece 1
@@ -270,12 +270,12 @@ Sliding exists because the next question after finding one memory is almost alwa
 guess the neighbouring address.
 
 An address is what recall / log / ls return, e.g.
-BlackEggAI/weft@main:record/2026-11-25/062/102445.583660-1-laptop
+BlackEggAI/weft@main:record/2026-11-25/062/102445.583660-1-hostA
 
 Directories with recall: off cannot be read; if the declaration says "do not surface this," read must not return the full text,
 or the declaration is meaningless.
 
-Example: read BlackEggAI/weft@main:record/2026-11-25/062/102445.583660-1-laptop
+Example: read BlackEggAI/weft@main:record/2026-11-25/062/102445.583660-1-hostA
          read <that turn>/t/000.md      just the first reasoning piece
 
 Output shape:

@@ -354,7 +354,7 @@ func (s *Server) makeBlockKeep(project, branch string, e gitstore.Entry, read fu
 	// 实测（2026-12-07，weft 库）：log 5 里每一条记忆都出现两次，第二次是
 	// 同名的 meta.index 清单——
 	//
-	//	[2] BlackEggAI/weft/bge-m3/main/record/2026-12-05/101/165326...-312-3060
+	//	[2] BlackEggAI/weft/bge-m3/main/record/2026-12-05/101/165326...-312-hostB
 	//	    { "slices": { "record/2026-12-05/101/.../t/000.md": "2e8b5511..." } }
 	//
 	// 于是「最近 5 条」实际只覆盖 3 轮，recall 里一半命中是索引自己。
@@ -448,7 +448,7 @@ func classifyContent(project, path string, data []byte, mode gitstore.Mode) (pol
 func (s *Server) refreshPath(project, branch, path string, exists bool) error {
 	// 索引关闭时这条路径没有意义：Git 已经写完了，只是不建倒排表。
 	//
-	// 这行漏掉的后果（2026-11-24 实测）：rock64 的 status 明明写着
+	// 这行漏掉的后果（2026-11-24 实测）：backup-node 的 status 明明写着
 	// index: disabled，容器却在接收命令流时逐个路径建索引，
 	// 内存从 3.97 MiB 涨到 1.547 GiB、CPU 95%，整机只剩几百 MB。
 	// 「配置说不建、代码还在建」比完全不建更坏——人以为省了。
@@ -567,7 +567,7 @@ func (s *Server) refreshBranch(project, branch string) error {
 	//
 	// 「分支头移动 → 增量刷新」是外部推进（另一台机器同步、agent 提交）
 	// 的常态路径，不是启动路径——只拦启动那一次根本不够。
-	// 实测（2026-11-24，rock64）：启动日志老实写着 index: disabled，
+	// 实测（2026-11-24，backup-node）：启动日志老实写着 index: disabled，
 	// 300 秒后一次 head movement 触发全量重扫，17 分钟 + 61 MB 索引，
 	// 随后每 30 秒存一次 61 MB 快照，8 小时烧掉 359 分钟 CPU、
 	// 常驻 1.6 GiB 内存，而 status 上还写着 disabled。

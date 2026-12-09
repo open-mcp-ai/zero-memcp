@@ -14,7 +14,7 @@ import (
 //
 //	persist object: rename …\objects\f8\.tmp-… …\objects\f8\e0804eaa…: Access is denied.
 //
-// 3060 就是 Windows，所以这条不是理论问题：抽检判定某个对象坏了之后，
+// hostB 就是 Windows，所以这条不是理论问题：抽检判定某个对象坏了之后，
 // 「重写修好」那条路一直失败，坏对象会一直被信任下去。
 func TestCorruptObjectCanBeRewrittenOnReadOnlyStore(t *testing.T) {
 	r := newTestRepo(t)

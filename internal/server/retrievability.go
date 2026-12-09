@@ -60,7 +60,7 @@ func (s *Server) branchCandidates(repo *gitstore.Repo, path string, c Caller, pr
 var (
 	reAt      = regexp.MustCompile(`(?m)^\s*(?:[-*]?\s*)?(?:at|created):\s*(\d{4}-\d{2}-\d{2}[T ][0-9:+\-.Z:]+)`)
 	reDateDir = regexp.MustCompile(`(\d{4}-\d{2}-\d{2})`)
-	// 文件名里的紧凑时间：124946.679516-1986-laptop.md → 12:49:46.679516
+	// 文件名里的紧凑时间：124946.679516-1986-hostA.md → 12:49:46.679516
 	reFileTime = regexp.MustCompile(`(?:^|/)(\d{6})(?:\.(\d+))?[^/]*\.md$`)
 )
 

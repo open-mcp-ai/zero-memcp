@@ -7,7 +7,7 @@ import "testing"
 // 踩过的坑：checkExternalUpdates 刷新完调用 rememberTreeHeads()，它重新
 // 快照全部 head 再写水位。于是落在扫描窗口里的推进会被记成「已看过」，
 // 而它的内容从没进过内存树，下一轮比对又看不出差异——那条分支一直隐形。
-// 实测（2026-12-08，laptop）：main.chat 重扫要 55 秒，期间推的 main 和
+// 实测（2026-12-08，hostA）：main.chat 重扫要 55 秒，期间推的 main 和
 // main.dev 就此消失，read 能读（走 git），ls 读不到（走内存树）。
 //
 // 症状不报错，只是搜不到，所以这里必须钉住。

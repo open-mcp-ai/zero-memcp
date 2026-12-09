@@ -55,7 +55,7 @@ func TestNodeKnowsUpstreamStatus(t *testing.T) {
 
 	// 记下一轮 pull：下游知道上游当前位点是 len(all)，而自己只落到了 seq 3。
 	down.recordSync(syncRecord{
-		Dir: "pull", Peer: "hub-3060", Node: "up-node",
+		Dir: "pull", Peer: "hub-nodeB", Node: "up-node",
 		Project: "blackegg/me", Branch: "zero",
 		From: 0, To: 3, PeerHead: 5,
 		Applied: 3,
@@ -100,14 +100,14 @@ func TestNodeKnowsDownstreamStatus(t *testing.T) {
 	}
 
 	// 模拟两个不同的下游来拉过，用真实位点：
-	//   laptop 追到当前头（caught up）
+	//   hostA 追到当前头（caught up）
 	//   phone  只追到 head-4（behind 4）
 	head := up.localOpHead("blackegg/me", "zero")
 	if head < 5 {
 		t.Fatalf("测试前提：写入 10 条后本地日志头应 >=5，实际 %d", head)
 	}
 	up.recordSync(syncRecord{
-		Dir: "served", Peer: "laptop", Node: "laptop",
+		Dir: "served", Peer: "hostA", Node: "hostA",
 		Project: "blackegg/me", Branch: "zero",
 		From: 0, To: head, Applied: int(head),
 	})
@@ -124,12 +124,12 @@ func TestNodeKnowsDownstreamStatus(t *testing.T) {
 
 	// 上游视角判据：
 	// 1. 明确标出 downstream 区块
-	// 2. 列出两个不同的下游：laptop 和 phone
-	// 3. 标出各自进度：laptop 追平，phone 落后 4 条
+	// 2. 列出两个不同的下游：hostA 和 phone
+	// 3. 标出各自进度：hostA 追平，phone 落后 4 条
 	if !strings.Contains(out, "downstreams (") {
 		t.Fatalf("上游视角必须有 downstreams 区块:\n%s", out)
 	}
-	if !strings.Contains(out, "laptop") || !strings.Contains(out, "phone") {
+	if !strings.Contains(out, "hostA") || !strings.Contains(out, "phone") {
 		t.Fatalf("必须列出所有已知的下游节点:\n%s", out)
 	}
 	if !strings.Contains(out, "caught up") {

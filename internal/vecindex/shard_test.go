@@ -17,8 +17,8 @@ import (
 // 所以这里复刻了同一条规则——这个测试就是防两者漂移的锁。
 func TestShardKeyMatchesSplitID(t *testing.T) {
 	cases := []string{
-		"BlackEggAI/weft@main.record:record/2026-11-29/213000-1-laptop.md",
-		"BlackEggAI/zero@main.chat:thought/2026-11-29/210826-178-3060.md",
+		"BlackEggAI/weft@main.record:record/2026-11-29/213000-1-hostA.md",
+		"BlackEggAI/zero@main.chat:thought/2026-11-29/210826-178-hostB.md",
 		"p@b:root.md",
 		"p@b/main.record/x.md", // 旧语法
 		"p@b:",

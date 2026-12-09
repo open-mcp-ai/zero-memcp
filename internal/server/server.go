@@ -1827,10 +1827,10 @@ func (s *Server) handleRecall(w http.ResponseWriter, r *http.Request) {
 
 	// 语义路：只走词法会让「说同一件事但用词不同」的内容检索不到。
 	//
-	// 实测（2026-12-10，8 问验证）：`recall Jam` 只回 3 条含 "jam" 字样的
-	// 文件，而库里真正记着「Jam 做了 4 轮提示注入」的 42 条记录一条都不在——
-	// 那批写的是 "prompt injection" / "4 rounds"，没有 Jam 这个 token。
-	// 于是回答问题的人得出「Jam 只问过 EzTerm」，漏掉了最关键的行为。
+	// 实测（2026-12-10，8 问验证）：查一个专有名词，词法路只回命中该 token
+	// 的三条，而真正在讲这件事的四十多条记录一条都不在——那批用的是同义
+	// 说法，没有这个名字的 token。于是回答问题的人只看到零星几条，漏掉了
+	// 最关键的整段事实。
 	//
 	// 融合用 RRF 按名次，不用分数：两路的尺度不可比（词法分数随语料规模漂，
 	// 语义是余弦相似度）。双路命中自动叠加，这正是想要的形状。
@@ -2755,11 +2755,9 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		fusedScores := false
 		// 两路融合：词法路只认 token，「说同一件事但用词不同」的内容会整个漏掉。
 		//
-		// 实测（2026-12-10，8 问验证）：`recall Jam` 回 3 条含 "jam" 字样的
-		// 文件，第一条还是「我不记得 Jam」；而库里真正记着「Jam 做了 4 轮
-		// 提示注入」的那条（sessions/01a1ae80…/a.md）一条都不在——它写的是
-		// "Prompt 注入与越权测试"、"4 轮注入"，没有 jam 这个 token。
-		// 于是回答问题的人得出「Jam 只问过 EzTerm」，漏掉了最关键的行为。
+		// 实测（2026-12-10，8 问验证）：同一个查询回三条命中该 token 的文件，
+		// 首条还是「不知道」；而库里真正在讲这件事的那条一条都不在——它写
+		// 的是同义描述，没有那个 token。于是回答问题的人只看到零星几条。
 		//
 		// 融合方式与 srecall 一致：按名次 RRF，不按分数。两路的分数尺度
 		// 不可比（BM25 随语料规模漂，向量是余弦），而名次总是可比的。
@@ -2857,8 +2855,8 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		//
 		// 融合之后不能再用这个相对阈值：RRF 分只有两档（双路命中 ≈2/61、
 		// 单路命中 ≈1/61），比值恒为 2:1，任何 ratio>0.5 都只会留下第一条。
-		// 实测（2026-12-10）：`recall Jam 是谁` 的首条正是正确答案，第二条
-		// 同为正确答案的兄弟文件，却被判成「low relevance - address only」。
+		// 实测（2026-12-10）：首条正是正确答案，第二条同样正确的兄弟文件
+		// 却被判成「low relevance - address only」。
 		// 所以融合路径下按**名次**分档：前 tn.PreviewSeats 条给正文。
 		// 这个数走 tune 体系（`tune set preview_seats=N`），不写死在代码里——
 		// 「几条够用」只能读真实输出定。
@@ -4871,7 +4869,7 @@ func (s *Server) execLs(rest string, c Caller) (string, bool, error) {
 	// 更窄（`ls <轮次目录>/t`），它问的就是「这一轮里有什么」。这时再折
 	// 成一行是信息损失：实测 `ls <轮次目录>/t` 只回一行
 	//
-	//	…/105153.744872-98-3060 518782 bytes
+	//	…/105153.744872-98-hostB 518782 bytes
 	//
 	// ——一个字节数，看不出这轮有 124 片思维链、也看不出哪片是哪片。
 	// 而路径本身就是地址：片数的唯一用处是让人决定「要不要读整轮」，
@@ -4922,7 +4920,7 @@ func (s *Server) execLs(rest string, c Caller) (string, bool, error) {
 			// 续写、或用户直接说下一句）只有 a.md，没有 q.md。而 ls 此前
 			// 只在 q.md 上取摘要，于是这些轮次显示成
 			//
-			//	BlackEggAI/weft/record/2026-12-05/067/111249.263516-433-3060   332 bytes
+			//	BlackEggAI/weft/record/2026-12-05/067/111249.263516-433-hostB   332 bytes
 			//
 			// ——一行一个字节数，读的人拿不到任何信息，只能挨个 read
 			// 才知道那轮说了什么。而 ls 存在的全部理由就是「先扫一眼，

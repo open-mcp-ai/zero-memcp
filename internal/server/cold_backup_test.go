@@ -84,7 +84,7 @@ enabled = false
 
 // 索引关闭时，落到本机的每一条路径都不许再进索引。
 //
-// 踩过的坑（2026-11-24 实测，rock64）：启动路径上拦住了索引，
+// 踩过的坑（2026-11-24 实测，backup-node）：启动路径上拦住了索引，
 // 但 refreshPath 没有守卫——接收命令流时逐条路径建索引，
 // 容器内存从 3.97 MiB 涨到 1.547 GiB，CPU 95%，
 // 而 status 上明明白白写着 "index: disabled"。
@@ -126,14 +126,14 @@ func TestIndexDisabledSkipsRefreshPath(t *testing.T) {
 
 // 分支头移动是外部推进的常态路径，冷备份节点也不许在这里建索引。
 //
-// 踩过的坑（2026-11-24，rock64 实测 8 小时）：
+// 踩过的坑（2026-11-24，backup-node 实测 8 小时）：
 // 启动时老实跳过索引，300 秒后一次 head movement 走 refreshBranches →
 // refreshBranch → scanGitProject 全量重扫，17 分钟建出 26,502 篇索引，
 // 然后每 30 秒存一次 61 MB 快照，烧掉 359 分钟 CPU、常驻 1.6 GiB，
 // 而 status 上始终写着 "index: disabled"。只拦启动路径是不够的。
 // 外部提交与磁盘快照双重守卫：冷备份节点既不许读旧快照，也不许在提交时建索引。
 //
-// 踩过的坑（2026-11-24，rock64 实测 8 小时 359 分钟 CPU）：
+// 踩过的坑（2026-11-24，backup-node 实测 8 小时 359 分钟 CPU）：
 // 历史上建过索引，磁盘上残留了快照文件。新版本启动虽然跳过了全量扫描，
 // 但 tryLoadIndexSnapshot 却把这几万篇文档读了回来挂上，维护线程随后把
 // 这批树当活物监视；外部一有提交就触发全量重扫，随后每 30 秒存一次 61 MB 快照，
@@ -208,7 +208,7 @@ mode  = "rwxr-xr-x"
 	// 必须显式写 enabled = false：索引的默认是**开**（零配置可用的
 	// 前提），所以「不写就是冷备」这个老假设已经不成立了。
 	// 这里显式写出来，测的才是「显式关闭后的行为」——
-	// 而那正是 rock64 那台机器真正需要的。
+	// 而那正是 backup-node 那台机器真正需要的。
 	cfgCold := `
 [server]
 data = ` + tomlPath(dataDir) + `
@@ -242,13 +242,13 @@ mode  = "rwxr-xr-x"
 	// 1. 启动后：磁盘快照绝不许被读回来
 	if got := s2.idxNow().Docs(); got != 0 {
 		t.Fatalf("冷备份实例启动时误读了磁盘上的旧快照：实际读了 %d 篇——"+
-			"这是 rock64 8 小时 1.6GB 的直接根因", got)
+			"这是 backup-node 8 小时 1.6GB 的直接根因", got)
 	}
 
 	// 2. 外部推进后：绝不许扫描并建索引。
 	//
 	// 这里直接打 refreshBranch——它是「外部 head 移动」的落点，
-	// 也是 rock64 上真正烧掉 8 小时 CPU 的那条路径。
+	// 也是 backup-node 上真正烧掉 8 小时 CPU 的那条路径。
 	repo2, err := s2.projects.Get("blackegg/me")
 	if err != nil {
 		t.Fatalf("open project: %v", err)

@@ -493,7 +493,7 @@ func (s *Server) syncTopology(c Caller) (upstreams, peers, downstreams []syncPee
 		downstreams = append(downstreams, v)
 	}
 	for _, v := range pulled {
-		// 同上：三个角色都查。实测 hub-3060 就是被这条漏掉的——
+		// 同上：三个角色都查。实测 hub-nodeB 就是被这条漏掉的——
 		// 配置里只声明了 push，却被列进 upstream，报 never synced，
 		// 而 sync <project> <remote> 报的是 pushed out (out seq 1)。
 		if hasPeer(upstreams, v.Name, v.Project, v.Branch) ||
@@ -526,7 +526,7 @@ func (s *Server) peerView(project, branch, peerName, role string, now time.Time)
 	//
 	// pull 记录的 To 是「我拉到哪」，push 记录的 To 是「我推到哪」——
 	// 两个方向的同名字段含义不同。不分方向地取最近一条，可能拿到反方向
-	// 的那条：实测 hub-3060 配置里只推不拉，最近的却是一条旧 pull 记录
+	// 的那条：实测 hub-nodeB 配置里只推不拉，最近的却是一条旧 pull 记录
 	// （To=0），于是下游视图报 `never synced (peer is at seq 0)`，
 	// 而同一时刻 sync <project> <remote> 报 `pushed out (out seq 1)`。
 	wantDir := "pull"
@@ -549,7 +549,7 @@ func (s *Server) peerView(project, branch, peerName, role string, now time.Time)
 		//
 		// 只看 in（我拉它到哪）是不够的：对端从不主动推送时 in 恒为 0，
 		// 于是一条已经对齐的分支被报成 `never synced (peer is at seq 0)`，
-		// 而 `sync BlackEggAI/zero hub-3060` 报的是 `pushed out (out seq 1)`。
+		// 而 `sync BlackEggAI/zero hub-nodeB` 报的是 `pushed out (out seq 1)`。
 		//
 		// 判据必须落在**持久化水位**上，不能用 lastOutOps：那个是内存态，
 		// 进程重启就空了，而无参视图恰恰是用来看「现在什么情况」的——

@@ -18,7 +18,7 @@ const realisticConfig = `# 本机的 zero-memcp 配置
 [server]
 data     = "/Users/x/.zero-memcp/data"
 listen   = "127.0.0.1:1729"
-endpoint = "laptop"          # 出现在 synclog 里，短名更好读
+endpoint = "hostA"          # 出现在 synclog 里，短名更好读
 
 [index]
 enabled = true
@@ -46,7 +46,7 @@ timeout  = "5s"
 [[semantic.provider]]
 label    = "remote-gpu"
 kind     = "http"
-endpoint = "http://192.0.2.10:11434"
+endpoint = "http://gpu-host:11434"
 model    = "bge-m3"
 dim      = 1024
 timeout  = "5s"
@@ -90,7 +90,7 @@ func TestSettingsSavePreservesUnmanagedBytes(t *testing.T) {
 	beforeLines := strings.Split(realisticConfig, "\n")
 
 	changed, err := applySettingsEdits(path, map[string]map[string]string{
-		"server":    {"endpoint": `"3060"`},
+		"server":    {"endpoint": `"hostB"`},
 		"index":     {"enabled": "false"},
 		"wordgraph": {"min_idf": "1.8"},
 	})
@@ -126,7 +126,7 @@ func TestSettingsSavePreservesUnmanagedBytes(t *testing.T) {
 	}
 
 	// 3. 行尾注释跟着键一起保留
-	if !strings.Contains(after, `endpoint = "3060"          # 出现在 synclog 里，短名更好读`) {
+	if !strings.Contains(after, `endpoint = "hostB"          # 出现在 synclog 里，短名更好读`) {
 		t.Errorf("改值后行尾注释没保留，实际行:\n%s", findLine(after, "endpoint ="))
 	}
 
@@ -179,7 +179,7 @@ func TestSettingsSaveIgnoresArrayTableKeys(t *testing.T) {
 	if strings.Count(after, "[[semantic.provider]]") != 2 {
 		t.Errorf("provider 块数量变了: %d", strings.Count(after, "[[semantic.provider]]"))
 	}
-	if !strings.Contains(after, `endpoint = "http://192.0.2.10:11434"`) {
+	if !strings.Contains(after, `endpoint = "http://gpu-host:11434"`) {
 		t.Error("第二个 provider 的 endpoint 被动了")
 	}
 	if !strings.Contains(after, `label    = "local-ollama"`) {

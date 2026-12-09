@@ -102,7 +102,7 @@ func TestChainDegrade(t *testing.T) {
 
 	chain, err := OpenChain(ChainConfig{
 		Providers: []ProviderConfig{
-			{Label: "3060", Kind: "http", Endpoint: badSrv.URL, Model: "test", Dim: 768, Timeout: 100 * time.Millisecond},
+			{Label: "hostB", Kind: "http", Endpoint: badSrv.URL, Model: "test", Dim: 768, Timeout: 100 * time.Millisecond},
 			{Label: "local", Kind: "http", Endpoint: goodSrv.URL, Model: "test", Dim: 768},
 		},
 	})
@@ -133,7 +133,7 @@ func TestChainDegrade(t *testing.T) {
 
 // TestChainModelMismatchRejected 链上两个后端如果维度或模型不同，必须拒绝。
 //
-// 这是防止「静默检索分叉」的核心防线：3060 是 1024 维的 bge-m3，
+// 这是防止「静默检索分叉」的核心防线：hostB 是 1024 维的 bge-m3，
 // 本地是 768 维的 LaBSE，混在一条链上就是灾难。
 func TestChainModelMismatchRejected(t *testing.T) {
 	s1, _ := mockEmbeddingServer(t, 1024, 0)

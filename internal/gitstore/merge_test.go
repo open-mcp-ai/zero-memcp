@@ -70,11 +70,11 @@ func TestMergeDisjointDiverged(t *testing.T) {
 	peerSHA, _ := r.Resolve("main")
 	_ = r.updateRef("refs/heads/peer", peerSHA)
 
-	// 本机写 laptop.md
-	if err := r.Write("main", "record/laptop.md", []byte("from laptop"), ModeContent); err != nil {
+	// 本机写 hostA.md
+	if err := r.Write("main", "record/hostA.md", []byte("from hostA"), ModeContent); err != nil {
 		t.Fatal(err)
 	}
-	cLocal, _ := r.Commit("main", "from laptop")
+	cLocal, _ := r.Commit("main", "from hostA")
 
 	// 对端写 desktop.md
 	if err := r.Write("peer", "record/desktop.md", []byte("from desktop"), ModeContent); err != nil {
@@ -106,7 +106,7 @@ func TestMergeDisjointDiverged(t *testing.T) {
 	}
 
 	// 两边的文件都应该在
-	for _, p := range []string{"seed.md", "record/laptop.md", "record/desktop.md"} {
+	for _, p := range []string{"seed.md", "record/hostA.md", "record/desktop.md"} {
 		if _, err := r.Read("main", p); err != nil {
 			t.Errorf("合并后缺少文件 %s: %v", p, err)
 		}
@@ -130,11 +130,11 @@ func TestMergeConflictDetected(t *testing.T) {
 	seedSHA, _ := r.Resolve("main")
 	_ = r.updateRef("refs/heads/peer", seedSHA)
 
-	// 本机改成 v2-laptop
-	if err := r.Write("main", "rules.md", []byte("v2-laptop"), ModeContent); err != nil {
+	// 本机改成 v2-hostA
+	if err := r.Write("main", "rules.md", []byte("v2-hostA"), ModeContent); err != nil {
 		t.Fatal(err)
 	}
-	_, _ = r.Commit("main", "v2-laptop")
+	_, _ = r.Commit("main", "v2-hostA")
 
 	// 对端改成 v2-desktop
 	if err := r.Write("peer", "rules.md", []byte("v2-desktop"), ModeContent); err != nil {
@@ -153,9 +153,9 @@ func TestMergeConflictDetected(t *testing.T) {
 		t.Fatalf("冲突路径应为 [rules.md]，得到 %v", res.Conflicts)
 	}
 
-	// 分支指针不应改变，本机内容应保留为 v2-laptop
+	// 分支指针不应改变，本机内容应保留为 v2-hostA
 	b, err := r.Read("main", "rules.md")
-	if err != nil || string(b) != "v2-laptop" {
+	if err != nil || string(b) != "v2-hostA" {
 		t.Fatalf("冲突时本地分支不应被污染: %s, err: %v", string(b), err)
 	}
 }

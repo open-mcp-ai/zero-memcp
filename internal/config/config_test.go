@@ -575,7 +575,7 @@ vectors = "/tmp/vec"
 batch_size = 64
 
 [[semantic.provider]]
-label    = "3060"
+label    = "hostB"
 kind     = "http"
 endpoint = "http://192.168.1.50:8080"
 model    = "BAAI/bge-m3"
@@ -603,7 +603,7 @@ dim      = 1024
 		t.Fatalf("Providers = %d, want 2", len(f.Semantic.Providers))
 	}
 	p0 := f.Semantic.Providers[0]
-	if p0.Label != "3060" || p0.Kind != "http" || p0.Dim != 1024 || p0.Model != "BAAI/bge-m3" {
+	if p0.Label != "hostB" || p0.Kind != "http" || p0.Dim != 1024 || p0.Model != "BAAI/bge-m3" {
 		t.Errorf("provider[0] = %+v", p0)
 	}
 	if p0.Timeout.Seconds() != 2 {

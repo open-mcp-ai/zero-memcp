@@ -12,7 +12,7 @@ import (
 // 根治整树重发：commit 导致基准前进后，再写新内容，同步必须走
 // 「树到树差分」只发增量，绝不许把整棵树重发一遍。
 //
-// 踩过的坑（2026-11-24，rock64 实测抓到）：
+// 踩过的坑（2026-11-24，backup-node 实测抓到）：
 // 18,446 篇里改了 1 篇，日志打出：
 //
 //	sending full tree snapshot (18446 entries)
@@ -62,7 +62,7 @@ func TestTreeDiffSendsOnlyChangedPaths(t *testing.T) {
 
 	// 4. 关键验证：对端停在旧树上，本端之后又提交了两轮（中间没有推送）。
 	//
-	// 这是 rock64 的真实形状：每 5 分钟一轮，中间 [commit] 折叠过若干次，
+	// 这是 backup-node 的真实形状：每 5 分钟一轮，中间 [commit] 折叠过若干次，
 	// 于是推送时「对端手上的树」与「本端当前基准」必然不同。
 	// 早先遇到这种不同就无脑发整树快照——12 篇里只变了 2 篇也发 12 篇；
 	// 真实库上是 18,446 篇里变 1 篇，照样发 18,446 篇。
@@ -92,7 +92,7 @@ func TestTreeDiffSendsOnlyChangedPaths(t *testing.T) {
 	}
 	if isSnapshotBatch(batch) {
 		t.Fatalf("对端停在旧树时不该发整树快照（%d entries），必须走树到树差分——"+
-			"这就是 rock64 每轮 18,446 条的根因", len(batch.Ops[0].Batch))
+			"这就是 backup-node 每轮 18,446 条的根因", len(batch.Ops[0].Batch))
 	}
 	if len(batch.Ops) != 2 {
 		t.Fatalf("应只发 2 条增量（改 seed-a、加 new-one），实际 %d 条", len(batch.Ops))

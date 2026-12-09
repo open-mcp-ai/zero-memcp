@@ -12,10 +12,10 @@ import (
 
 // 「对端删除」和「内容冲突」是两件完全不同的事，status 不许把它们说成一件。
 //
-// 实测（2026-11-23，rock64）：222 条删除留证被报成
+// 实测（2026-11-23，backup-node）：222 条删除留证被报成
 //
 //	222 unresolved work-layer conflict(s), local copy kept:
-//	  record/...md: kept local b6ccfdd8, peer laptop offered
+//	  record/...md: kept local b6ccfdd8, peer hostA offered
 //
 // 与事实完全相反——本地那份其实已经被解链了（删除优先是硬不变量）。
 // 人看到「local copy kept」会以为内容还在，于是不去对象库里把它捞回来。

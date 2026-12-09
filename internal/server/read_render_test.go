@@ -14,7 +14,7 @@ import (
 // 起因（2026-11-28）：frontmatter 实测 95 字符，而 agent 侧取工具返回值的
 // 前 120 个字符做摘要——read 原样吐整份文件时，摘要窗口里只有元数据，
 // 正文一个字都没有。这一组钉的正是「摘要窗口里到底有没有正文」。
-const sampleNote = "---\nsource: weft\nendpoint: laptop\ncreated: 2026-11-28T10:39:19+08:00\n---\n\n# 实时性\n\n正文第一行。\n"
+const sampleNote = "---\nsource: weft\nendpoint: hostA\ncreated: 2026-11-28T10:39:19+08:00\n---\n\n# 实时性\n\n正文第一行。\n"
 
 func seedSampleNote(t *testing.T) (*Server, string) {
 	t.Helper()
@@ -147,7 +147,7 @@ func truncate(s string, n int) string {
 // 我凭印象写成了「---\n---\n」紧挨着，而真实是「---\n\n---\n」，
 // 于是剥层循环在真实数据上当场 break、内层原样留在正文前，测试却全绿。
 // 样本必须复刻真实写入路径的字节，不能凭印象手写。
-const doubleFmNote = "---\nsource: weft\nendpoint: laptop\ncreated: 2026-11-29T12:00:32+08:00\nsession: 01a22574-aef7\n---\n" +
+const doubleFmNote = "---\nsource: weft\nendpoint: hostA\ncreated: 2026-11-29T12:00:32+08:00\nsession: 01a22574-aef7\n---\n" +
 	"\n" +
 	"---\nlayer: thought\nsession: 01a22574-aef7\nat: 2026-11-29T04:00:32.807Z\npart: 3/6\n---\n" +
 	"# Reasoning\n\n真正的正文从这里开始。\n"

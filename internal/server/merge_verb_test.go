@@ -82,11 +82,11 @@ push    = ["main.record"]
 		t.Fatalf("push seed: %v", err)
 	}
 
-	// 2. 本地写一条 laptop 的记录
-	if err := repo.Write("main.record", "record/laptop.md", []byte("from laptop\n"), gitstore.ModeContent); err != nil {
+	// 2. 本地写一条 hostA 的记录
+	if err := repo.Write("main.record", "record/hostA.md", []byte("from hostA\n"), gitstore.ModeContent); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := repo.Commit("main.record", "laptop note"); err != nil {
+	if _, err := repo.Commit("main.record", "hostA note"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -132,7 +132,7 @@ push    = ["main.record"]
 	}
 
 	// 7. 验证合并后本地分支包含两边的内容
-	for _, p := range []string{"seed.md", "record/laptop.md", "record/desktop.md"} {
+	for _, p := range []string{"seed.md", "record/hostA.md", "record/desktop.md"} {
 		d, rerr := repo.Read("main.record", p)
 		if rerr != nil {
 			t.Errorf("合并后缺少 %s: %v", p, rerr)

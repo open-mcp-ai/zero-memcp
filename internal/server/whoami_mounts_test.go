@@ -15,7 +15,7 @@ import (
 // 一次本该指出「你把整条回落链塞进了一个 scope」的体检变成空白，
 // 而检索失败是静默的，人根本不会知道。
 //
-// 实测（2026-11-29，3060 上 weft 凭证）：whoami 只回 `User: weft`。
+// 实测（2026-11-29，hostB 上 weft 凭证）：whoami 只回 `User: weft`。
 func TestWhoamiReportsMountsForNonRoot(t *testing.T) {
 	srv, dataDir := setupMountServer(t)
 	tok := mintRestricted(t, dataDir, auth.Claims{

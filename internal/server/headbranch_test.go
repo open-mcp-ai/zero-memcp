@@ -14,7 +14,7 @@ import (
 // 实测（2026-12-07，weft 迁移后的库）：迁移把分支改名成 main，
 // 而服务端的默认分支常量是 "zero"，于是
 //
-//	read BlackEggAI/weft/record/2026-12-05/101/165326...-312-3060
+//	read BlackEggAI/weft/record/2026-12-05/101/165326...-312-hostB
 //	  → not found on BlackEggAI/weft@zero
 //
 // 同一秒 ls / log 都能列出这一轮（它们遍历全部树，不解析分支）。

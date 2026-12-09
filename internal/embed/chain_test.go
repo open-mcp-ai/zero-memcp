@@ -137,8 +137,8 @@ func TestChainNoteHasTimestamp(t *testing.T) {
 
 // TestChainRecoversProviderMissingAtStartup 锁定最真实的场景：
 //
-//	3060 关机 → 启动 zero-memcp（链首连不上，被丢弃）
-//	→ 3060 开机 → 后台巡检应把它重新接回链首
+//	hostB 关机 → 启动 zero-memcp（链首连不上，被丢弃）
+//	→ hostB 开机 → 后台巡检应把它重新接回链首
 //
 // 这是「降级链」的核心价值。早先 OpenChain 把启动时连不上的后端
 // 永久丢弃，于是这种情况下的恢复永远不会发生——HealthCheck 根本

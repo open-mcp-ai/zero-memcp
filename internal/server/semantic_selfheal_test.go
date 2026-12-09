@@ -30,7 +30,7 @@ func newFlakyEmbedServer(t *testing.T, dim int) *flakyEmbedServer {
 	t.Helper()
 	f := &flakyEmbedServer{dim: dim}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 故障态：模拟 Ollama 没起来 / 3060 断网
+		// 故障态：模拟 Ollama 没起来 / hostB 断网
 		//
 		// downAfter 是「跑到一半才挂」：先放行 n 次请求，之后一律 503。
 		// 这个形态和「一开始就挂」不同——它才检验得出中途落盘有没有生效。
@@ -87,7 +87,7 @@ func (f *flakyEmbedServer) SetDown(v bool) {
 // SetDownAfterBatch 让服务在第 n 批请求之后开始返回 503。
 //
 // 用来复现「一轮构建跑到一半后端挂了」——这是线上最常见的故障形态
-// （Ollama 重启、3060 断网），也是「中途落盘」唯一有价值的场景。
+// （Ollama 重启、hostB 断网），也是「中途落盘」唯一有价值的场景。
 // 批次的粒度靠 downAfter 里的累计条数控制，而调用方按 batchSize 分批，
 // 所以这里按「请求数」计：第 n 次请求之后开始失败。
 func (f *flakyEmbedServer) SetDownAfterBatch(n int) {

@@ -157,7 +157,7 @@ func trimExt(s string) string {
 	return s
 }
 
-// isRoundDirName 判断一个目录名是不是轮次 id（150405.123456-1-3060）。
+// isRoundDirName 判断一个目录名是不是轮次 id（150405.123456-1-hostB）。
 //
 // 判据是形状：6 位数字 + "." + 6 位数字 + "-" + 任意。写入侧由
 // writeNoteGitAt 生成，见 writenote.go 的 roundAnchor。

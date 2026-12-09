@@ -68,7 +68,7 @@ func TestSemanticContentRecognisesDeclaredLayer(t *testing.T) {
 		{
 			name: "新布局的轮次部件——进",
 			blk: memory.Block{
-				Path: "2026-11-11/069/113032.322562-1-3060/t/000.md",
+				Path: "2026-11-11/069/113032.322562-1-hostB/t/000.md",
 				Body: []byte("裸正文，没有 frontmatter"),
 			},
 			want: true,
@@ -94,7 +94,7 @@ func TestSemanticContentRecognisesDeclaredLayer(t *testing.T) {
 			// 两层分工写在这里：分类认路径后缀，索引认 Hidden 标志。
 			name: "出处的 .meta 侧挂永不参与",
 			blk: memory.Block{
-				Path:   "2026-11-11/069/113032.322562-1-3060/q.md.meta",
+				Path:   "2026-11-11/069/113032.322562-1-hostB/q.md.meta",
 				Body:   []byte(`{"at":"2026-11-11T11:30:32+08:00"}`),
 				Hidden: true,
 			},

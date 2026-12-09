@@ -41,7 +41,7 @@ func (s *Server) indexSnapshotDir() string {
 func (s *Server) tryLoadIndexSnapshot(defaultBranch string) bool {
 	// 索引关闭时绝不加载快照。
 	//
-	// 根因分析（2026-11-24，rock64 实测 8 小时 359 分钟 CPU）：
+	// 根因分析（2026-11-24，backup-node 实测 8 小时 359 分钟 CPU）：
 	// 如果节点历史上曾经构建过索引，磁盘上会残留快照文件（index-data.bin 等）。
 	// 启动路径上虽然跳过了全量扫描，但 tryLoadIndexSnapshot 却把这几万篇
 	// 文档读了回来挂上，维护线程随即启动并把它们当成活物监视。
@@ -326,8 +326,8 @@ func (s *Server) tryLoadIndexSnapshot(defaultBranch string) bool {
 	//
 	// 踩过的坑（2026-12-07 线上实测）：计数相等 ≠ 对齐。那台库里同时有
 	//
-	//	索引有、树没有   BlackEggAI/weft@zero:weft/2026-12-07/037/061442.836743-1-laptop.md
-	//	树有、索引没有   BlackEggAI/weft@main:weft/2026-12-07/038/062203.865780-2-laptop.md
+	//	索引有、树没有   BlackEggAI/weft@zero:weft/2026-12-07/037/061442.836743-1-hostA.md
+	//	树有、索引没有   BlackEggAI/weft@main:weft/2026-12-07/038/062203.865780-2-hostA.md
 	//
 	// 一进一出正好抵消，liveDocs == idx.Docs()，于是原来的计数判据一次都没触发：
 	// 前者被 recall 排在第一名、read 报 not found（幽灵，调用方以为自己记错了）；

@@ -415,7 +415,7 @@ func (g *Graph) isFragmentCandidate(tok Token, df int, th Thresholds) bool {
 //
 // # 判据
 //
-// 关键在于「有意义的字母骨架 + 少量数字」（bm25 / rock64 / bge-m3）
+// 关键在于「有意义的字母骨架 + 少量数字」（bm25 / backup-node / bge-m3）
 // 与「纯十六进制碎片」的区别。不能只看有没有元音——
 // 十六进制里的 a/e 就是元音，6e2e 看起来「有元音」。
 // 所以必须**先**判纯十六进制，那条规则优先。

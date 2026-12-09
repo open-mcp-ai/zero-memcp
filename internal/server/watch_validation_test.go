@@ -10,7 +10,7 @@ import (
 
 // remind 必须拒绝「地址 + 多余参数」。
 //
-// 要防的具体故障（3060 hub 实盘见过）：watches.json 里出现
+// 要防的具体故障（hostB hub 实盘见过）：watches.json 里出现
 //
 //	branch = "main.shared e8103f1809f417e58dc667d977fb92351e73b036"
 //
@@ -84,7 +84,7 @@ func TestTreeWatchRejectsMalformedBranch(t *testing.T) {
 
 // 加载时必须清洗历史遗留的幽灵订阅，并且把清洗结果写回磁盘。
 //
-// 3060 hub 上真实存在过这样一条：
+// hostB hub 上真实存在过这样一条：
 //
 //	branch = "main.shared e8103f1809f417e58dc667d977fb92351e73b036"
 //

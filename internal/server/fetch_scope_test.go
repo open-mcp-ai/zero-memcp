@@ -17,7 +17,7 @@ import (
 
 // 取回哪些分支必须由配置决定，不能由对端广告了什么决定。
 //
-// 为什么这条不变量必须存在（2026-11-24 3060 链路卡死的真因）：fetch 原本把
+// 为什么这条不变量必须存在（2026-11-24 hostB 链路卡死的真因）：fetch 原本把
 // advertisement 里所有 refs/heads/* 都塞进 want，于是 weft 的 meta.index
 // 也被拉——那是每台机器各自重建的索引快照，本机 98 个 blob / 246 MB。
 // 打包在 90 秒预算里跑不完，报出来的是「读 git-upload-pack 响应超时」，
@@ -399,7 +399,7 @@ func forwardUpload(t *testing.T, repoDir, action string, r *http.Request) []byte
 
 // 取回范围收窄之后，旧的跟踪引用必须被剪掉。
 //
-// 为什么这条必须单独钉住（2026-11-24 3060 链路）：范围收窄后，上一次按旧
+// 为什么这条必须单独钉住（2026-11-24 hostB 链路）：范围收窄后，上一次按旧
 // 范围取回的 refs/remotes/<rm>/* 还留着，而 mergeRemoteRefs 只看
 // refs/remotes/<rm>/ —— 于是「已经不在配置里」的分支每轮仍然被合并进本地，
 // 冲突也永远解不掉（现场就是 meta.index 一条 bge-m3.json 冲突挂在那里）。

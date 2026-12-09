@@ -48,7 +48,7 @@ func TestRenderSetupCommentedExamplesWork(t *testing.T) {
 	// 就地取消注释——这才是用户真正做的动作。
 	//
 	// 早先这里是「把所有示例追加到文件末尾」，那会测出一个假失败：
-	// [server] 里的 `# endpoint = "laptop"` 被搬到 [[project]] 底下，
+	// [server] 里的 `# endpoint = "hostA"` 被搬到 [[project]] 底下，
 	// 于是报 "unknown key endpoint in [[project]]"。错的是测试的动作，
 	// 不是示例本身。
 	var lines []string

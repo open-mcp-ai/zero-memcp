@@ -70,7 +70,7 @@ func TestDailyAnchorTagWrittenOnWrite(t *testing.T) {
 // push、另一台机器 commit。那条路不产生工作层，于是这些分支永远拿不到
 // 锚点，fileTimes 每次都要沿父链走完整个历史。
 //
-// 实测（v0.2.11，laptop）：zero@inbox 2,074 个提交 / 0 个锚点，
+// 实测（v0.2.11，hostA）：zero@inbox 2,074 个提交 / 0 个锚点，
 // List() 一次 62.4 秒；写一个锚点后 812ms。它在启动路径上被调两遍，
 // 于是每次重启白等两分钟。
 func TestDailyAnchorWrittenWithoutLocalPending(t *testing.T) {

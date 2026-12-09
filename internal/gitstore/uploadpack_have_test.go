@@ -109,7 +109,7 @@ func TestUploadPackHaveDiffAndStreaming(t *testing.T) {
 	}
 }
 
-// 真实现场（2026-11-13，Mac ↔ 3060 同步）：
+// 真实现场（2026-11-13，Mac ↔ hostB 同步）：
 //
 //	客户端首轮发 want + 一批 have + flush，**没有 done**（多轮协商）。
 //	服务端每一轮都当最终轮处理，直接回 NAK + 完整 pack（现场白算 14 秒）。
@@ -238,7 +238,7 @@ func mustParseUploadPack(t *testing.T, r *Repo, body []byte) *uploadPackRequest 
 	return req
 }
 
-// 真实现场（2026-11-13，第二次 Mac ↔ 3060 fetch）：
+// 真实现场（2026-11-13，第二次 Mac ↔ hostB fetch）：
 //
 //	握手已经 ACK 过共同提交，客户端随后发 done；服务端在最终轮又回了一个
 //	裸的 "NAK\n"。客户端此时已经在 side-band-64k 模式，把这一行当 sideband
@@ -388,7 +388,7 @@ func TestUploadPackShortCircuitsWhenWantsAlreadyInHaves(t *testing.T) {
 	}
 	// 短路时仍然必须发一个合法的空 pack（0 个对象），不能什么都不发：
 	// v0 协议里 ACK/NAK 之后必定跟一个 packfile，缺失会让客户端读到 EOF
-	// （2026-11-24 部署到 3060 的现场错误：`read pack: EOF`）。
+	// （2026-11-24 部署到 hostB 的现场错误：`read pack: EOF`）。
 	if !strings.Contains(string(resp), "PACK") {
 		t.Fatalf("ACK 之后必须跟一个空 pack，实际: %q", string(resp))
 	}

@@ -11,7 +11,7 @@ import (
 // 导出这一侧不许做那件 O(条数) 的事。
 //
 // 起因（2026-11-28）：流水里出现「0 条变化却耗时 37 秒」的拉取——
-// `pull weft@main.record → hub-3060 applied=0 dur=37.4s`。
+// `pull weft@main.record → hub-nodeB applied=0 dur=37.4s`。
 //
 // 那条路径上有三处 O(N)：
 //  1. currentContentTree —— 摊平 + 重写树（已加缓存）

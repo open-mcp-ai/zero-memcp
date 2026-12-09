@@ -11,7 +11,7 @@ import (
 
 // 归零之后的流里只有增量命令，基准树里的内容一条命令都不带。
 //
-// 这是 2026-11-23 实测抓到的真故障（rock64 备份只到了 14%）：
+// 这是 2026-11-23 实测抓到的真故障（backup-node 备份只到了 14%）：
 //
 //	上游写完 a.md → 提交（流归零，base = 含 a.md 的树，ops 空）
 //	上游再写 b.md  → 流里只有 b.md 这一条
@@ -62,6 +62,6 @@ func TestResetStreamStillDeliversBaseContent(t *testing.T) {
 	}
 	if !down.repoHas("daily", "zero", "a.md") {
 		t.Fatalf("a.md 没到：它在基准树里、不在命令流里，而没有人负责把基准内容送出去。" +
-			"结果就是备份是一棵残树——实测中 rock64 因此只拿到 14%% 的文件")
+			"结果就是备份是一棵残树——实测中 backup-node 因此只拿到 14%% 的文件")
 	}
 }

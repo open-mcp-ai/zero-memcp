@@ -74,7 +74,7 @@ type syncState struct {
 // workSyncBudget 是一轮工作层同步的总时间预算。
 //
 // 给得足够宽：18,000 条命令 + 缺失 blob 的补传在慢速链路上也能走完
-// （实测 rock64 全量快照约 2 分钟）。它防的不是正常大传输，
+// （实测 backup-node 全量快照约 2 分钟）。它防的不是正常大传输，
 // 而是「对端不回了、连接半死」这种会把整条同步链永久堵住的形状。
 const workSyncBudget = 15 * time.Minute
 
@@ -423,7 +423,7 @@ func (s *Server) kickSync(kind syncKickKind) {
 // 顺序有意义：**命令流对端（工作层）先跑，Git 远端随后**。
 //
 // 踩过的坑（2026-11-23 实时备份实测）：两个目标按配置顺序串行跑，
-// 而 Git 远端（hub-3060）要 fetch + merge + push 整个仓库，很慢。
+// 而 Git 远端（hub-nodeB）要 fetch + merge + push 整个仓库，很慢。
 // 它排在前面时，刚写下的记忆会被堵在它的后面——写后即时推送做了，
 // 备份却几十秒不到，库看起来像没生效。
 //
@@ -566,7 +566,7 @@ func (s *Server) syncWorkWithRemote(project string, rm config.Remote, repo *gits
 	// 但 runSyncPass 是**串行**跑所有目标的：一个对端卡在读 body 或补
 	// blob 上，后面每个目标都永远轮不到——而且一声不响。
 	//
-	// 实测（2026-11-24）：rock64 那一轮在 01:10 发出 18,444 条快照后再
+	// 实测（2026-11-24）：backup-node 那一轮在 01:10 发出 18,444 条快照后再
 	// 也没有任何同步日志，直到 09:10 重启才恢复，中间 8 小时备份停摆，
 	// status 上却看不出任何异常。有限的时间预算换来的是一句能看见的
 	// 错误，比无声的无限等待强。

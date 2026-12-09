@@ -8,7 +8,7 @@ import (
 
 // TestSyncFileOnReadOnlyOpenedHandle 钉住一个只在 Windows 上显形的 bug。
 //
-// 故障现场（2026-11-21，3060 Windows 11 真机）：
+// 故障现场（2026-11-21，hostB Windows 11 真机）：
 //
 //	dirty sync BlackEggAI/zero: sync …\dirty\meta.index\@.dirty: Access is denied.
 //

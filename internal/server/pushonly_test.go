@@ -24,9 +24,9 @@ import (
 // 所以这里让备份端持有一条主机没有的记忆：如果主机拉了它，
 // 那条记忆就会出现在主机上。push_only 生效时它必须不出现。
 func TestPushOnlyRemoteNeverPulls(t *testing.T) {
-	laptop, laptopData := setupMountServer(t)
+	hostA, hostAData := setupMountServer(t)
 	backup, backupData := setupMountServer(t)
-	tokLaptop := mintRestricted(t, laptopData, auth.Claims{Sub: "zero", Cap: "rwx"})
+	tokLaptop := mintRestricted(t, hostAData, auth.Claims{Sub: "zero", Cap: "rwx"})
 	tokBackup := mintRestricted(t, backupData, auth.Claims{Sub: "zero", Cap: "rwx"})
 
 	write := func(s *Server, tok, path, body string) {
@@ -42,8 +42,8 @@ func TestPushOnlyRemoteNeverPulls(t *testing.T) {
 		}
 	}
 
-	// 主机上有 laptop.md；备份上有 backup-only.md（主机不该拿到它）。
-	write(laptop, tokLaptop, "laptop.md", "只属于主机")
+	// 主机上有 hostA.md；备份上有 backup-only.md（主机不该拿到它）。
+	write(hostA, tokLaptop, "hostA.md", "只属于主机")
 	write(backup, tokBackup, "backup-only.md", "只属于备份")
 
 	srvBackup := httptest.NewServer(backup.muxFor(ListenBlock{Addr: "127.0.0.1:0"}))
@@ -58,20 +58,20 @@ func TestPushOnlyRemoteNeverPulls(t *testing.T) {
 		Push:     []string{"zero"},
 		PushOnly: true,
 	}
-	if err := laptop.syncOpsWithRemote(client, rm, "blackegg/me", false); err != nil {
+	if err := hostA.syncOpsWithRemote(client, rm, "blackegg/me", false); err != nil {
 		t.Fatalf("推给备份: %v", err)
 	}
 
 	// ① 推生效：备份拿到了主机的内容。
-	if out, err := callMCP(t, backup, tokBackup, "read blackegg/me@zero:laptop.md"); err != nil || out == "" {
+	if out, err := callMCP(t, backup, tokBackup, "read blackegg/me@zero:hostA.md"); err != nil || out == "" {
 		t.Fatalf("备份应收到主机的内容: err=%v out=%q", err, out)
 	}
 
 	// ② 拉没发生：主机不该拿到只属于备份的那条。
-	mustMiss(t, laptop, tokLaptop, "read blackegg/me@zero:backup-only.md")
+	mustMiss(t, hostA, tokLaptop, "read blackegg/me@zero:backup-only.md")
 
 	// ③ 水位证明「没拉过」：拉水位必须还停在 0。
-	if got := laptop.peerSeq("blackegg/me", "zero", laptop.resolvePeer("backup-164")); got != 0 {
+	if got := hostA.peerSeq("blackegg/me", "zero", hostA.resolvePeer("backup-164")); got != 0 {
 		t.Fatalf("push_only 不该推进拉水位，实际 %d", got)
 	}
 }
@@ -81,9 +81,9 @@ func TestPushOnlyRemoteNeverPulls(t *testing.T) {
 // 没有这一条，上面那个测试在「拉取功能整体坏掉」时也会通过——
 // 一个永远不拉的实现同样满足「不该拉」。
 func TestWorkPeerWithoutPushOnlyDoesPull(t *testing.T) {
-	laptop, laptopData := setupMountServer(t)
+	hostA, hostAData := setupMountServer(t)
 	backup, backupData := setupMountServer(t)
-	tokLaptop := mintRestricted(t, laptopData, auth.Claims{Sub: "zero", Cap: "rwx"})
+	tokLaptop := mintRestricted(t, hostAData, auth.Claims{Sub: "zero", Cap: "rwx"})
 	tokBackup := mintRestricted(t, backupData, auth.Claims{Sub: "zero", Cap: "rwx"})
 
 	write := func(s *Server, tok, path, body string) {
@@ -110,10 +110,10 @@ func TestWorkPeerWithoutPushOnlyDoesPull(t *testing.T) {
 		Token: tokBackup,
 		Push:  []string{"zero"},
 	}
-	if err := laptop.syncOpsWithRemote(client, rm, "blackegg/me", false); err != nil {
+	if err := hostA.syncOpsWithRemote(client, rm, "blackegg/me", false); err != nil {
 		t.Fatalf("同步: %v", err)
 	}
-	if out, err := callMCP(t, laptop, tokLaptop, "read blackegg/me@zero:backup-only.md"); err != nil || out == "" {
+	if out, err := callMCP(t, hostA, tokLaptop, "read blackegg/me@zero:backup-only.md"); err != nil || out == "" {
 		t.Fatalf("未设 push_only 时应拉到对端内容: err=%v out=%q", err, out)
 	}
 }
@@ -205,9 +205,9 @@ auto_sync  = true
 // 推给一个配置声明了项目、但尚未建库的新节点，接收端必须自动建库，
 // 不能报 500 "has no repository yet"。
 func TestOpPushAutoInitsRepositoryOnEmptyPeer(t *testing.T) {
-	laptop, laptopData := setupMountServer(t)
+	hostA, hostAData := setupMountServer(t)
 	backup, backupData := setupMountServer(t)
-	tokLaptop := mintRestricted(t, laptopData, auth.Claims{Sub: "zero", Cap: "rwx"})
+	tokLaptop := mintRestricted(t, hostAData, auth.Claims{Sub: "zero", Cap: "rwx"})
 	tokBackup := mintRestricted(t, backupData, auth.Claims{Sub: "zero", Cap: "rwx"})
 
 	write := func(s *Server, tok, path, body string) {
@@ -230,7 +230,7 @@ func TestOpPushAutoInitsRepositoryOnEmptyPeer(t *testing.T) {
 	}
 
 	// 主机写第一条记忆：
-	write(laptop, tokLaptop, "first.md", "第一条")
+	write(hostA, tokLaptop, "first.md", "第一条")
 
 	srvBackup := httptest.NewServer(backup.muxFor(ListenBlock{Addr: "127.0.0.1:0"}))
 	defer srvBackup.Close()
@@ -243,7 +243,7 @@ func TestOpPushAutoInitsRepositoryOnEmptyPeer(t *testing.T) {
 		Push:     []string{"zero"},
 		PushOnly: true,
 	}
-	if err := laptop.syncOpsWithRemote(client, rm, "blackegg/brand-new", false); err != nil {
+	if err := hostA.syncOpsWithRemote(client, rm, "blackegg/brand-new", false); err != nil {
 		t.Fatalf("推给新节点应自动建库，实际失败: %v", err)
 	}
 

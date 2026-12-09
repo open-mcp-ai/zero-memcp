@@ -15,8 +15,8 @@ import (
 // 服务端在一次 recall 里崩掉整个请求（`index out of range [1] with length 1`）。
 func TestFoldHitsSeatIndexSurvivesContentFold(t *testing.T) {
 	const (
-		turnA = "proj@main/record/2026-12-05/065/105153.744872-98-3060"
-		turnB = "proj@main/record/2026-12-05/067/111225.962806-397-3060"
+		turnA = "proj@main/record/2026-12-05/065/105153.744872-98-hostB"
+		turnB = "proj@main/record/2026-12-05/067/111225.962806-397-hostB"
 		turnC = "proj@main/record/2026-12-05/070/120000.000000-1-x"
 	)
 	// 触发顺序是关键：turnB 的**第一条**必须被内容折叠。

@@ -10,7 +10,7 @@ import (
 
 // Issue #13 的回归：同一场讨论的 thought 不能把跨日期的 record 挤出结果。
 //
-// 故障现场（2026-11-27，v0.2.7，3060）：三条查询的 top3 全是本会话刚写
+// 故障现场（2026-11-27，v0.2.7，hostB）：三条查询的 top3 全是本会话刚写
 // 的 thought，11-15 那条真正讲清楚区别的 record 一次都没出现过。
 //
 // 根因不是"本会话回声"这个说法里的时间，而是**层与层同台竞争名次**：
@@ -109,9 +109,9 @@ func TestLayerOfAddrUsesPath(t *testing.T) {
 		"blackegg/daily@zero/fact/2026-11-27/a.md":    "fact",
 		"blackegg/daily@zero/law/00-who-speaks.md":    "law",
 		// 新布局：轮次目录里的部件按文件名分
-		"blackegg/daily@zero/2026-11-11/069/113032.322562-1-3060/q.md":     "q",
-		"blackegg/daily@zero/2026-11-11/069/113032.322562-1-3060/a.md":     "a",
-		"blackegg/daily@zero/2026-11-11/069/113032.322562-1-3060/t/000.md": "t",
+		"blackegg/daily@zero/2026-11-11/069/113032.322562-1-hostB/q.md":     "q",
+		"blackegg/daily@zero/2026-11-11/069/113032.322562-1-hostB/a.md":     "a",
+		"blackegg/daily@zero/2026-11-11/069/113032.322562-1-hostB/t/000.md": "t",
 		// 日期目录不是层；根级切片是独立层
 		"blackegg/daily@zero/2026-11-27/a.md": "",
 		"blackegg/daily@zero/a.md":            "",

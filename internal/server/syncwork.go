@@ -407,7 +407,7 @@ func (w *workSyncState) sentTreeOf(project, branch, peer string) string {
 
 // forgetPeerTree 抹掉「该对端手上是哪棵树」的记忆。
 //
-// 什么时候必须抹（2026-11-25 实测，rock64 停机 19 小时后）：
+// 什么时候必须抹（2026-11-25 实测，backup-node 停机 19 小时后）：
 // 这个记忆是本端的推测，不是对端的事实。对端离线期间本端折了 commit、
 // 内容树前进了几代，记忆还停在旧树上。于是发送方按旧基准算差分，接收方
 // 拿自己的基准一比对就拒收，返回「base tree mismatch」，而错误信息叫**人**

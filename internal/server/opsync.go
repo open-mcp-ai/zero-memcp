@@ -1300,7 +1300,7 @@ func (s *Server) pushOpsToPeer(client *http.Client, baseURL, token, peerName, pr
 	// 下一轮就会得出「差 0 条」→ 报 in sync → 对端永远收不到那批内容，
 	// 而且两边都不报错。
 	//
-	// 实测（2026-11-25）：rock64 的 main.dev 少了 1107 条整（抽查路径
+	// 实测（2026-11-25）：backup-node 的 main.dev 少了 1107 条整（抽查路径
 	// 读不到，本机 read 正常），而本机一直报 in sync (0 op)。原因就是
 	// 补正文阶段某条出口 return 时没清 sentTree——那条出口是
 	// 「读本地 blob 失败 / 上传 blob 失败 / 补完仍报 missing」，
@@ -1324,7 +1324,7 @@ func (s *Server) pushOpsToPeer(client *http.Client, baseURL, token, peerName, pr
 	//
 	// 判据不能是「对端水位为 0」：命令流提交即归零，归零后的流 last 也是 0，
 	// 快照发完之后水位仍然停在 0。用位点判会把「已经对齐」误判成「还没发过」，
-	// 于是每轮同步都重发整棵树——实测 rock64 每 3 分钟收一次 13,627 个路径，
+	// 于是每轮同步都重发整棵树——实测 backup-node 每 3 分钟收一次 13,627 个路径，
 	// 永远收敛不了。基准才是这段流的坐标原点，位点只是流内的偏移。
 	// 对端基准：本端记录的 peerBase；没有则用上次快照树。
 	effectivePeerBase := peerBase

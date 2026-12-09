@@ -183,10 +183,10 @@ func TestRecallAttachesProvenance(t *testing.T) {
 func TestProvenanceShortFormat(t *testing.T) {
 	fm := noteFrontmatter{
 		Source:   "zero",
-		Endpoint: "3060",
+		Endpoint: "hostB",
 		Created:  "2026-11-23T18:44:41+08:00",
 	}
-	if got, want := provenanceShort(fm), "zero · 3060 · 2026-11-23"; got != want {
+	if got, want := provenanceShort(fm), "zero · hostB · 2026-11-23"; got != want {
 		t.Errorf("provenanceShort = %q, want %q", got, want)
 	}
 	// endpoint 与 source 相同时不重复报：同一个东西说两遍是噪音。

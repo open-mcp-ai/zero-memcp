@@ -63,12 +63,12 @@ func TestProvenanceFromFolderSidecar(t *testing.T) {
 	}
 
 	// .meta 优先于目录级：一次写入带着自己那份出处时，用它。
-	write(round+"/q.meta", `{"at":"2026-11-11T11:30:32+08:00","source":"laptop","session":"aaaa"}`)
+	write(round+"/q.meta", `{"at":"2026-11-11T11:30:32+08:00","source":"hostA","session":"aaaa"}`)
 	if _, err := repo.Commit("main", "meta"); err != nil {
 		t.Fatal(err)
 	}
 	prov, ok := s.provFor(repo, "main", round+"/q.md")
-	if !ok || prov.Source != "laptop" || prov.Session != "aaaa" {
+	if !ok || prov.Source != "hostA" || prov.Session != "aaaa" {
 		t.Fatalf(".meta 应优先于目录级出处，实际 %+v ok=%v", prov, ok)
 	}
 }

@@ -130,7 +130,7 @@ func firstAddrIn(msg string) string {
 //
 // 故障现场（2026-11-23，真实清理操作触发）：
 //
-//	write reported success but record/…/151338.525161-7451-laptop.md
+//	write reported success but record/…/151338.525161-7451-hostA.md
 //	cannot be read back (… does not exist); treating it as failed
 //
 // 成因：批量 delete 之后，内存里的判重表仍缓存着被删文件的路径。

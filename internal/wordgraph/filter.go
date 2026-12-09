@@ -93,7 +93,7 @@ const dependentRatio = 0.9
 // 只看形态（siblingBigram）会误杀「记忆 / 记录」这种共享一个字、
 // 位置相同的真词对——所以要求共现占比高。
 //
-// 只看统计会误杀 rock64 / armbian：df=5，且这 5 篇都在讲同一个东西，
+// 只看统计会误杀 backup-node / armbian：df=5，且这 5 篇都在讲同一个东西，
 // 占比 1.0，但它们是两个真词。所以要求形态上确实是相邻二元组。
 //
 // cooc 是两词同篇的次数，dfcand 是 cand 自己的文档频次。
@@ -130,7 +130,7 @@ func isDependentMorphemeWith(q, cand Token, cooc, dfcand int, minLife int, ratio
 	// 切出来的碎片（两门语言 / 买个美丽 / 为嵌入 / 买椟还珠 / 二者 / 产生大
 	// / 令人编）。读者拿「两门」去搜下一步，只会得到它自己。
 	//
-	// 为什么不能直接去掉 sibling 要求、只留统计判据：那会误杀 rock64 /
+	// 为什么不能直接去掉 sibling 要求、只留统计判据：那会误杀 backup-node /
 	// armbian（df 都是 5，五篇都在讲同一件事，占比 1.0），而它们是两个真词。
 	//
 	// 区别在形态：拉丁词自我界定边界，出现即是一个词；中文二元组是滑窗的
@@ -160,7 +160,7 @@ func isDependentMorphemeWith(q, cand Token, cooc, dfcand int, minLife int, ratio
 // 与 Options.MinDF 的默认值一致（3）：低于这个数，一个词的邻居统计本来
 // 就不连边。放在这里作为兜底，避免为了传一个参数把函数签名改成方法。
 //
-// 只用在「候选是中文二元组」这一支上。拉丁词不适用：rock64 / armbian
+// 只用在「候选是中文二元组」这一支上。拉丁词不适用：backup-node / armbian
 // 的 df 都是 5、cooc 也是 5，按这个判据会被当成碎片，而它们是两个真词
 // ——拉丁词自我界定边界，出现即是一个词；中文二元组是滑窗的产物，只在
 // 少量同批文档里出现时无法自证是词。

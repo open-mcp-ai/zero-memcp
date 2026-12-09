@@ -843,7 +843,7 @@ func (s *Server) semanticSearch(query string, floor float64) []vecindex.Hit {
 //
 // 一轮的各个部件就在同一个目录里：
 //
-//	record/2026-11-11/069/113032.322562-1-3060/
+//	record/2026-11-11/069/113032.322562-1-hostB/
 //	    q.md      a.md      t/000.md      t/001.md
 //
 // 所以「同轮」= 路径的轮次目录相同。这是**结构**，不是约定：

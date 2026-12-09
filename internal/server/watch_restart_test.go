@@ -15,7 +15,7 @@ import (
 // 重置到「此刻」，那么 agent 停机期间对端写进来的东西会被当场抹平——
 // status 永远报「没变化」，唤醒链就断在最需要它的那一刻。
 //
-// 实测背景（2026-11-22）：3060 上 watches.json 里 zero 有 4 条关注，
+// 实测背景（2026-11-22）：hostB 上 watches.json 里 zero 有 4 条关注，
 // 但它们的 baseline 每到 agent 重启就被推到最新，等于没有历史。
 func TestRemindKeepsBaselineOnRepeat(t *testing.T) {
 	srv, dataDir := newWatchTestServer(t)

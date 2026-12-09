@@ -91,15 +91,15 @@ auto_sync = true
 
 	// 1. 本地写入达到 count=1 → maintain.go 折叠 → kickSync → 推给 GitHub
 	// 用 put 动词写（走真实写路径）
-	_, err = srv.execTermVars("put daily@main.record/record/laptop-1.md $1", nil, []string{"written from laptop"}, Viewer{}, rootCaller())
+	_, err = srv.execTermVars("put daily@main.record/record/hostA-1.md $1", nil, []string{"written from hostA"}, Viewer{}, rootCaller())
 	if err != nil {
 		t.Fatalf("put: %v", err)
 	}
 
 	// 等自动提交 + 自动推送到达 GitHub
-	waitForHubHasFile(t, hubDir, "main.record", "record/laptop-1.md", 25*time.Second)
+	waitForHubHasFile(t, hubDir, "main.record", "record/hostA-1.md", 25*time.Second)
 
-	// 2. 模拟 3060（对端机器）克隆 GitHub 并写了一条 desktop 记录推回 GitHub
+	// 2. 模拟 hostB（对端机器）克隆 GitHub 并写了一条 desktop 记录推回 GitHub
 	peerClone := t.TempDir()
 	runGit(t, peerClone, "clone", hubDir, ".")
 	runGit(t, peerClone, "checkout", "main.record")
@@ -119,7 +119,7 @@ auto_sync = true
 	waitForLocalHasFile(t, repo, "main.record", "record/desktop-1.md", 25*time.Second)
 
 	// 4. 机器 A 应该同时拥有两边的记录。
-	// put 写出的是目录形态（record/laptop-1.md/<切片文件>），
+	// put 写出的是目录形态（record/hostA-1.md/<切片文件>），
 	// 所以按前缀判存在，而不是读某个具体文件。
 	entries, lerr := repo.List("main.record")
 	if lerr != nil {
@@ -133,7 +133,7 @@ auto_sync = true
 		}
 		return false
 	}
-	for _, want := range []string{"seed.md", "record/laptop-1.md", "record/desktop-1.md"} {
+	for _, want := range []string{"seed.md", "record/hostA-1.md", "record/desktop-1.md"} {
 		if !hasPrefix(want) {
 			t.Errorf("合并后缺少 %s；现有：%v", want, func() []string {
 				var ps []string
@@ -241,15 +241,15 @@ auto_sync = true
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 本地从祖先分叉：本机写 SKILL.md = "laptop wins"
-	if err := repo.Write("main.record", "main/SKILL.md", []byte("laptop wins\n"), gitstore.ModeContent); err != nil {
+	// 本地从祖先分叉：本机写 SKILL.md = "hostA wins"
+	if err := repo.Write("main.record", "main/SKILL.md", []byte("hostA wins\n"), gitstore.ModeContent); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := repo.Commit("main.record", "laptop edit"); err != nil {
+	if _, err := repo.Commit("main.record", "hostA edit"); err != nil {
 		t.Fatal(err)
 	}
 	// 先推一次本地基线？不行——那样远端就只有本机版本。
-	// 直接进入测试：远端此时是 v1，本地是 "laptop wins"（本地 ahead）
+	// 直接进入测试：远端此时是 v1，本地是 "hostA wins"（本地 ahead）
 	srv, err := New(Config{
 		DataDir:    dataDir,
 		ConfigFile: filepath.Join(dataDir, "zero-memcp.toml"),
@@ -272,7 +272,7 @@ auto_sync = true
 	runGit(t, peer, "commit", "-m", "desktop edit")
 	runGit(t, peer, "push", "origin", "main.record")
 
-	// 现在：祖先=v1，远端="desktop wins"，本地="laptop wins"。
+	// 现在：祖先=v1，远端="desktop wins"，本地="hostA wins"。
 	// 这是三方分叉且同路径不同内容 = 结构性真冲突。
 	// 等自动同步跑起来，它必须：
 	//   1. 不推任何一边（指针不被静默推进）
@@ -301,7 +301,7 @@ auto_sync = true
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != "laptop wins\n" {
+	if string(got) != "hostA wins\n" {
 		t.Fatalf("冲突期间本地内容被改动: %q", got)
 	}
 	// sync 状态里要能看到这条冲突

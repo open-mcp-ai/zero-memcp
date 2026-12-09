@@ -61,7 +61,7 @@ func TestLogSaysWhenScopeHasNoMemory(t *testing.T) {
 // 不认它的话，同一天几十篇文档全塌成当天零点：log 显示 00:00:00，
 // 按时间排序退化成按路径排序，而调用方会以为那些真是零点写的。
 func TestRoundTimeReadsTimeFromDocFilename(t *testing.T) {
-	got := roundTime("record/2026-12-07/067/111957.915888-1-laptop.md")
+	got := roundTime("record/2026-12-07/067/111957.915888-1-hostA.md")
 	if got.IsZero() {
 		t.Fatal("路径上有日期，不该返回零值")
 	}
@@ -76,9 +76,9 @@ func TestRoundTimeReadsTimeFromDocFilename(t *testing.T) {
 		path string
 		want string
 	}{
-		{"record/2026-12-05/065/105153.744872-98-3060", "10:51:53"},
-		{"record/2026-12-05/065/105153.744872-98-3060/t/052.md", "10:51:53"},
-		{"record/2026-12-05/065/105153.744872-98-3060/a.md", "10:51:53"},
+		{"record/2026-12-05/065/105153.744872-98-hostB", "10:51:53"},
+		{"record/2026-12-05/065/105153.744872-98-hostB/t/052.md", "10:51:53"},
+		{"record/2026-12-05/065/105153.744872-98-hostB/a.md", "10:51:53"},
 	} {
 		at := roundTime(c.path)
 		if hhmmss := at.Format("15:04:05"); hhmmss != c.want {
@@ -92,7 +92,7 @@ func TestLogUsesDocFilenameTime(t *testing.T) {
 	srv, dataDir := setupMountServer(t)
 	tok := mintRestricted(t, dataDir, auth.Claims{Sub: "zero", Name: "test", Cap: "rwx"})
 
-	const p = "weft/2026-12-07/067/111957.915888-1-laptop.md"
+	const p = "weft/2026-12-07/067/111957.915888-1-hostA.md"
 	if _, err := callMCP(t, srv, tok, "write blackegg/me@fact:"+p+" -- zzz-doc-time"); err != nil {
 		t.Fatalf("write: %v", err)
 	}

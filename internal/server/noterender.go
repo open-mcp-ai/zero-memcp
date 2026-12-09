@@ -556,7 +556,7 @@ func firstBodyLine(raw string) string {
 //
 // recall 命中一片思维链时，早先只给轮次目录。目录是
 //
-//	BlackEggAI/weft/record/2026-12-05/065/105153.744872-98-3060
+//	BlackEggAI/weft/record/2026-12-05/065/105153.744872-98-hostB
 //
 // ——读不出「这轮在聊什么」。读者只能盲跟指针，或者 read 整轮；而整轮
 // 实测最大的有 1.2MB / 13297 行，其中 99% 是那 320 片思维链。真正想

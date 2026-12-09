@@ -89,8 +89,8 @@ func TestLogListsOneLinePerRound(t *testing.T) {
 func TestRoundTimeFromPath(t *testing.T) {
 	want := time.Date(2026, 12, 5, 16, 53, 26, 0, time.Local)
 	for _, p := range []string{
-		"record/2026-12-05/101/165326.385201-312-3060",
-		"record/2026-12-05/101/165326.385201-312-3060/t/002.md",
+		"record/2026-12-05/101/165326.385201-312-hostB",
+		"record/2026-12-05/101/165326.385201-312-hostB/t/002.md",
 	} {
 		if got := roundTime(p); !got.Equal(want) {
 			t.Fatalf("roundTime(%q) = %v, want %v", p, got, want)

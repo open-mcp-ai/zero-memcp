@@ -20,8 +20,8 @@ func TestCompanionRecordByRoundDir(t *testing.T) {
 	s, _ := newTestServer(t, "")
 	c := Caller{User: "zero", Root: true}
 
-	const r1 = "record/2026-11-11/069/113032.322562-1-3060"
-	const r2 = "record/2026-11-11/070/113632.100000-2-3060"
+	const r1 = "record/2026-11-11/069/113032.322562-1-hostB"
+	const r2 = "record/2026-11-11/070/113632.100000-2-hostB"
 	for _, p := range []string{
 		r1 + "/q.md", r1 + "/a.md", r1 + "/t/000.md", r1 + "/t/001.md",
 		r2 + "/q.md", r2 + "/a.md", r2 + "/t/000.md",
@@ -57,7 +57,7 @@ func TestCompanionRecordByRoundDir(t *testing.T) {
 func TestCompanionRecordFallsBackToQuestion(t *testing.T) {
 	s, _ := newTestServer(t, "")
 	c := Caller{User: "zero", Root: true}
-	const r = "record/2026-11-11/069/113032.322562-1-3060"
+	const r = "record/2026-11-11/069/113032.322562-1-hostB"
 	putAt(t, s, c, r+"/q.md", "问：这个东西怎么配")
 	putAt(t, s, c, r+"/t/000.md", "第一片推理")
 
@@ -71,11 +71,11 @@ func TestCompanionRecordFallsBackToQuestion(t *testing.T) {
 func TestCompanionRecordOldLayout(t *testing.T) {
 	s, _ := newTestServer(t, "")
 	c := Caller{User: "zero", Root: true}
-	putAt(t, s, c, "thought/2026-11-11/113032.322562-1-3060.md", "推理")
-	putAt(t, s, c, "record/2026-11-11/113032.322562-1-3060.md", "结论")
+	putAt(t, s, c, "thought/2026-11-11/113032.322562-1-hostB.md", "推理")
+	putAt(t, s, c, "record/2026-11-11/113032.322562-1-hostB.md", "结论")
 
-	got, _ := s.companionRecord("daily@main:thought/2026-11-11/113032.322562-1-3060.md")
-	if got != "daily@main:record/2026-11-11/113032.322562-1-3060.md" {
+	got, _ := s.companionRecord("daily@main:thought/2026-11-11/113032.322562-1-hostB.md")
+	if got != "daily@main:record/2026-11-11/113032.322562-1-hostB.md" {
 		t.Fatalf("旧布局应换前缀带出 record，实际 %q", got)
 	}
 }

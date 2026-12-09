@@ -27,19 +27,63 @@ func (ix *Index) PostingsOf(tok Token) []Posting {
 	}
 	v, ok := ix.postings.Load(tok)
 	if !ok {
-		return nil
+		// mem 层没有这个词：它可能只存在于基座里（历史全量）。
+		return ix.mergeBasePostings(tok, nil)
 	}
 	ps, _ := v.(*postingSlot)
 	if ps == nil {
-		return nil
+		return ix.mergeBasePostings(tok, nil)
 	}
 	pl := ps.list.Load()
 	if pl == nil || len(pl.entries) == 0 {
-		return nil
+		return ix.mergeBasePostings(tok, nil)
 	}
 	out := make([]Posting, len(pl.entries))
 	for i, e := range pl.entries {
 		out[i] = Posting{Addr: e.Addr, TF: e.TF}
+	}
+	// mem 层命中后仍要并上基座：这个词可能既有历史文档（在 base 上），
+	// 又有新写入的文档（在 mem 里）。只返回 mem 会静默漏掉历史。
+	return ix.mergeBasePostings(tok, out)
+}
+
+// mergeBasePostings 把基座里该词的倒排并进 mem 结果。
+//
+// mem 层里的地址优先（它可能是覆盖写：同一篇内容改了，新 tf 才对）。
+func (ix *Index) mergeBasePostings(tok Token, mem []Posting) []Posting {
+	d, done := ix.baseView()
+	defer done()
+	if d == nil {
+		return mem
+	}
+	basePosts, ok := d.postsOf(tok)
+	if !ok || len(basePosts) == 0 {
+		return mem
+	}
+	if len(mem) == 0 {
+		out := make([]Posting, 0, len(basePosts))
+		for _, e := range basePosts {
+			if _, dead := ix.tombstones.Load(e.Addr); dead {
+				continue
+			}
+			out = append(out, Posting{Addr: e.Addr, TF: e.TF})
+		}
+		return out
+	}
+	seen := make(map[string]bool, len(mem))
+	for _, p := range mem {
+		seen[p.Addr] = true
+	}
+	out := mem
+	for _, e := range basePosts {
+		if seen[e.Addr] {
+			continue
+		}
+		// 墓碑：这篇已从基座删除，不能因为 base 里还留着就复活。
+		if _, dead := ix.tombstones.Load(e.Addr); dead {
+			continue
+		}
+		out = append(out, Posting{Addr: e.Addr, TF: e.TF})
 	}
 	return out
 }
@@ -62,10 +106,30 @@ func (ix *Index) RangeDocs(fn func(addr string, tokens []Token) bool) {
 	if ix == nil {
 		return
 	}
+	seen := make(map[string]struct{}, 4096)
 	ix.docTokens.Range(func(k, v any) bool {
 		toks, _ := v.([]Token)
+		seen[k.(string)] = struct{}{}
 		return fn(k.(string), toks)
 	})
+	d, done := ix.baseView()
+	defer done()
+	if d == nil {
+		return
+	}
+	// 基座里的文档：跳过 mem 已经覆盖的（同名地址以 mem 为准，
+	// 因为它可能是内容改过的新版本）。
+	for _, a := range d.allAddrs() {
+		if _, dup := seen[a]; dup {
+			continue
+		}
+		if _, dead := ix.tombstones.Load(a); dead {
+			continue
+		}
+		if !fn(a, d.tokensOf(a)) {
+			return
+		}
+	}
 }
 
 // DocFreq 返回某个词出现在多少篇里。词不存在返回 0。
@@ -77,17 +141,70 @@ func (ix *Index) DocFreq(tok Token) int {
 	if ix == nil {
 		return 0
 	}
-	v, ok := ix.postings.Load(tok)
-	if !ok {
+	mem := 0
+	if v, ok := ix.postings.Load(tok); ok {
+		if ps, _ := v.(*postingSlot); ps != nil {
+			if pl := ps.list.Load(); pl != nil {
+				mem = len(pl.entries)
+			}
+		}
+	}
+	d, done := ix.baseView()
+	defer done()
+	if d == nil {
+		return mem
+	}
+	// 快速路径：mem 里没有这个词、也没立过墓碑时，df 就是文件里的计数。
+	//
+	// 这是 DocFreq 的绝大多数调用——IsRealWord / 碎片检测 / 共现图预热
+	// 都在对每个候选词问「这个词有多常见」。早期版本无条件走 postsOf
+	// 物化整张倒排（每条还复制一个约 79 字节的地址），df=18268 的词
+	// 一次分配 1.9 MB。实测（2026-12-09）一个单词查询因此要 37 秒：
+	//
+	//	DIAG-T search done in 36.96s (hits=12)   ← 全耗在这里
+	//	DIAG-T foldHits done in 86ms
+	//
+	// 磁盘上一次 df 只需要读一个 u32，见 diskIndex.postCount。
+	if mem == 0 && ix.tombDocs.Load() == 0 {
+		if n, ok := d.postCount(tok); ok {
+			return n
+		}
 		return 0
 	}
-	ps, _ := v.(*postingSlot)
-	if ps == nil {
-		return 0
+	basePosts, ok := d.postsOf(tok)
+	if !ok || len(basePosts) == 0 {
+		return mem
 	}
-	pl := ps.list.Load()
-	if pl == nil {
-		return 0
+	if mem == 0 {
+		n := 0
+		for _, e := range basePosts {
+			if _, dead := ix.tombstones.Load(e.Addr); dead {
+				continue
+			}
+			n++
+		}
+		return n
 	}
-	return len(pl.entries)
+	// 两边都有：要减去重复的地址（同一篇既在 base 又在 mem = 被覆盖写过）。
+	seen := make(map[string]struct{}, mem)
+	if v, ok := ix.postings.Load(tok); ok {
+		if ps, _ := v.(*postingSlot); ps != nil {
+			if pl := ps.list.Load(); pl != nil {
+				for _, e := range pl.entries {
+					seen[e.Addr] = struct{}{}
+				}
+			}
+		}
+	}
+	n := mem
+	for _, e := range basePosts {
+		if _, dup := seen[e.Addr]; dup {
+			continue
+		}
+		if _, dead := ix.tombstones.Load(e.Addr); dead {
+			continue
+		}
+		n++
+	}
+	return n
 }

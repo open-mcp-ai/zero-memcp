@@ -57,6 +57,23 @@ type SnapshotHeader struct {
 	Terms int
 	// TreeFile 是树快照的文件名（与倒排表分开存，因为它可以独立失效）。
 	TreeFile string
+	// DataFile 是倒排表文件名（与头部同目录）。
+	//
+	// # 为什么要有这个字段
+	//
+	// 早先倒排表固定叫 index-data.bin，每次保存都「写临时文件 + 改名
+	// 覆盖」。而完整形态是「mem + base 两层」，保存时那个文件正被
+	// **mmap 着**——Windows 拒绝改名覆盖一个有映射的文件：
+	//
+	//	rename ...index-data.bin.tmp ...index-data.bin: Access is denied.
+	//
+	// 于是改用「代」的写法：每次保存写一个新文件名，头部指向它。
+	// 旧文件在新文件挂上（maps 切换、旧映射解除）之后才删。
+	// 这同时消除了另一个隐患：改名覆盖的瞬间，正在服务的查询可能
+	// 读到半份新文件；换代写法里旧映射一直有效到切换那一刻。
+	//
+	// 空值表示老快照，回落到固定名 index-data.bin。
+	DataFile string
 	// IndexScope 是生成快照时 [index] include/exclude 的指纹。
 	//
 	// 为什么要它：改了索引范围却加载旧快照，等于把刚排除掉的那几万块
@@ -267,6 +284,30 @@ func (ix *Index) AllDocs() map[string]struct{} {
 		out[k.(string)] = struct{}{}
 		return true
 	})
+	// 基座里的文档也必须算进来。
+	//
+	// # 漏掉这一步的后果
+	//
+	// AllDocs 是「索引认为存在哪些文档」的唯一答案，而
+	// healIndexAgainstTrees 拿它跟树里的块集合比对，**差集直接 Remove**。
+	// 挂上基座之后历史全量都在 base 里、mem 层只有本次新写的几百篇，
+	// 于是漏掉 base 会让自愈逻辑把 14 万篇历史全部判成孤儿，
+	// 逐条 RemoveBatch 掉——索引当场变空，而 Git 里内容完好。
+	//
+	// 症状是「重启之后 recall 什么都搜不到」，而 read 读得到
+	// （它走 Git，不走索引）。这种「索引与数据不一致但不报错」
+	// 正是两层结构最容易出的错，必须在源头堵住。
+	d, done := ix.baseView()
+	defer done()
+	if d != nil {
+		for i := 0; i < d.docs(); i++ {
+			a := d.rd.addr(i)
+			if _, dead := ix.tombstones.Load(a); dead {
+				continue
+			}
+			out[a] = struct{}{}
+		}
+	}
 	return out
 }
 

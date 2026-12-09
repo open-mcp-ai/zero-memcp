@@ -5,6 +5,7 @@
 package index
 
 import (
+	"encoding/binary"
 	"math"
 	"sort"
 	"strings"
@@ -27,11 +28,20 @@ type postingEntry struct {
 }
 
 // postingList 是一个词的倒排列表（不可变，发布后不再修改）。
+//
+// # 为什么没有 byAddr 索引
+//
+// 早先这里有一个 map[string]int 供撤销时 O(1) 定位。实测（2026-12-08，
+// 140047 篇 / 413990 词 / 3548 万条倒排）它值 908 MB —— 平均每词
+// 86 条，一个 map 摊 2.3 KB，而它唯一服务的是「单条 add/remove」。
+//
+// 撤销的批量路径（removeMany/RemoveBatch）本来就不查它，一直是线性扫。
+// 单条路径改成线性扫的代价实测是 0.21 ms/次（495 token × 平均 df 86
+// × 5ns），而 put 本身要走网络、读盘、分词——这 0.21 ms 不在关键路径上。
+//
+// 换句话说：908 MB 换 0.21 ms。手机装不下前者，等得起后者。
 type postingList struct {
 	entries []postingEntry
-	// byAddr 是 entries 的地址索引，供撤销时 O(1) 定位。
-	// 只在留出余量后才建：短列表线性扫更快。
-	byAddr map[string]int
 }
 
 // postingSlot 是一个词的写入槽：一槽令牌串行化对该词的追加/撤销，
@@ -82,34 +92,23 @@ func (ps *postingSlot) add(addr string, tf int) {
 	release := ps.acquire()
 	defer release()
 	cur := ps.load()
-	if i, ok := cur.byAddr[addr]; ok {
-		next := make([]postingEntry, len(cur.entries))
-		copy(next, cur.entries)
-		next[i] = postingEntry{Addr: addr, TF: tf}
-		ps.list.Store(&postingList{entries: next, byAddr: cur.byAddr})
-		return
-	}
-	// 线性找一遍（短列表）；没找到再追加。
+	// 线性找一遍；已在表里就原地换 tf，否则追加。
+	//
+	// 早先这里先查 byAddr 再做线性扫（查不到才扫），等于两条路都要走。
+	// 现在只剩一条：平均 86 条，扫完约 0.4 µs。见 postingList 的说明。
 	for i := range cur.entries {
 		if cur.entries[i].Addr == addr {
 			next := make([]postingEntry, len(cur.entries))
 			copy(next, cur.entries)
 			next[i].TF = tf
-			ps.list.Store(&postingList{entries: next, byAddr: cur.byAddr})
+			ps.list.Store(&postingList{entries: next})
 			return
 		}
 	}
 	next := make([]postingEntry, len(cur.entries), len(cur.entries)+1)
 	copy(next, cur.entries)
 	next = append(next, postingEntry{Addr: addr, TF: tf})
-	var byAddr map[string]int
-	if len(next) >= 8 {
-		byAddr = make(map[string]int, len(next))
-		for i, e := range next {
-			byAddr[e.Addr] = i
-		}
-	}
-	ps.list.Store(&postingList{entries: next, byAddr: byAddr})
+	ps.list.Store(&postingList{entries: next})
 }
 
 // addMany 一次写入该词的多个 (addr, tf)，只做一次拷贝。
@@ -157,14 +156,7 @@ func (ps *postingSlot) addMany(pairs []postingEntry) {
 		merged = append(merged, e)
 	}
 
-	var byAddr map[string]int
-	if len(merged) >= 8 {
-		byAddr = make(map[string]int, len(merged))
-		for i, e := range merged {
-			byAddr[e.Addr] = i
-		}
-	}
-	ps.list.Store(&postingList{entries: merged, byAddr: byAddr})
+	ps.list.Store(&postingList{entries: merged})
 }
 
 // remove 从该词的倒排里删掉一条。返回该词是否已空。
@@ -173,16 +165,10 @@ func (ps *postingSlot) remove(addr string) bool {
 	defer release()
 	cur := ps.load()
 	pos := -1
-	if cur.byAddr != nil {
-		if i, ok := cur.byAddr[addr]; ok {
+	for i := range cur.entries {
+		if cur.entries[i].Addr == addr {
 			pos = i
-		}
-	} else {
-		for i := range cur.entries {
-			if cur.entries[i].Addr == addr {
-				pos = i
-				break
-			}
+			break
 		}
 	}
 	if pos < 0 {
@@ -191,14 +177,7 @@ func (ps *postingSlot) remove(addr string) bool {
 	next := make([]postingEntry, 0, len(cur.entries)-1)
 	next = append(next, cur.entries[:pos]...)
 	next = append(next, cur.entries[pos+1:]...)
-	var byAddr map[string]int
-	if len(next) >= 8 {
-		byAddr = make(map[string]int, len(next))
-		for i, e := range next {
-			byAddr[e.Addr] = i
-		}
-	}
-	ps.list.Store(&postingList{entries: next, byAddr: byAddr})
+	ps.list.Store(&postingList{entries: next})
 	return len(next) == 0
 }
 
@@ -226,14 +205,7 @@ func (ps *postingSlot) removeMany(gone map[string]bool) bool {
 		// 一个都没命中：不写回，也不复制。
 		return len(cur.entries) == 0
 	}
-	var byAddr map[string]int
-	if len(next) >= 8 {
-		byAddr = make(map[string]int, len(next))
-		for i, e := range next {
-			byAddr[e.Addr] = i
-		}
-	}
-	ps.list.Store(&postingList{entries: next, byAddr: byAddr})
+	ps.list.Store(&postingList{entries: next})
 	return len(next) == 0
 }
 
@@ -262,6 +234,78 @@ type Index struct {
 	// 缓存 sumDocLen 是为了让 Search 不必遍历全部文档算平均长度。
 	totalDocs atomic.Int64
 	sumDocLen atomic.Int64
+
+	// base 是只读的磁盘基座（见 diskindex.go），可为 nil。
+	//
+	// # 为什么是「基座」而不是「另一份索引」
+	//
+	// 140047 篇的倒排表解码进内存是 2058 MB，而它全是只读数据。
+	// 把它留在 mmap 里按偏移读，常驻成本从「2058 MB」降到
+	// 「真正被查到的那些页」——没被搜过的词根本不进内存。
+	//
+	// 新写入的东西塞不进只读映射，所以完整形态是两层：
+	// 读时先查 mem 层（新写入 + 覆盖），未命中再查 base（历史全量）。
+	// 写入永不碰 base；当 mem 层积累到一定量时整体重写快照
+	// （见 Compact），这是 LSM 的思路但只有两层、不需要合并树。
+	base atomic.Pointer[diskIndex]
+
+	// baseDocs/baseTerms 是 base 的规模，用于 Docs()/Terms() 在
+	// 有基座时把两层的数量相加（而不是只报 mem 层）。
+	baseDocs  atomic.Int64
+	baseTerms atomic.Int64
+
+	// tombstones 记录「已经从基座里删掉」的地址。
+	//
+	// # 为什么必须有
+	//
+	// 基座是 mmap 的只读映射，删不了。而删除在记忆库里是日常操作
+	// （换掉一整条分支要撤两万篇）。没有墓碑的话：
+	//
+	//	Remove(addr) → mem 层的倒排条目删掉了
+	//	              → base 层的那条还在
+	//	              → 下次 PostingsOf 合并两层，它**又回来了**
+	//
+	// 症状是「文件删了但还能 recall 到」——而 Git 里确实没有了，
+	// 调用方读它报 not found。搜得到读不到，比搜不到更贵。
+	//
+	// # 为什么不直接重写快照
+	//
+	// 重写要 40 分钟级（140047 篇全量），而删除是秒级操作。
+	// 墓碑让删除保持 O(1)，代价是查询时多一次 map 查找。
+	// 墓碑攒到一定量才触发 Compaction 重写快照。
+	// 值是该地址在基座里的词数（docLen）：移除时要能从
+	// 「基座总词数」里扣掉它，否则 avgLen 会一直按未删的算。
+	tombstones sync.Map // addr -> int64
+
+	// tombDocs/tombLen 是墓碑的汇总，供 Docs()/Search 的 N 与 avgLen 使用。
+	// 用原子量而不是每次遍历 tombstones：后者在检索热路径上。
+	tombDocs atomic.Int64
+	tombLen  atomic.Int64
+}
+
+// tomb 给基座里的一篇文档立墓碑（幂等）。
+//
+// # 为什么值里要存长度
+//
+// Docs() = baseDocs + memDocs - tombDocs，avgLen 的分子同理要减
+// tombLen。不记长度就只能遍历 tombstones 求和，而 Docs()/Search
+// 都在热路径上。
+func (ix *Index) tomb(addr string) {
+	d, done := ix.baseView()
+	defer done()
+	if d == nil {
+		return
+	}
+	_, inBase := d.docIdx(addr)
+	if !inBase {
+		return
+	}
+	dl := int64(d.docLenOf(addr))
+	if _, loaded := ix.tombstones.LoadOrStore(addr, dl); loaded {
+		return // 已经立过，不能重复计数
+	}
+	ix.tombDocs.Add(1)
+	ix.tombLen.Add(dl)
 }
 
 // New 创建一个空索引。
@@ -273,6 +317,17 @@ func (ix *Index) docLenOf(addr string) int {
 		n, _ := v.(int)
 		return n
 	}
+	// mem 层没有：这篇可能只存在于只读基座里。
+	d, done := ix.baseView()
+	defer done()
+	if d != nil {
+		// 墓碑优先：这篇已从基座删除。不查这一步的话，删除之后
+		// 它仍会以「有词、有时间」的样子被读到（见 tombstones 的说明）。
+		if _, dead := ix.tombstones.Load(addr); dead {
+			return 0
+		}
+		return d.docLenOf(addr)
+	}
 	return 0
 }
 
@@ -280,6 +335,16 @@ func (ix *Index) docTimeOf(addr string) int64 {
 	if v, ok := ix.docTime.Load(addr); ok {
 		t, _ := v.(int64)
 		return t
+	}
+	d, done := ix.baseView()
+	defer done()
+	if d != nil {
+		// 墓碑优先：这篇已从基座删除。不查这一步的话，删除之后
+		// 它仍会以「有词、有时间」的样子被读到（见 tombstones 的说明）。
+		if _, dead := ix.tombstones.Load(addr); dead {
+			return 0
+		}
+		return d.docTimeOf(addr)
 	}
 	return 0
 }
@@ -289,7 +354,78 @@ func (ix *Index) docTokensOf(addr string) []Token {
 		t, _ := v.([]Token)
 		return t
 	}
+	d, done := ix.baseView()
+	defer done()
+	if d != nil {
+		// 墓碑优先：这篇已从基座删除。不查这一步的话，删除之后
+		// 它仍会以「有词、有时间」的样子被读到（见 tombstones 的说明）。
+		if _, dead := ix.tombstones.Load(addr); dead {
+			return nil
+		}
+		return d.tokensOf(addr)
+	}
 	return nil
+}
+
+// postingsOfMerged 返回一个词的**合并倒排**：mem 层（新写入/覆盖）+ base 层（历史）。
+//
+// # 为什么不直接给 postingSlot
+//
+// 读侧要的是「这个词出现在哪些文档里」，而答案分布在两个地方：
+// mem 层的 postingSlot（本次运行写进去的）和只读基座里的 mmap 段
+// （快照那一刻的全量）。基座是只读映射，不可能、也不该把它读进
+// 一个 postingSlot 里——那正是要消除的 859 MB。
+//
+// 所以合并发生在**读的时候**，而且是按需的：只有调用方真正查的
+// 那个词才付合并的代价，没被查过的词一个字节都不搬。
+//
+// # 语义
+//
+// mem 层的条目优先：同一地址在两层都出现时，以 mem 为准（它可能是
+// 改过内容的新版本，base 里那份是旧的）。墓碑地址一律不返回。
+//
+// 返回的切片是新建的（调用方可能持有它），但只在两层都非空时才分配。
+func (ix *Index) postingsOfMerged(tok Token) []postingEntry {
+	var memEntries []postingEntry
+	if v, ok := ix.postings.Load(tok); ok {
+		if ps, _ := v.(*postingSlot); ps != nil {
+			memEntries = ps.load().entries
+		}
+	}
+	d, done := ix.baseView()
+	defer done()
+	if d == nil {
+		return memEntries
+	}
+	basePosts, ok := d.postsOf(tok)
+	if !ok || len(basePosts) == 0 {
+		return memEntries
+	}
+	out := make([]postingEntry, 0, len(memEntries)+len(basePosts))
+	out = append(out, memEntries...)
+	if len(memEntries) == 0 {
+		for _, e := range basePosts {
+			if _, dead := ix.tombstones.Load(e.Addr); dead {
+				continue
+			}
+			out = append(out, e)
+		}
+		return out
+	}
+	seen := make(map[string]struct{}, len(memEntries))
+	for _, e := range memEntries {
+		seen[e.Addr] = struct{}{}
+	}
+	for _, e := range basePosts {
+		if _, dup := seen[e.Addr]; dup {
+			continue
+		}
+		if _, dead := ix.tombstones.Load(e.Addr); dead {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 // slot 取（或建）一个词的写槽。
@@ -366,6 +502,73 @@ func (ix *Index) View() *RawView {
 		v.Postings[k.(Token)] = m
 		return true
 	})
+
+	// 把只读基座的内容并进来。
+	//
+	// # 为什么这一步不能省
+	//
+	// View 是写快照的数据源。挂上基座之后，历史全量都在 base 里、
+	// mem 层只有新写入的几百篇。如果 View 只返回 mem 层，下一次写出的
+	// 快照就只有那几百篇——**整个历史在这一步被静默丢掉**。
+	//
+	// 它不会报错，也不会少文件：快照照样写成功，文档数从 140047
+	// 变成几百。下次启动用它，记忆看起来「消失」了，而 Git 里
+	// 内容一个字节都没少。这种一致性缺口必须在源头堵住。
+	//
+	// base 里的文档数远大于 mem（140047 vs 几百），所以这里必须
+	// 走 base 自己的顺序遍历，不能只补「mem 里没有的」——那样仍然
+	// 会漏掉 base 独有的全部历史。
+	d, done := ix.baseView()
+	defer done()
+	if d != nil {
+		// 先记下 mem 已经覆盖的地址：同一地址以 mem 为准（它可能是
+		// 内容改过的新版本，base 里那份是旧的）。
+		seen := make(map[string]struct{}, len(v.DocLen))
+		for a := range v.DocLen {
+			seen[a] = struct{}{}
+		}
+		for i := 0; i < d.docs(); i++ {
+			a := d.rd.addr(i)
+			if _, dup := seen[a]; dup {
+				continue
+			}
+			if _, dead := ix.tombstones.Load(a); dead {
+				continue
+			}
+			dl, ds, dt := d.rd.docLayout(i)
+			v.DocLen[a] = dl
+			v.DocSize[a] = ds
+			v.DocTime[a] = dt
+			v.DocTokens[a] = d.tokensOf(a)
+		}
+		// 倒排：base 里每个词的条目都要进 v.Postings，与 mem 的合并。
+		for ti := 0; ti < d.terms(); ti++ {
+			tok := Token(d.rd.term(ti))
+			raw := d.rd.postings(ti)
+			if len(raw) == 0 {
+				continue
+			}
+			m, had := v.Postings[tok]
+			if !had {
+				m = make(map[string]int, len(raw)/8)
+			}
+			for k := 0; k+8 <= len(raw); k += 8 {
+				ai := int(binary.LittleEndian.Uint32(raw[k:]))
+				tf := int(binary.LittleEndian.Uint32(raw[k+4:]))
+				addr := d.rd.addr(ai)
+				if _, dup := seen[addr]; dup {
+					continue // mem 层已覆盖这篇，以 mem 的 tf 为准
+				}
+				if _, dead := ix.tombstones.Load(addr); dead {
+					continue // 已删除，写进快照就是让它复活
+				}
+				m[addr] = tf
+			}
+			if len(m) > 0 {
+				v.Postings[tok] = m
+			}
+		}
+	}
 	return v
 }
 
@@ -407,43 +610,80 @@ func (ix *Index) AddWithTime(addr string, text string, modTime int64) {
 //
 // 返回是否真的删掉了（不存在时返回 false，不报错——调用方通常在
 // 「把旧树换掉」的循环里调它，重复删除是正常的）。
+//
+// # 两层归属：这是挂基座之后最容易算错的一处
+//
+// 一篇文档可能在 mem 层、在 base 层、或两层都在（改写过的）。三层
+// 情况要扣的计数完全不同：
+//
+//	只在 mem   → 撤 mem 的倒排、扣 mem 的计数；不动 base
+//	只在 base  → 立墓碑（藏起 base 那份）；**不动 mem 的计数**
+//	两层都在   → 两边都做：立墓碑 + 撤 mem
+//
+// 早先这里无条件扣 totalDocs，对「只在 base」的文档就多扣了 1，
+// 于是删掉一篇历史文档后文档数从 140047 变成 140045——
+// 而实际只少了一篇。（测试 TestOverwriteInMemWinsOverBase 钉住这条。）
 func (ix *Index) Remove(addr string) bool {
-	tokens := ix.docTokensOf(addr)
-	if tokens == nil {
-		// 没有 token 记录但可能有长度/时间记录（空正文的块）
-		if _, had := ix.docTime.Load(addr); had {
-			ix.docTime.Delete(addr)
-			ix.docLen.Delete(addr)
-			ix.docSize.Delete(addr)
-			return true
-		}
+	// mem 层是否有这篇：docTime 对每篇都写（含空正文），是可靠标记。
+	_, memHas := ix.docTime.Load(addr)
+	var memToks []Token
+	if v, ok := ix.docTokens.Load(addr); ok {
+		memToks, _ = v.([]Token)
+	}
+	// memCounted 区分「正常文档」与「空正文文档」。
+	//
+	// AddWithTime 对空正文只写 docTime 就返回，**不加** totalDocs /
+	// sumDocLen。所以删除时也不能扣——否则空文档会把文档数拖到负数，
+	// 而它从来没被计入过。（测试 TestRemoveBatchEquivalence 用一篇
+	// Text:"" 的边界文档钉住这条，它就是为这个场景留的。）
+	_, memCounted := ix.docLen.Load(addr)
+	_, baseHas := ix.baseDocsHas(addr)
+	if !memHas && !baseHas {
 		return false
 	}
-	// 词频去重后逐个撤：同一个词撤一次即可（posting 里一条记录带 tf）。
-	seen := make(map[Token]struct{}, len(tokens))
-	for _, tok := range tokens {
-		if _, dup := seen[tok]; dup {
-			continue
-		}
-		seen[tok] = struct{}{}
-		if empty := ix.slot(tok).remove(addr); empty {
-			// 词表里清掉空槽，避免 postings 无限膨胀。
-			if v, ok := ix.postings.Load(tok); ok {
-				ps, _ := v.(*postingSlot)
-				if ps != nil && len(ps.load().entries) == 0 {
-					ix.postings.CompareAndDelete(tok, ps)
+
+	// ① 基座里那份：立墓碑藏起来（幂等）。基座是只读映射，删不掉，
+	//    不留墓碑的话下次合并查询它会「复活」，症状是「删了还能搜到」。
+	if baseHas {
+		ix.tomb(addr)
+	}
+
+	// ② mem 层那份：撤倒排 + 扣计数。只在 mem 真的有时才动。
+	if memHas {
+		if memToks != nil {
+			// 词频去重后逐个撤：同一个词撤一次即可（posting 带 tf）。
+			seen := make(map[Token]struct{}, len(memToks))
+			for _, tok := range memToks {
+				if _, dup := seen[tok]; dup {
+					continue
+				}
+				seen[tok] = struct{}{}
+				if empty := ix.slot(tok).remove(addr); empty {
+					// 词表里清掉空槽，避免 postings 无限膨胀。
+					if v, ok := ix.postings.Load(tok); ok {
+						ps, _ := v.(*postingSlot)
+						if ps != nil && len(ps.load().entries) == 0 {
+							ix.postings.CompareAndDelete(tok, ps)
+						}
+					}
 				}
 			}
 		}
+		// 扣的是 **mem 层的** docLen，不是 docLenOf 的合并结果——
+		// 后者可能回落到 base，扣错量级。
+		if memCounted {
+			if v, ok := ix.docLen.Load(addr); ok {
+				if n, _ := v.(int); n > 0 {
+					ix.sumDocLen.Add(-int64(n))
+				}
+			}
+			ix.totalDocs.Add(-1)
+		}
+		ix.docTokens.Delete(addr)
+		ix.docLen.Delete(addr)
+		ix.docSize.Delete(addr)
+		ix.docTime.Delete(addr)
 	}
-	if n := ix.docLenOf(addr); n > 0 {
-		ix.sumDocLen.Add(-int64(n))
-	}
-	ix.docTokens.Delete(addr)
-	ix.docLen.Delete(addr)
-	ix.docSize.Delete(addr)
-	ix.docTime.Delete(addr)
-	ix.totalDocs.Add(-1)
 	return true
 }
 
@@ -462,39 +702,56 @@ func (ix *Index) RemoveBatch(addrs []string) {
 		return
 	}
 
-	// ① 先把每个 addr 的 token 记下来，按词倒排：token -> 待撤的 addr 集。
+	// ① 逐条分类：mem 层的撤倒排、base 层的立墓碑。
+	//
+	// 早先这里对每个 addr 无条件扣 mem 的计数，而挂上基座之后
+	// 「换掉一整条分支」撤掉的两万篇里绝大多数只在 base 里。
+	// 无条件扣的后果是文档数变成负数级别地错，而搜出来的东西
+	// 看起来还正常——只有 status 上的数字对不上。
 	byToken := make(map[Token]map[string]bool, 4096)
 	docs := 0
 	var sumLen int64
 	for _, addr := range addrs {
+		_, memHas := ix.docTime.Load(addr)
+		_, baseHas := ix.baseDocsHas(addr)
+		if baseHas {
+			ix.tomb(addr)
+		}
+		if !memHas {
+			continue // 只在 base 里：墓碑立完就没有别的要做
+		}
+		// 空正文文档只记了 docTime、不计入 totalDocs/sumDocLen，
+		// 所以撤它的时候也不能扣（与 Remove 同一套语义）。
+		_, memCounted := ix.docLen.Load(addr)
 		tokens := ix.docTokensOf(addr)
-		if tokens == nil {
-			// 没有 token 记录但可能有长度/时间记录（空正文的块）
-			ix.docTime.Delete(addr)
-			ix.docLen.Delete(addr)
-			ix.docSize.Delete(addr)
-			continue
-		}
-		// 同一个词在同一篇里出现多次，撤一次就够（posting 里带 tf）。
-		seen := make(map[Token]struct{}, len(tokens))
-		for _, tok := range tokens {
-			if _, dup := seen[tok]; dup {
-				continue
+		if tokens != nil {
+			// 同一个词在同一篇里出现多次，撤一次就够（posting 里带 tf）。
+			seen := make(map[Token]struct{}, len(tokens))
+			for _, tok := range tokens {
+				if _, dup := seen[tok]; dup {
+					continue
+				}
+				seen[tok] = struct{}{}
+				set := byToken[tok]
+				if set == nil {
+					set = make(map[string]bool, 1)
+					byToken[tok] = set
+				}
+				set[addr] = true
 			}
-			seen[tok] = struct{}{}
-			set := byToken[tok]
-			if set == nil {
-				set = make(map[string]bool, 1)
-				byToken[tok] = set
-			}
-			set[addr] = true
 		}
-		sumLen += int64(ix.docLenOf(addr))
+		if memCounted {
+			if v, ok := ix.docLen.Load(addr); ok {
+				if n, _ := v.(int); n > 0 {
+					sumLen += int64(n)
+				}
+			}
+			docs++
+		}
 		ix.docTokens.Delete(addr)
 		ix.docLen.Delete(addr)
 		ix.docSize.Delete(addr)
 		ix.docTime.Delete(addr)
-		docs++
 	}
 	if docs > 0 {
 		ix.totalDocs.Add(-int64(docs))
@@ -625,7 +882,25 @@ func (ix *Index) SearchCovered(query string, limit int, idfFloor, minCoverage fl
 // real 认作真词的查询词上。real 为 nil 时行为完全等同于 SearchCovered。
 func (ix *Index) SearchCoveredReal(query string, limit int, idfFloor, minCoverage float64, wf WeightFunc, filter FilterFunc, real RealWordFunc) []Hit {
 	qtokens := Tokenize(query)
+	// total 必须是「两层的总文档数」。
+	//
+	// 只用 mem 层的 totalDocs 会让 IDF 全错：挂基座后 mem 层只有几百篇
+	// （本次新写的），而 base 里有 14 万篇。IDF 公式里的 N 若用几百，
+	// 每个词的「稀有度」都会被算成一个荒谬的小值，排序整个失真——
+	// 而且不报错，只是「搜出来的东西越来越不对」。
 	total := ix.totalDocs.Load()
+	baseLen := int64(0)
+	d, done := ix.baseView()
+	defer done()
+	if d != nil {
+		// N 要减墓碑：从基座删掉的文档不能还占着文档总数，
+		// 否则 IDF 里的 N 比真实语料大，每个词都显得比实际更稀有。
+		total += ix.baseDocs.Load() - ix.tombDocs.Load()
+		// 基座的总词数从文档标量表直接累加（140047 次 mmap 内读，约 3 ms）。
+		// 不算它的话 avgLen 只有真实值的零头，BM25 的长度归一化整个偏掉。
+		// 墓碑那份也要扣掉。
+		baseLen = d.sumDocLen() - ix.tombLen.Load()
+	}
 	if len(qtokens) == 0 || total == 0 {
 		return nil
 	}
@@ -652,11 +927,19 @@ func (ix *Index) SearchCoveredReal(query string, limit int, idfFloor, minCoverag
 	// 那曾经是每次检索都要扫两万次 map 的开销。
 	avgLen := 1.0
 	if total > 0 {
-		avgLen = float64(ix.sumDocLen.Load()) / float64(total)
+		avgLen = float64(ix.sumDocLen.Load()+baseLen) / float64(total)
 	}
 	if avgLen == 0 {
 		avgLen = 1
 	}
+
+	// 整个搜索期间借用基座一次，循环里不再逐条进出。
+	//
+	// 借用的语义见 diskindex.go 的 baseView：它保证映射在借用期内
+	// 不被 unmap。这里把粒度从「每条倒排一项」放大到「整次查询」，
+	// 是安全的——换基座会等它归还（最多等 30 秒）。
+	baseHot := newHotView(ix)
+	defer baseHot.release()
 
 	scores := make(map[string]float64)
 	matched := make(map[string][]Token)
@@ -667,15 +950,16 @@ func (ix *Index) SearchCoveredReal(query string, limit int, idfFloor, minCoverag
 	keyDF := 0
 
 	for _, tok := range uniq {
-		v, ok := ix.postings.Load(tok)
-		if !ok {
-			continue
-		}
-		ps, _ := v.(*postingSlot)
-		if ps == nil {
-			continue
-		}
-		entries := ps.load().entries
+		// 走两层合并视图，不是只读 mem 层。
+		//
+		// # 这里换成 postingsOfMerged 的原因
+		//
+		// 挂上基座之后，14 万篇历史文档的倒排全在 base 里，mem 层只有
+		// 本次运行新写的几百篇。直接读 ix.postings 会让检索**只看到
+		// 新写入的内容**——历史记忆一篇都搜不到，而 read 读得到
+		// （它走 Git）。这种「一半内容可读不可搜」是最贵的故障，
+		// 因为调用方会以为自己记错了。
+		entries := ix.postingsOfMerged(tok)
 		if len(entries) == 0 {
 			continue
 		}
@@ -694,7 +978,13 @@ func (ix *Index) SearchCoveredReal(query string, limit int, idfFloor, minCoverag
 
 		for _, e := range entries {
 			// 这里**不**调 filter。原因见函数末尾的"权限过滤放在最后"。
-			dl := float64(ix.docLenOf(e.Addr))
+			//
+			// 走 baseHot 而不是 docLenOf：后者每次都要 baseView()
+			// （一对原子加减）+ 一次墓碑查。对一个 df=18268 的词，
+			// 那就是 18268 次进出借用；实测整个查询 16.7 秒里有
+			// 绝大部分耗在这条路径上（2026-12-09，修完 DocFreq 之后）。
+			// 这里把借用提到循环外，一次借完整轮。
+			dl := float64(baseHot.docLen(e.Addr))
 			if dl == 0 {
 				dl = 1
 			}
@@ -710,7 +1000,7 @@ func (ix *Index) SearchCoveredReal(query string, limit int, idfFloor, minCoverag
 	maxTime := int64(0)
 	docTimes := make(map[string]int64, len(scores))
 	for addr := range scores {
-		t := ix.docTimeOf(addr)
+		t := baseHot.docTime(addr)
 		docTimes[addr] = t
 		if t > maxTime {
 			maxTime = t
@@ -718,13 +1008,34 @@ func (ix *Index) SearchCoveredReal(query string, limit int, idfFloor, minCoverag
 	}
 
 	hits := make([]Hit, 0, len(scores))
+	// real 是纯函数（同一个词永远同一答案），但下面要对**每个候选文档
+	// 的每个匹配词**问一次。实测（2026-12-09）：一个 df=18268 的词，
+	// 每次 IsRealWord 约 500 微秒（它要 DocFreq + PostingsOf + 抽样
+	// 读文档词序列），18268 × 若干词 = 上万次调用，一次查询直接
+	// 1.15 秒打底、服务端实测到十几秒甚至几分钟。
+	//
+	// 所以在这里 memo 一层。缓存范围是**单次查询**，随函数返回就消失，
+	// 与「索引常驻内存缓存」是两件事——用户否决的是后者。
+	realMemo := make(map[Token]bool, len(uniq))
+	isReal := func(t Token) bool {
+		if v, ok := realMemo[t]; ok {
+			return v
+		}
+		v := real(t)
+		realMemo[t] = v
+		return v
+	}
+	if real == nil {
+		isReal = nil
+	}
+
 	// 分母只数真词（见 RealWordFunc）。全被过滤掉时退回全部唯一词——
 	// 分母为 0 会让每个候选的覆盖率都变成 NaN/0，反而把全部命中标成 weak。
 	totalQueryTerms := float64(len(uniq))
-	if real != nil {
+	if isReal != nil {
 		n := 0
 		for _, t := range uniq {
-			if real(t) {
+			if isReal(t) {
 				n++
 			}
 		}
@@ -769,7 +1080,7 @@ func (ix *Index) SearchCoveredReal(query string, limit int, idfFloor, minCoverag
 			for _, t := range mTokens {
 				// 分子必须和分母口径一致，否则覆盖率会大于 1，
 				// 折减系数变成负数、分数被反号。
-				if real != nil && !real(t) {
+				if isReal != nil && !isReal(t) {
 					continue
 				}
 				seenM[t] = true
@@ -866,7 +1177,106 @@ func (ix *Index) SearchCoveredReal(query string, limit int, idfFloor, minCoverag
 }
 
 // Docs 返回索引里的块数。
-func (ix *Index) Docs() int { return int(ix.totalDocs.Load()) }
+func (ix *Index) Docs() int {
+	// base（历史全量）+ mem（本次新写入）- 墓碑（从 base 删掉的）。
+	//
+	// 三项缺一不可：
+	//   不加 base     → 挂上基座后文档数从 140047 掉到几百
+	//   不减墓碑      → 删掉的文档仍然计数（而它已经搜不到了，
+	//                   于是「文档数」与「可搜索集合」静默不一致）
+	//   直接加 base   → 改写过的文档被算两次
+	//
+	// 改写为什么不会重复计数：AddWithTime 先调 Remove，后者对基座里
+	// 存在的地址立墓碑（base 侧 -1），再往 mem 层写入（mem 侧 +1）。
+	n := int(ix.totalDocs.Load())
+	if ix.base.Load() != nil {
+		n += int(ix.baseDocs.Load()) - int(ix.tombDocs.Load())
+	}
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+// TombDiag 报出墓碑计数与三层账（诊断用）。
+func (ix *Index) TombDiag() (tombDocs, totalDocs, baseDocs, docs int) {
+	if ix == nil {
+		return 0, 0, 0, 0
+	}
+	return int(ix.tombDocs.Load()), int(ix.totalDocs.Load()), int(ix.baseDocs.Load()), ix.Docs()
+}
+
+// MemDocs 返回 mem 层（本次运行新写入/改写的文档）的篇数。
+//
+// 为什么要有这个便宜的接口：MemReport 为了报准字节数会遍历
+// docTokens（实测 3700 万个 token）和整张倒排表，调用一次几十毫秒
+// 到几百毫秒。而「mem 层是不是该合并了」这个问题只关心篇数——
+// totalDocs 本来就是这个计数，读一个原子量即可。
+//
+// 用途见 internal/server/maintain.go：mem 层堆到阈值就立刻合并，
+// 不等那个十分钟的周期。
+func (ix *Index) MemDocs() int {
+	if ix == nil {
+		return 0
+	}
+	return int(ix.totalDocs.Load())
+}
+
+// MemReport 把索引的真实字节占用拆开报出来。
+//
+// 为什么逐项遍历而不是估算：估算要把「sync.Map 条目开销」「切片扩容
+// 余量」「string header」都猜一遍，而 2026-12-08 那次就是这样估出
+// 3.4 GB、实测 14.18 GB——差四倍，猜错了也看不出错在哪。
+// 这里直接数条目数与元素数，乘上各自的确切宽度，不乘模糊系数。
+//
+// 代价是 O(词数 + 文档数)，只在 status 里调用，不在热路径上。
+type MemReport struct {
+	Docs      int   `json:"docs"`
+	Terms     int   `json:"terms"`
+	DocTokens int64 `json:"doc_tokens"` // token 槽位总数
+	TokenCap  int64 `json:"token_cap"`  // 切片容量总和（决定真实分配）
+	Postings  int64 `json:"postings"`   // 倒排条目总数
+	Bytes     int64 `json:"bytes"`      // 合计估算
+}
+
+func (ix *Index) MemReport() MemReport {
+	var r MemReport
+	if ix == nil {
+		return r
+	}
+	r.Docs = int(ix.totalDocs.Load())
+
+	// 64 位下：string header 16B，interface 16B，sync.Map 每个条目
+	// 摊到 entry(16) + 桶位。取 48B 当「一条 key→value」的总开销。
+	const mapEntry = 48
+	const sliceHeader = 24
+
+	ix.docTokens.Range(func(_, v any) bool {
+		toks, _ := v.([]Token)
+		r.DocTokens += int64(len(toks))
+		r.TokenCap += int64(cap(toks))
+		return true
+	})
+	// 切片本体：容量 × 16B（string header） + 每篇 24B 切片头
+	r.Bytes += r.TokenCap*16 + int64(r.Docs)*sliceHeader
+
+	ix.postings.Range(func(k, v any) bool {
+		r.Terms++
+		ps, _ := v.(*postingSlot)
+		if ps == nil {
+			return true
+		}
+		list := ps.load()
+		r.Postings += int64(len(list.entries))
+		return true
+	})
+	// 倒排：每条 24B（Addr string 16 + TF int 8），词表本身与 sync.Map 开销
+	r.Bytes += r.Postings*24 + int64(r.Terms)*mapEntry
+
+	// docLen / docSize / docTime：三张每文档一条的 sync.Map
+	r.Bytes += int64(r.Docs) * mapEntry * 3
+	return r
+}
 
 // Terms 返回索引里的词数。
 func (ix *Index) Terms() int {
@@ -875,6 +1285,21 @@ func (ix *Index) Terms() int {
 		n++
 		return true
 	})
+	d, done := ix.baseView()
+	defer done()
+	if d != nil {
+		// mem 与 base 的词会重叠：词表是「出现过」的集合，不是相加。
+		// 这里用 mem 里已有的词去重，代价是 O(mem 词数)——而 mem 层
+		// 只装新写入的部分，正常情况下是几十到几百个词。
+		dup := 0
+		ix.postings.Range(func(k, _ any) bool {
+			if _, ok := d.rd.termIndex(string(k.(Token))); ok {
+				dup++
+			}
+			return true
+		})
+		n += d.terms() - dup
+	}
 	return n
 }
 
@@ -1052,4 +1477,21 @@ func (ix *Index) AddBatch(docs []BatchDoc, workers int) {
 	for tok, pairs := range byToken {
 		ix.slot(tok).addMany(pairs)
 	}
+}
+
+// baseDocsHas 报告基座里是否有这篇文档。
+//
+// 单独抽出来是因为它出现的次数不少，而每个调用点都要写一遍
+// nil 判断 + 两次接口跳转，容易漏判 nil。
+func (ix *Index) baseDocsHas(addr string) (int64, bool) {
+	d, done := ix.baseView()
+	defer done()
+	if d == nil {
+		return 0, false
+	}
+	_, ok := d.docIdx(addr)
+	if !ok {
+		return 0, false
+	}
+	return int64(d.docLenOf(addr)), true
 }

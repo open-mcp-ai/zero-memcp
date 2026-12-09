@@ -66,6 +66,11 @@ type Hit struct {
 type vecBlock struct {
 	ids  []string
 	vecs []float32 // 长 n*dim
+	// ro 表示 vecs 指向 mmap 的只读基座，不可就地写。
+	//
+	// 写这类的块之前必须先复制（见 Add / Delete）：直接 copy 进去
+	// 会写只读页，Windows 上是访问违例、进程当场死。
+	ro bool
 	// n 用原子发布。
 	//
 	// 它是「这一块里已经写了几个槽位」的边界，而 Search / entriesForShard
@@ -110,8 +115,22 @@ type Index struct {
 	// 只把槽位打成墓碑：ids[si] = ""、向量清零。count 与 live 的差额
 	// 就是墓碑数。
 	live atomic.Int64
-	// idMap 是 id -> 全局下标。每 key 独立，用 sync.Map。
-	idMap sync.Map
+	// idMap 是 id -> 全局下标。
+	//
+	// # 为什么拆成 static + 增量两份
+	//
+	// 14 万条 id 走 sync.Map 实测占堆 40 MB（internal/sync 的
+	// newEntryNode / newIndirectNode 合计 40.5 MB，pprof 2026-12-09）。
+	// 而其中**绝大多数是启动时一次性装载、之后只读的**——它们没有
+	// 并发写的必要，却付了 sync.Map 每节点一个接口值 + 指针的开销。
+	//
+	// 拆开之后：
+	//   static：装载进来的只读快照，普通 map，写入前一次性建好；
+	//   idMap：运行期新增/更新的，仍然要 sync.Map（写侧并发）。
+	//
+	// 读侧先问 static（绝大多数命中），miss 再问 idMap。
+	static atomic.Pointer[map[string]int]
+	idMap  sync.Map
 
 	// 分片成员表与待写集合都按 key 独立，用 sync.Map——这是项目门禁
 	// 允许的形状（internal/guard：Mutex 一律禁用，因为它一旦与
@@ -138,6 +157,15 @@ type Index struct {
 	dirtyN      atomic.Int64
 	// fullWrite 表示下一次 Save 要写全部分片：首次落盘或旧格式迁移时成立。
 	fullWrite atomic.Bool
+
+	// base 是 mmap 出来的只读向量基座（见 mmapfile.go）。
+	//
+	// 有它时，blocks 里只放**启动后新增**的向量，历史全量在映射区。
+	// 检索先扫基座再扫 blocks——堆常驻从 573 MB 降到约 12 MB 的
+	// id 表，向量本身留在磁盘页缓存里。
+	//
+	// 指针而非值：发布用 atomic.Pointer，读侧零竞争。
+	base atomic.Pointer[vecBase]
 }
 
 func New(dim int) *Index {
@@ -361,7 +389,7 @@ func (ix *Index) Add(id string, vec []float32) error {
 	}
 
 	// 已存在 → 更新。复制那一块、改副本、换进块列表。
-	if v, ok := ix.idMap.Load(id); ok {
+	if v, ok := ix.lookup(id); ok {
 		idx, _ := v.(int)
 		bi, si := locate(idx)
 		blocks := ix.loadBlocks()
@@ -370,6 +398,8 @@ func (ix *Index) Add(id string, vec []float32) error {
 			clone := &vecBlock{
 				ids:  make([]string, len(old.ids)),
 				vecs: make([]float32, len(old.vecs)),
+				// 显式清掉 ro：这份副本是堆内存，可写。
+				ro: false,
 			}
 			// n 必须用 Store 单独赋值：atomic.Int64 内含 noCopy，
 			// 写进结构体字面量等于复制一个「正在被并发读的」原子量。
@@ -400,6 +430,17 @@ func (ix *Index) Add(id string, vec []float32) error {
 	block := &vecBlock{}
 	if bi < len(blocks) && int(blocks[bi].n.Load()) < vecBlockCap && blocks[bi].ids != nil {
 		block = blocks[bi]
+		if block.ro {
+			// 基座块不可就地写：复制成可写副本再换进列表。
+			//
+			// 只发生在「最后一个未满的基座块」上，且只发生一次——
+			// 复制之后它就是普通堆块，后续追加都直接写它。
+			block = ix.cloneWritable(block)
+			next := make([]*vecBlock, len(blocks))
+			copy(next, blocks)
+			next[bi] = block
+			ix.storeBlocks(next)
+		}
 	} else {
 		// 新建块时**一次性预分配满容量**，此后写入只改槽位、永不 append。
 		//
@@ -428,6 +469,24 @@ func (ix *Index) Add(id string, vec []float32) error {
 	return nil
 }
 
+// cloneWritable 复制一个块成可写副本。
+//
+// 只读基座块（vecs 指向 mmap）不能就地改，而更新/追加都需要写。
+// 复制一块是 2 MB（512 × 1024 × 4B），只在首次碰到该块时发生。
+func (ix *Index) cloneWritable(b *vecBlock) *vecBlock {
+	// 补齐到满容量：只读块的 vecs 是映射区里的**实际长度**切片
+	// （最后一块往往不满），而块协议的其余部分假设 vecs 够
+	// vecBlockCap 条。不补的话下一次 Add 在 si 靠后时越界 panic。
+	c := &vecBlock{
+		ids:  make([]string, vecBlockCap),
+		vecs: make([]float32, vecBlockCap*ix.dim),
+	}
+	c.n.Store(b.n.Load())
+	copy(c.ids, b.ids)
+	copy(c.vecs, b.vecs)
+	return c
+}
+
 // Delete 把一条向量移出索引。返回之前是否在。
 //
 // 为什么用墓碑而不是立刻搬数组：blocks 是扁平的 ids/vecs，搬动要复制
@@ -436,7 +495,7 @@ func (ix *Index) Add(id string, vec []float32) error {
 //
 // 墓碑会从三处消失：Search 跳过、SaveRev 不写出、Compact 时被挤掉。
 func (ix *Index) Delete(id string) bool {
-	v, ok := ix.idMap.Load(id)
+	v, ok := ix.lookup(id)
 	if !ok {
 		return false
 	}
@@ -501,7 +560,7 @@ func (ix *Index) Compact() (removed int) {
 			}
 		}
 	}
-	ix.loadFrom(ids, vecs)
+	ix.loadFrom(ids, vecs, false)
 	return before - len(ids)
 }
 
@@ -533,7 +592,7 @@ func (ix *Index) Tombstones() int {
 
 // Has 判断某条 ID 是否已在索引里（增量更新时据此跳过重算）。
 func (ix *Index) Has(id string) bool {
-	_, ok := ix.idMap.Load(id)
+	_, ok := ix.lookup(id)
 	return ok
 }
 
@@ -541,7 +600,7 @@ func (ix *Index) Has(id string) bool {
 //
 // 返回副本而不是内部切片：那块之后可能被复制替换。
 func (ix *Index) VectorOf(id string) []float32 {
-	v, ok := ix.idMap.Load(id)
+	v, ok := ix.lookup(id)
 	if !ok {
 		return nil
 	}
@@ -797,6 +856,12 @@ func dirLock(dir string) (func(), error) {
 // 现在只写**工作层分片**，而且只遍历这些分片的成员——不需要为了找一个目录
 // 的几条记录去扫全表。落盘失败的改动保持待写状态，下一次会重试。
 func (ix *Index) SaveRev(dir, model, rev string, heads map[string]string, prints map[string]string) error {
+	// 分片一写，基座就旧了：删掉它，下次启动从分片重建。
+	//
+	// 不删的后果极其隐蔽——重启后加载到的是**上一次保存前**的向量，
+	// 而检索看起来一切正常，只是新建的记忆搜不到。删除放在入口而不是
+	// 出口：中途失败时基座同样是旧的。
+	defer dropBase(dir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -891,7 +956,7 @@ func (ix *Index) entriesForShard(key string, blocks []*vecBlock, dim int, fpOf f
 	ids := ix.shardMembers(key)
 	out := make([]shardEntry, 0, len(ids))
 	for _, id := range ids {
-		v, ok := ix.idMap.Load(id)
+		v, ok := ix.lookup(id)
 		if !ok {
 			continue
 		}
@@ -946,6 +1011,18 @@ func LoadRev(dir, expectedModel, expectedRev string) (*Index, map[string]string,
 	}
 
 	if m.Sharded {
+		// 先试 mmap 基座：命中就完全不读分片，向量不进堆。
+		//
+		// 这是常态路径（本机 573 MB 向量，读分片要 29,222 次 open）。
+		// 基座缺失/模型换了才走下面的分片拼接，并顺手写出一份。
+		if b := tryLoadBase(dir, m.Dim, m.Model, m.ModelRev); b != nil {
+			ix := New(m.Dim)
+			ix.loadFrom(b.ids, b.vecs, true)
+			ix.base.Store(b)
+			ix.seedShards()
+			ix.fullWrite.Store(false)
+			return ix, b.prints, nil
+		}
 		entries, _, err := loadShards(dir)
 		if err != nil {
 			return nil, nil, ErrStale
@@ -974,7 +1051,21 @@ func LoadRev(dir, expectedModel, expectedRev string) (*Index, map[string]string,
 			}
 		}
 		ix := New(m.Dim)
-		ix.loadFrom(ids, vecs)
+		// 拼一份基座并映射它，然后丢掉堆里的扁平数组。
+		//
+		// 拼接只在「首次运行 / 模型换了 / 上次保存后没重建」时发生，
+		// 代价是一次 573 MB 顺序写——换来之后每次启动都是零拷贝。
+		if err := writeBase(dir, ids, vecs, m.Dim, m.Model, m.ModelRev, prints); err == nil {
+			if b := tryLoadBase(dir, m.Dim, m.Model, m.ModelRev); b != nil {
+				ix.loadFrom(b.ids, b.vecs, true)
+				ix.base.Store(b)
+				ix.seedShards()
+				ix.fullWrite.Store(false)
+				return ix, prints, nil
+			}
+		}
+		warnf("vecindex: could not build %s; falling back to heap vectors", vecBaseName)
+		ix.loadFrom(ids, vecs, false)
 		// 分片已是最新布局，后续保存只写工作层分片。
 		ix.seedShards()
 		ix.fullWrite.Store(false)
@@ -1043,8 +1134,38 @@ func loadLegacy(dir string, m *shardManifest) (*Index, map[string]string, error)
 	return ix, prints, nil
 }
 
+// Close 释放 mmap 基座。服务关闭或索引被替换时调用。
+//
+// 不释放不会内存泄漏（进程退出时操作系统会回收），但会白白占着
+// 地址空间，而换基座（模型切换）时新旧两份同时存在。
+func (ix *Index) Close() {
+	if b := ix.base.Swap(nil); b != nil {
+		b.close()
+	}
+}
+
+// lookup 查 id 的全局下标：先问只读快照，再问运行期增量。
+//
+// 顺序不能反：快照是装载时的完整状态，运行期增量只在它之后产生，
+// 且一个 id 不会同时出现在两处（更新走 idMap，但那时它在 static 里
+// 的下标仍然有效——向量内容在 blocks 里被整体替换，下标不变）。
+func (ix *Index) lookup(id string) (any, bool) {
+	if p := ix.static.Load(); p != nil {
+		if i, ok := (*p)[id]; ok {
+			return i, true
+		}
+	}
+	return ix.idMap.Load(id)
+}
+
+// HasBase 报告当前是否挂着 mmap 基座（诊断用）。
+func (ix *Index) HasBase() bool { return ix.base.Load() != nil }
+
 // loadFrom 用已解出的扁平数组重建块结构（只在 Load 时调用一次）。
-func (ix *Index) loadFrom(ids []string, vecs []float32) {
+//
+// ro 为真时 vecs 是 mmap 出来的只读视图，块直接引用它而不复制——
+// 这正是「向量放磁盘、不进堆」的落点。
+func (ix *Index) loadFrom(ids []string, vecs []float32, ro bool) {
 	dim := ix.dim
 	var blocks []*vecBlock
 	for start := 0; start < len(ids); start += vecBlockCap {
@@ -1054,23 +1175,35 @@ func (ix *Index) loadFrom(ids []string, vecs []float32) {
 		}
 		// 预分配到满容量，让「批量构建」和「增量 Add」产出的块形状一致：
 		// 两者都永不 append，读者就不会遇到 header 被改写。
-		blk := &vecBlock{
-			ids:  make([]string, vecBlockCap),
-			vecs: make([]float32, vecBlockCap*dim),
-		}
-		copy(blk.ids, ids[start:end])
 		lo, hi := start*dim, end*dim
 		if hi > len(vecs) {
 			hi = len(vecs)
 		}
-		copy(blk.vecs, vecs[lo:hi])
+		var blk *vecBlock
+		if ro {
+			// 直接引用映射区：ids 与 vecs 都是零拷贝子切片。
+			//
+			// ids 里的字符串本身已经是 unsafe.String 指向映射区
+			// （见 readLenStrings），这里再引用 []string 的头，
+			// 就完全不占堆——14 万条实测省 3 MB 的 string header 数组。
+			//
+			// 只读块永不 append（cloneWritable 会先补到满容量），
+			// 所以 cap 不必是 vecBlockCap。
+			blk = &vecBlock{ids: ids[start:end], vecs: vecs[lo:hi], ro: true}
+		} else {
+			blk = &vecBlock{ids: make([]string, vecBlockCap), vecs: make([]float32, vecBlockCap*dim)}
+			copy(blk.ids, ids[start:end])
+			copy(blk.vecs, vecs[lo:hi])
+		}
 		blk.n.Store(int64(end - start))
 		blocks = append(blocks, blk)
 	}
 	ix.storeBlocks(blocks)
+	m := make(map[string]int, len(ids))
 	for i, id := range ids {
-		ix.idMap.Store(id, i)
+		m[id] = i
 	}
+	ix.static.Store(&m)
 	ix.count.Store(int64(len(ids)))
 	ix.live.Store(int64(len(ids)))
 }

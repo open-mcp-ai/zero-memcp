@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // 倒排表的紧凑二进制格式。
@@ -315,6 +316,38 @@ func ReadBinary(path string) (*Index, error) {
 // SnapshotPath 返回索引快照在目录里的文件名。
 func SnapshotPath(dir string) string {
 	return filepath.Join(dir, "index-data.bin")
+}
+
+// SnapshotPathFor 返回某一代倒排表的完整路径（name 为空时是旧固定名）。
+func SnapshotPathFor(dir, name string) string {
+	if name == "" {
+		name = "index-data.bin"
+	}
+	return filepath.Join(dir, name)
+}
+
+// NextDataFileName 给新一代倒排表起名。
+//
+// # 为什么必须每代一个名字
+//
+// 早先倒排表固定叫 index-data.bin，每次保存都是「写 .tmp 再改名覆盖」。
+// 但完整形态是「mem + base 两层」，保存时那个文件正被 **mmap 着**——
+// Windows 拒绝改名覆盖一个有映射的文件：
+//
+//	rename ...index-data.bin.tmp ...index-data.bin: Access is denied.
+//
+// （实测 2026-12-08：TestIndexSnapshotWrittenWhenChanged 与
+// TestIndexSnapshotForcedOnShutdown 两个测试就是这么挂的。）
+//
+// 换代写法同时消除了另一个隐患：改名覆盖的瞬间，正在服务的查询可能
+// 读到半份新文件。换代之后旧映射一直有效到切换那一刻，新旧两份在
+// 「挂上新基座」这一步原子切换。
+//
+// 用纳秒时间戳而不是自增序号：序号要持久化（重启后从 0 开始会撞旧名），
+// 而时间戳本身就是单调的。时钟倒退时撞名的后果是覆盖一个正被映射的
+// 文件——那会失败并报错，不会静默出错。
+func NextDataFileName() string {
+	return fmt.Sprintf("index-data.%d.bin", time.Now().UnixNano())
 }
 
 // Snapshot 复制一份索引的只读切片数据，用于在锁外安全写盘。

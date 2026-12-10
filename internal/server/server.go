@@ -1854,9 +1854,42 @@ func (s *Server) handleRecall(w http.ResponseWriter, r *http.Request) {
 	for i, vh := range s.semanticSearchAll(req.Text, s.tuningNow(caller).SemanticMinScore) {
 		rrf[vh.ID] += 1.0 / (60 + float64(i+1))
 	}
+	// 第三路：`main` 分支的文档单独占一路。
+	//
+	// 为什么必须单独一路：索引是全部分支的合集，而 main 上的知识层
+	// （04-names.md / SKILL.md / law/）只有几十篇，同一棵项目树里的
+	// 会话记录有十几万篇。合成一条 list 排名次时，知识层永远排在
+	// 几千名之后，被 limit 截断——等于不存在。
+	//
+	// 实测（2026-12-10，140762 篇，zero 的凭证）：`/recall` 查
+	// 「我的名字是什么」，前 8 条全是 sessions/ 与 thought/，main 上的
+	// 04-names.md 一条都没有；而 `grep 名字 --scope BlackEggAI/zero@main`
+	// 立刻命中它。不是没索引，是没机会排上来。
+	//
+	// 给它自己一条 list 之后，main 里排第 1 的文档拿 1/61——与全局第 1 名
+	// 同分，这才有可能进前几名。这不是「偏好 main」，是让两层的名次
+	// 各自可比：名次的意义本来就只在同一层里成立。
+	//
+	// 代价是第二次 BM25 遍历。复杂度类别不变（本来就是全量打分），
+	// 常数翻一倍；真要压下去得给 main 建子索引，那是另一件事。
+	//
+	// 只走词法、不走语义：main 是**文档层**（写下来的定义与规则），
+	// 检索它靠的是名字对得上；语义那一路是为「换了个说法」准备的，
+	// 那是会话层的问题。
+	mainHits := s.idxNow().SearchCovered(req.Text, req.Limit*4, req.Floor, recallMinCoverage, s.weightCount,
+		func(addr string) bool {
+			_, br, _, ok := memory.SplitID(addr)
+			return ok && br == "main"
+		})
+	for i, h := range mainHits {
+		rrf[h.Addr] += 1.0 / (60 + float64(i+1))
+	}
 	// 按融合分重排，词法命中保留原来的 Matched 供调用方审计。
 	matchedOf := map[string][]index.Token{}
 	for _, h := range hits {
+		matchedOf[h.Addr] = h.Matched
+	}
+	for _, h := range mainHits {
 		matchedOf[h.Addr] = h.Matched
 	}
 	ranked := make([]cand, 0, len(rrf))
@@ -2194,6 +2227,23 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 	if bag, ok := bagPayload(cmd, a.Args); ok {
 		cmd += " $1"
 		posArgs, vars = []string{bag}, a.Vars
+	}
+
+	// 空 cmd 就是「给我指南」。
+	//
+	// 工具声明里写着「an empty command shows the overview」，而实测
+	// 返回的是一段空文本（_meta.memcp/found=false, reason=not_found）：
+	// 没有语句可执行，于是没有输出，也不报错。
+	//
+	// 症状（2026-12-10 会话实录）：模型第一步就调 mem {"cmd":""}，
+	// 拿到空，只能改试 status、再试 recall——两步白花，而它本来要的
+	// 就是那张动词表。
+	//
+	// 声明与行为不一致时改行为：这里把空命令换成 help。
+	// 放在 bagPayload 之后：那条路径用 args 对象当载荷，cmd 为空是
+	// 合法的（只要首词是 round），不能被当成「要指南」。
+	if strings.TrimSpace(cmd) == "" {
+		cmd = "help"
 	}
 
 	wantText := true

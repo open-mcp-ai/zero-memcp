@@ -51,3 +51,55 @@ func TestHelpAllCoversEveryVerb(t *testing.T) {
 		}
 	}
 }
+
+// hint（tools/list 里那段描述）提到的每个动词都必须是真动词。
+//
+// 为什么单独钉：hint 是每轮都进提示词的「声明面」，help 是按需查的
+// 「怎么做」。声明面写错一个动词，模型会在第一次尝试时就撞墙，而它没有
+// 理由怀疑说明书——2026-12-10 的子代理狗粮实测就是这么发现 hint 只列了
+// 12 个动词、而真实动词有 55 个的。
+func TestHintOnlyNamesRealVerbs(t *testing.T) {
+	hint := memTool().Description
+	if hint == "" {
+		t.Fatal("hint 为空")
+	}
+	// 从 hint 里「行首两个空格 + 动词名」的行抽出动词。
+	var named []string
+	for _, line := range strings.Split(hint, "\n") {
+		if !strings.HasPrefix(line, "  ") {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		name := f[0]
+		if name[0] == '-' || name == "This" {
+			continue
+		}
+		named = append(named, name)
+	}
+	if len(named) < 8 {
+		t.Fatalf("没从 hint 里抽出动词（抽到 %v），改动 hint 格式时同步改这条", named)
+	}
+	for _, name := range named {
+		if _, ok := helpVerb(name); !ok {
+			t.Errorf("hint 提到了 %q，但它不是一个动词", name)
+		}
+	}
+}
+
+// hint 里有两句话是实测证明过「说了但实际不是那样」的，钉住修正。
+//
+// 一条是「remind 会推送变化通知」——服务只说 MCP，没有任何推送通道，
+// 真实行为是记一个基线、由 status 报它动没动。另一条是 grep -c 的计数
+// 单位：它数的是**命中行**，不是出现次数（一行写两次只算 1）。
+func TestHintDoesNotClaimPushesOrWrongCountUnit(t *testing.T) {
+	hint := memTool().Description
+	if strings.Contains(hint, "receive notifications") {
+		t.Error("hint 不得声称 remind 会推送通知：服务只说 MCP，没有推送通道")
+	}
+	if strings.Contains(hint, "-c count,") || strings.Contains(hint, "-c count)") {
+		t.Error("hint 里的 grep -c 必须说清数的是「命中行」，不是出现次数")
+	}
+}

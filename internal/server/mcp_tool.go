@@ -13,19 +13,23 @@ import "github.com/open-mcp-ai/termcp/mcp"
 func memTool() mcp.Tool {
 	return mcp.NewTool("mem",
 		mcp.WithDescription("This agent's persistent memory. Accepts one line of DSL:\n"+
-			"  recall <text> [--scope T] [--has L] semantic search; --has keeps only entries whose text contains that literal (exact string lookup in one call)\n"+
-			"  read <addr> [<addr>...]  read full text; accepts multiple addresses\n"+
-			"  grep [-i] [-c|-l] <regex> --in A,B  find a literal in the given entries (-i ignore case, -c count, -l files only); get the addresses from recall\n"+
-			"  log [N]                  show dates and summaries of the most recent N entries (default 5)\n"+
-			"  ls [date]                list entries for a date\n"+
-			"  put [<tree>] $TEXT       write content to a memory tree (pass content through vars/args, not in the DSL)\n"+
-			"  ref <tree> <addr>        append a reference to existing memory in a tree\n"+
-			"  trees <project>[@<branch>]  view the tree directory\n"+
-			"  remind [<tree>]          watch a tree and receive notifications when it changes\n"+
-			"  since <tree> <commit>    retrieve tree changes since a commit\n"+
-			"  status                   index size\n"+
-			"  help [<verb>]            show usage for a verb; an empty command shows the overview\n"+
+			"  recall <text> [--scope T] [--role q,a,t] [--has L] [--older-than 2h|3d]  search; --has keeps only entries whose text contains that literal (exact string lookup in one call)\n"+
+			"  read <addr> [<addr>...] [--around N]  read full text; a turn's directory gives the whole turn\n"+
+			"  grep [-i] [-c|-l] <regex> --in A,B  find a literal in the given entries (-i ignore case, -c count matching lines, -l files only); get the addresses from recall\n"+
+			"  round [<tree>] $ROUND   write a whole turn at once: {\"q\":…,\"a\":…,\"t\":[…]}\n"+
+			"  put [<tree>] $TEXT       append an entry (queued in the dirty layer; commit folds it into history)\n"+
+			"  ref <tree> <addr>        append a reference to existing memory without copying its content\n"+
+			"  log [N] [--scope T]      recent turns (default 5)\n"+
+			"  ls [date] [--since D --until D]  list entries for a day or a range\n"+
+			"  trees <project>@<branch>  list one directory level\n"+
+			"  remind [<tree>]          record a baseline; status then reports whether the tree moved (nothing is pushed)\n"+
+			"  since <tree> <full 40-char SHA|empty>  changes since that commit\n"+
+			"  status                   index and semantic readiness\n"+
+			"  help [<verb>]            usage for one verb; an empty command lists every verb\n"+
+			"Addresses are project@branch:path (e.g. BlackEggAI/zero@main:notes/01.md); put and round return a branch-relative path.\n"+
 			"This is your persistent memory: a successful put is stored locally and remains available after a restart.\n"+
+			"Only the common verbs are listed above; an empty command or help lists all of them (cp, mv, delete, write, commit, diff, role, config, …).\n"+
+			"Chain statements with ';' (always), '&&' (only if the previous found something), '||' (only if it found nothing); post-process with '| head N' / '| tail N' / '| less'.\n"+
 			"When to use each: ask \"what did I think about X?\" -> recall;\n"+
 			"search for exact strings (IP, port, QQ number, function name) -> grep;\n"+
 			"ask \"what was I working on recently?\" -> log.\n"+

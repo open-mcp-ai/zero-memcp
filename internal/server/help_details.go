@@ -58,7 +58,11 @@ List incremental changes in the tree since a commit.
 Use this to resume after disconnecting: save the commit you last read, then use it after reconnecting to retrieve incremental changes,
 without rereading the entire tree. If the SHA is unchanged, the result is empty; unchanged subtrees have zero cost.
 
-Example: since proj/memories@main/ctx/team 3f2a1b9
+Example: since proj/memories@main/ctx/team 3f2a1b94c0d5e6f70819a2b3c4d5e6f70819a2b3
+
+A full 40-character SHA is required, or the literal "empty" for the first sync.
+status prints the full SHA of every watched tree — take it from there rather
+than from a short SHA, which will be rejected.
 `
 
 const detail_remind = `

@@ -591,6 +591,17 @@ func (s *Server) execSync(rest string, c Caller) (TermResult, error) {
 	}
 	rm, err := s.findRemote(project, name)
 	if err != nil {
+		// 「没声明远端」是事实，不是失败。
+		//
+		// 2026-12-10 狗粮：全 47 条探针里只剩两条报错，这是其中之一——
+		// 而它什么坏事都没发生，只是「这台机器没配同步」。把它当 error
+		// 退回去，调用方得靠读错误文本来分「没配」与「配了但坏了」，
+		// 而这两件事的后续动作完全不同。
+		if !s.hasRemoteFor(project) {
+			return TermResult{Text: fmt.Sprintf(
+				"%s has no declared remotes - nothing to sync.\n"+
+					"Declare one with [[remote]] in the config to enable fetch/push/sync.", project)}, nil
+		}
 		return TermResult{}, err
 	}
 	repo, err := s.projects.Get(project)
@@ -844,4 +855,11 @@ func (s *Server) projectVisibleFor(c Caller, project string) bool {
 		}
 	}
 	return false
+}
+
+// hasRemoteFor 判一个项目在配置里有没有声明过远端。
+//
+// 用来把「没配同步」与「配了但坏了」分开：前者不是错误，后者是。
+func (s *Server) hasRemoteFor(project string) bool {
+	return len(s.remotesOf(project)) > 0
 }

@@ -157,14 +157,26 @@ func (s *Server) listBranches(project string, c Caller) string {
 			// put 都会立即更新），是同一份数据。
 			//
 			// 索引里没有这条分支（刚 fork、还没建树）时才退回真扫。
-			n := s.indexedPaths(p, name)
-			if n == nil {
-				if entries, lerr := repo.List(name); lerr == nil {
-					n = make([]string, len(entries))
-					for i, e := range entries {
-						n[i] = e.Path
-					}
-				}
+			// 不在内存索引里就不再回退去走整棵 git 树。
+			//
+			// 2026-12-10 实测：`branch BlackEggAI/zero` 120 秒不返回。
+			// 原因是 `meta.index` 那条分支——它装的是 bge-m3 的 32903 个
+			// .json（索引镜像，不是记忆），所以永远不在内存树里，于是每条
+			// 这样的分支都触发一次 repo.List，而 List 是 O(文件数) 且每条
+			// 约 2.7 ms（同一个常数也出现在 grep 上：读 git 对象 + 解压）。
+			//
+			// 但这个回退本来想服务的是「刚声明、还没写过」的分支——那种
+			// 分支的条目数本来就是 0。而「写过」的分支一定在内存树里
+			// （put 走 addBlockLocked、write/delete 走 refreshPath）。所以
+			// 这个回退在真实场景里唯一会读出非零值的，就是「有文件但不是
+			// 记忆」这一类，为它付 2.7 ms × 文件数 毫无意义。
+			//
+			// 改成印 `?`：不知道就说不知道，比超时好，也比编一个数好。
+			var count string
+			if n := s.indexedPaths(p, name); n == nil {
+				count = "     ?"
+			} else {
+				count = fmt.Sprintf("%5d", len(n))
 			}
 			when := ""
 			if logs, err := repo.Log(name, 1); err == nil && len(logs) > 0 {
@@ -184,7 +196,7 @@ func (s *Server) listBranches(project string, c Caller) string {
 			if sha == "" && repo.Pending(name) > 0 {
 				pendingMark = "  [pending commit]"
 			}
-			body.WriteString(fmt.Sprintf("  %s %-16s %5d entries  %s  %s%s%s\n", marked, name, len(n), when, shortSHA(sha), pendingMark, lockMark))
+			body.WriteString(fmt.Sprintf("  %s %-16s %s entries  %s  %s%s%s\n", marked, name, count, when, shortSHA(sha), pendingMark, lockMark))
 		}
 		if body.Len() == 0 {
 			continue
@@ -363,6 +375,19 @@ func (s *Server) execCrossBranch(rest string, c Caller, isMove bool) (string, er
 
 	var moved []string
 	for _, raw := range srcs {
+		// 跨分支搬运的源地址必须带分支。
+		//
+		// 相对路径本身是「相对调用方的默认分支」的意思，而 cp/mv 的动作
+		// 恰恰是跨分支——缺了分支这一半信息，动作没有定义。早先这里交给
+		// parseBranchAddr 去猜，猜出来的结果是把整条相对路径当项目名，
+		// 报一句和原因无关的话（见 2026-12-10 狗粮）。
+		if !strings.Contains(raw, "@") {
+			return "", fmt.Errorf(
+				"%s needs a full source address (project@branch:path); a relative path does not say which branch to %s from:\n"+
+					"  %s BlackEggAI/zero@main.record:<path> -> BlackEggAI/zero@dogfood.0/",
+				map[bool]string{true: "mv", false: "cp"}[isMove],
+				map[bool]string{true: "move", false: "copy"}[isMove], map[bool]string{true: "mv", false: "cp"}[isMove])
+		}
 		srcProj, srcBranch, srcPath, perr := s.parseBranchAddr(raw)
 		if perr != nil {
 			return "", fmt.Errorf("source address %q: %w", raw, perr)
@@ -434,26 +459,31 @@ func (s *Server) execCrossBranch(rest string, c Caller, isMove bool) (string, er
 			}
 		}
 
+		// 只刷新真正变了的那些路径，不做整分支重扫。
+		//
+		// 2026-12-10 狗粮实测：`cp <一个文件> --to <另一分支>/` 花了
+		// 17.3 秒。原因就是下面这段——它对源分支也做整棵重扫，而
+		// 源分支 10920 篇 × 1.6 ms（读 git 对象 + 判 frontmatter）≈ 17 s。
+		//
+		// 两处浪费：
+		//   1. cp 根本没动源分支（只有 mv 会），却也重扫了它；
+		//   2. 整分支重扫 vs 只更新动到的那一个路径——后者从 O(全分支)
+		//      降到 O(1)，而改动确实就只有一个路径。
+		//
+		// refreshPath 是 write/delete 一直在用的那条增量路径，同一份数据
+		// （索引内存树），不是另开一条。
+		if isMove {
+			if err := s.refreshPath(srcProj, srcBranch, srcPath, false); err != nil {
+				return "", err
+			}
+		}
+		if err := s.refreshPath(dstProj, dstBranch, target, true); err != nil {
+			return "", err
+		}
+
 		moved = append(moved, fmt.Sprintf("  %s@%s/%s -> %s@%s/%s", srcProj, srcBranch, srcPath, dstProj, dstBranch, target))
 	}
 
-	// 跨分支操作只触碰源和目标分支，不需要整库 Reload。
-	touchedBranches := map[string]bool{}
-	for _, raw := range srcs {
-		_, sb, _, _ := s.parseBranchAddr(raw)
-		if sb != "" {
-			touchedBranches[sb] = true
-		}
-	}
-	touchedBranches[dstBranch] = true
-	for br := range touchedBranches {
-		if err := s.refreshBranch(dstProj, br); err != nil {
-			if rerr := s.Reload(); rerr != nil {
-				return "", rerr
-			}
-			break
-		}
-	}
 	verb := "copy"
 	if isMove {
 		verb = "move"

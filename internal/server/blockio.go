@@ -64,6 +64,20 @@ func (s *Server) splitAddr(addr string) (project, path string, err error) {
 // 必须以配置为准：一个在配置里声明了、但还没被写过（磁盘上没有 .git）
 // 的项目，它的地址必须能被正确解析出来，否则会把全路径误判成相对路径，
 // 塞进 pwd 读到了另一个仓库里。
+// projectExists 判一个项目名字是不是这条服务真声明过的项目。
+//
+// 存在的意义是把「写错的项目名」与「真实项目但没挂载」分开：前者该由
+// 具体动词报「没有这个项目」，后者才该报「不在可见范围内」。把两者混成
+// 后者，报错里就会出现一个根本不存在的项目名（2026-12-10 狗粮）。
+func (s *Server) projectExists(name string) bool {
+	for _, p := range s.declaredProjects() {
+		if p == name {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) declaredProjects() []string {
 	// 两条来源合并，不是二选一。
 	//

@@ -377,6 +377,20 @@ func (s *Server) putBodyAt(target, body, session, asPath string, at time.Time, c
 // 但指针必须指向一份还活着的切片——悬空指针在 gc 之后就成了死链，
 // 而那时已经没人能解释它原本指向什么。
 func (s *Server) putRef(target, refAddr, session string, c Caller) (TermResult, error) {
+	// 相对地址按 <tree> 解析，不按调用方的默认分支。
+	//
+	// 2026-12-10 狗粮实测：`ref BlackEggAI/zero@dogfood.0 <刚 put 出来的
+	// 相对路径>` 报
+	//   reference target BlackEggAI/zero@main.record/2026-…md does not exist
+	// ——调用方手里唯一有的地址就是 put 刚返回的那个相对路径，而它被拿去
+	// 和「凭证的默认分支」拼了，与 <tree> 毫无关系。
+	//
+	// 相对地址本来就只能相对一个东西，而这里唯一能给的就是 <tree>。
+	if refAddr != "" && !strings.Contains(refAddr, "@") && target != "" {
+		if proj, br, _, perr := s.parseBranchAddr(target); perr == nil {
+			refAddr = proj + "@" + br + ":" + strings.TrimPrefix(refAddr, "/")
+		}
+	}
 	srcProj, srcBranch, srcPath, err := s.resolveAddr(refAddr, c)
 	if err != nil {
 		return TermResult{}, fmt.Errorf("reference target %q is invalid: %w", refAddr, err)
@@ -609,19 +623,17 @@ func (s *Server) execTrees(rest string, c Caller) (TermResult, error) {
 	// （Reload 在 Listen 之前跑完），和 ls 用的是同一份数据。
 	paths := s.indexedPaths(proj, branch)
 	if paths == nil {
-		// 索引里没有这条分支（刚声明还没写过）：退回真扫一次。
-		repo, err := s.projects.Get(proj)
-		if err != nil {
-			return TermResult{}, err
-		}
-		entries, err := repo.List(branch)
-		if err != nil {
-			return TermResult{}, err
-		}
-		paths = make([]string, 0, len(entries))
-		for _, e := range entries {
-			paths = append(paths, e.Path)
-		}
+		// 索引里没有这条分支：不再退回 repo.List 走整棵树。
+		//
+		// 2026-12-10 实测：`trees BlackEggAI/zero@meta.index` 90 秒不返回。
+		// meta.index 装的是 32903 个 .json（索引镜像，不是记忆），
+		// 所以它永远不在内存树里，每次都触发一次 O(文件数) 的整树遍历。
+		//
+		// 直接说「这条分支没有记忆条目」：对「刚声明还没写过」是对的，
+		// 对「有文件但不是记忆」也是对的。想真查它装了什么的，用 git。
+		return TermResult{Text: fmt.Sprintf(
+			"%s@%s has no memory entries (not in the memory index)\n"+
+				"it may hold non-memory files; list those with git", proj, branch)}, nil
 	}
 
 	seen := map[string]bool{}

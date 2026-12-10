@@ -5502,6 +5502,16 @@ func (s *Server) requireBranchWide(rest string, c Caller) error {
 		proj = addr
 		br = ""
 	}
+	// 地址里认不出真实项目时，不在这里替动词下结论。
+	//
+	// 2026-12-10 狗粮实测：`cp <相对路径> --to <...>` 报的是
+	//   "2026-10-10/138/230032.274558-2-3060.md@ is mounted with a path
+	//    subtree (\"\"); this operation acts on the whole branch"
+	// ——一句和「相对路径缺分支」毫无关系的胡话，因为它把整个相对路径
+	// 当成了项目名。真正该说话的是 execCrossBranch，它知道缺的是分支。
+	if !s.projectExists(proj) {
+		return nil
+	}
 	// 凭证里根本没挂这条分支，但服务端授权表给了它——那它就没有子树可拆，
 	// 整条分支都是它被授予的范围。不补这一条，ACL 开出来的共享分支
 	// 能读能写，却做不了 write（write 走的是这条整分支检查），

@@ -2051,14 +2051,18 @@ func (r *Repo) CopyAs(from, srcPath, to, dstPath string) error {
 	if err != nil {
 		return err
 	}
+	// mode 用 Stat 取，不用 List。
+	//
+	// 2026-12-10 实测：`cp <一个文件>` 跨分支要 17.3 秒。查下来这里
+	// 为了拿**一个** mode 把整条源分支物化了一遍——`List` 是 O(文件数)，
+	// main.record 10920 条 × 约 0.8 ms ≈ 8.5 秒，剩下的在别处（已另修）。
+	// 而 Stat 只走路径深度，是 O(dirs)。
+	//
+	// 这个参数根本不影响正确性：mode 只有 content / exec / symlink 三种，
+	// 记忆库里全是 content。但既然有 O(dirs) 的取法，就没有理由用 O(n) 的。
 	mode := ModeContent
-	if entries, err := r.List(from); err == nil {
-		for _, e := range entries {
-			if e.Path == srcPath {
-				mode = e.Mode
-				break
-			}
-		}
+	if e, found, serr := r.Stat(from, srcPath); serr == nil && found {
+		mode = e.Mode
 	}
 	return r.Write(to, dstPath, data, mode)
 }

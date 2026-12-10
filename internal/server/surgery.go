@@ -763,7 +763,23 @@ func (s *Server) execDiff(rest string, c Caller, defaultBranch string) (string, 
 		return "", err
 	}
 
-	changes, err := repo.Diff(fromBranch, toBranch)
+	// 两边都没有未提交内容时，走树到树的差分：代价 O(改动) 而不是 O(文件数)。
+	//
+	// 2026-12-10 实测：`diff A@x -> B@y` 在两棵万余文件的分支之间要 12.09 秒
+	// —— 而真正不同的只有几十条。慢的是 Diff：它把两边整棵树物化成 map 再比。
+	// 树对象带内容哈希，子树哈希相同就整棵跳过，所以树差分只走改动过的路径。
+	//
+	// 有未提交写入时退回 Diff：那种情况本来就要把工作层叠上去，而工作层是
+	// 小的（只有刚写的那些路径），慢也只在真有脏东西的时候。
+	var changes []gitstore.Change
+	if s.hasUncommitted(toProj, fromBranch, toBranch) {
+		// 有未提交写入：必须把工作层叠上去，只有 Diff 会做这件事。
+		changes, err = repo.Diff(fromBranch, toBranch)
+	} else {
+		// 两边都是已提交的树：走 Merkle 短路（SubtreeDiff 传空 path
+		// 就是整棵树），相同子树 O(1) 跳过，代价 O(改动) 而不是 O(文件数)。
+		changes, err = repo.SubtreeDiff(fromBranch, toBranch, "")
+	}
 	if err != nil {
 		return "", err
 	}
@@ -1257,4 +1273,26 @@ func (s *Server) execUncommittedDiff(addr string, c Caller, defaultBranch string
 		fmt.Fprintf(&sb, "  %s %s\n", mark, memory.MakeID(proj, branch, ch.Path))
 	}
 	return sb.String(), nil
+}
+
+// hasUncommitted 判两条分支有没有未提交的写入。
+//
+// 用来决定 diff 走快路（树到树，O(改动)）还是慢路（List 两边再比，O(文件数)）。
+// 有脏内容时必须走慢路：树差分看不到工作层，会把刚写的说成「没有差异」——
+// 而这种错误结论最容易被引用下去。
+func (s *Server) hasUncommitted(project string, branches ...string) bool {
+	repo, err := s.projects.Get(project)
+	if err != nil {
+		// 打不开项目就走慢路：正确优先于快。
+		return true
+	}
+	for _, br := range branches {
+		if br == "" {
+			continue
+		}
+		if repo.Pending(br) > 0 {
+			return true
+		}
+	}
+	return false
 }

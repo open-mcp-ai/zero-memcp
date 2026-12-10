@@ -234,7 +234,14 @@ func (r *Repo) SubtreeDiff(oldRef, newRef, path string) ([]Change, error) {
 	if err := r.diffTree(oldSHA, newSHA, prefix, &out); err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	// 排序必须与 Diff 一致（先 Kind 后 Path）：调用方会拿两条路的结果
+	// 互换着用，顺序不同会让「同一份差异」看起来是两份。
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		return out[i].Path < out[j].Path
+	})
 	return out, nil
 }
 

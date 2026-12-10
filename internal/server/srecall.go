@@ -202,6 +202,9 @@ func (s *Server) execSRecall(rest string, c Caller) (TermResult, error) {
 		if err := s.excludedScopeError(scope, c); err != nil {
 			return TermResult{}, err
 		}
+		if err := s.unknownScopeError(scope, c); err != nil {
+			return TermResult{}, err
+		}
 	}
 
 	// 0) 语言判定：决定先查哪个索引，并作为审计字段回显。

@@ -2805,6 +2805,11 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			if err := s.excludedScopeError(sc, c); err != nil {
 				return TermResult{}, err
 			}
+			// 名字写错了（分支根本不存在）同样必须报错。回「没有命中」的
+			// 后果是调用方得出「记忆里没有这件事」——而它其实问错了地方。
+			if err := s.unknownScopeError(sc, c); err != nil {
+				return TermResult{}, err
+			}
 		}
 		scopeMatch := func(addr string) bool { return matchAnyScope(addr, scopes) }
 		// 时间窗与权限、scope 同在一条过滤链上，而且都在**排序之后**

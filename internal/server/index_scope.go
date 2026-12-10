@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/open-mcp-ai/zero-memcp/internal/memory"
 )
 
 // 索引范围与进度（issue: 按分支控制索引 + 索引是动态过程）。
@@ -161,6 +163,68 @@ func (s *Server) excludedScopeError(scope string, c Caller) error {
 		proj, branch)
 }
 
+// unknownScopeError 在 --scope 写了不存在的东西时给出明确拒绝。
+//
+// 为什么必须有这一条（2026-12-10 实测）：模型看到 `main.tieba` 是 main
+// 分支下的一个目录，就写成 `--scope BlackEggAI/zero@main.tieba` —— 而 @
+// 后面只能跟分支名，`main.tieba` 不是分支。服务端回了
+// "no matches under scope ..."，模型据此得出「记忆里没有这件事」，
+// 实际上它问错了地方。这比慢和报错都贵：错误结论会一路被引用下去。
+//
+// 只查「项目」和「分支」存在，不查 path：
+// scope 的 path 是**前缀**语义（addrUnderScope 里 HasPrefix 那段），
+// 合法的前缀不一定是一条真实存在的路径（例如按月的前缀），
+// 拿它当存在性判据会误杀正当请求。
+func (s *Server) unknownScopeError(scope string, c Caller) error {
+	proj, branch, _, ok := memory.SplitID(scope)
+	if !ok || branch == "" || proj == "" {
+		// 只认 project@branch[:path] 这一种形状；其余写法另有解析路径。
+		return nil
+	}
+	// 项目不存在，与分支不存在的处置不同：可能是写错了项目名。
+	if _, err := s.projects.Get(proj); err != nil {
+		return invalidf(map[string]any{"scope": scope, "project": proj, "reason": "no_such_project"},
+			"recall --scope: no project named %q.\nProjects: %s",
+			proj, strings.Join(s.declaredProjects(), ", "))
+	}
+
+	// 分支存在就通过。
+	for _, t := range s.treeList() {
+		if t.Project == proj && t.Branch == branch {
+			return nil
+		}
+	}
+	// treeList 里没有可能是「不在内存树里但仓库里确实有」的分支（如 meta.index），
+	// 所以再问一次仓库：宁可漏报，不可误报。
+	names := s.branchNames(proj)
+	for _, b := range names {
+		if b == branch {
+			return nil
+		}
+	}
+
+	hint := ""
+	// 名字里带点的最容易混：main.chat / main.record 是真分支，
+	// main.tieba 却是 main 分支下一个**名字就叫 main.tieba 的目录**。
+	//
+	// 所以不能按点切（"main"+"tieba" 是错的假设——目录名整段带点），
+	// 而是拿整个名字去每条真分支里问一遍：在谁那儿是这个路径，
+	// 正确写法就是 `@谁:这个名字`。
+	for _, b := range names {
+		if b == branch {
+			continue
+		}
+		if s.pathIsDirOrFile(proj, b, branch) {
+			hint = fmt.Sprintf("\n%s is a path on branch %s, not a branch — write it as %s@%s:%s",
+				branch, b, proj, b, branch)
+			break
+		}
+	}
+	return invalidf(map[string]any{"scope": scope, "project": proj, "branch": branch, "reason": "no_such_branch"},
+		"recall --scope: %s has no branch %q.\nBranches: %s%s",
+		proj, branch, strings.Join(names, ", "), hint)
+}
+
 // indexCounters 是后台构建期间对外的原子计数。
 //
 // 用 atomic 而不是 mutex：与 index.Index 的纪律一致——读侧永不阻塞写侧。
@@ -204,4 +268,49 @@ func (s *Server) indexScopeFingerprint() string {
 	sort.Strings(exc)
 	return "cls=" + classifyVersion +
 		";inc=" + strings.Join(inc, ",") + ";exc=" + strings.Join(exc, ",")
+}
+
+// branchNames 列出某个项目已存在的分支名（含只有待提交写入的分支）。
+//
+// 与 listBranches 取同一个事实源：refs 是已折叠的那部分，工作层里
+// 刚写还没 commit 的分支同样存在——只看 refs 会把「刚建的分支」
+// 报成不存在，而调用方据此以为 scope 写错了。
+//
+// 这里不过权限：用途是「这个名字到底存不存在」，
+// 拿调用方的可见范围去裁剪会让报错把真实分支名说漏，反而更难纠正。
+func (s *Server) branchNames(project string) []string {
+	repo, err := s.projects.Get(project)
+	if err != nil {
+		return nil
+	}
+	refs, _ := repo.Refs("refs/heads/")
+	seen := map[string]bool{}
+	names := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		n := strings.TrimPrefix(ref, "refs/heads/")
+		seen[n] = true
+		names = append(names, n)
+	}
+	for _, n := range repo.PendingRefs() {
+		if !seen[n] {
+			names = append(names, n)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// pathIsDirOrFile 判断某个路径在分支里存在（文件或目录都算）。
+//
+// 不查内存树快照：快照只覆盖进索引的分支，而这里要回答的是
+// 「这个名字在仓库里到底是什么」——刚写进去还没重建索引的东西也得算。
+func (s *Server) pathIsDirOrFile(project, branch, path string) bool {
+	repo, err := s.projects.Get(project)
+	if err != nil {
+		return false
+	}
+	if sha, err := repo.TreeAt(branch, path); err == nil && sha != "" {
+		return true
+	}
+	return repo.Exists(branch, path)
 }

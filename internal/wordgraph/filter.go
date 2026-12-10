@@ -280,6 +280,19 @@ var functionWords = map[Token]bool{
 	"不是": true, "没有": true, "并不": true, "并非": true, "是否": true,
 	// 量词与泛化
 	"一些": true, "一下": true, "有点": true, "很多": true, "所有": true,
+	// 方位与时间泛化词。
+	//
+	// 实测（2026-12-10，5 条真实查询的邻居列表 28 个词）：「以下」是唯一
+	// 漏网的汉语虚词，而它跟谁都能共现（"以下三点"、"以下是我"），
+	// 排进邻居表纯属占位。同类一起补：它们都是封闭类，不是概念。
+	// 只收封闭类。方位/时间方位词与连词是封闭类；「时候」「东西」
+	// 这类名词性词不收——它们在别的语料里可能就是话题本身（filter_test
+	// 的 keep 表钉着这一点，我第一版把「时候」加进来就被它拦下了）。
+	"以下": true, "以上": true, "之前": true, "之后": true, "以前": true,
+	"以后": true, "里面": true, "外面": true, "上面": true, "下面": true,
+	"前面": true, "后面": true, "当中": true, "之中": true, "之类": true,
+	"等等": true, "还有": true, "而是": true, "只要": true, "既然": true,
+	"即使": true, "无论": true,
 	// 英文封闭类词（中文库里混着的英文句子同样会漏）
 	"the": true, "and": true, "for": true, "with": true, "that": true,
 	"this": true, "from": true, "have": true, "has": true, "was": true,

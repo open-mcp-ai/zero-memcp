@@ -101,12 +101,16 @@ func v2LayoutFor(docs, terms, postsCount, toksCount int) v2Layout {
 	return l
 }
 
-// v2Reader 是 mmap 上的只读视图。
+// v2Reader 是快照上的只读视图。
 //
 // 它不持有任何解码后的结构：每次查询都按偏移就地读。数据落在
 // 操作系统的 page cache 里，进程的常驻内存只包含真正被摸过的页。
+//
+// 字节从哪来由 src 决定，有两个实现：mmap（零拷贝切片）与文件
+// （ReadAt + 分块缓存）。两者共用同一套偏移计算，所以快照格式
+// 不会因为「这台机器能不能 mmap」而分叉。
 type v2Reader struct {
-	buf []byte
+	src dataSource
 
 	docs, terms int
 
@@ -127,15 +131,15 @@ type v2Reader struct {
 }
 
 func (r *v2Reader) u32(off int) uint32 {
-	return binary.LittleEndian.Uint32(r.buf[off:])
+	return binary.LittleEndian.Uint32(r.src.at(off, 4))
 }
 
 func (r *v2Reader) u64(off int) uint64 {
-	return binary.LittleEndian.Uint64(r.buf[off:])
+	return binary.LittleEndian.Uint64(r.src.at(off, 8))
 }
 
 func (r *v2Reader) i64(off int) int64 {
-	return int64(binary.LittleEndian.Uint64(r.buf[off:]))
+	return int64(binary.LittleEndian.Uint64(r.src.at(off, 8)))
 }
 
 // strAt 读一个 len 前缀的变长串。off 指向长度字段。
@@ -158,7 +162,7 @@ func (r *v2Reader) i64(off int) int64 {
 // 的改造，不在这一步里做。先要正确，再要省。
 func (r *v2Reader) strAt(off int) string {
 	n := int(r.u32(off))
-	return string(r.buf[off+4 : off+4+n])
+	return string(r.src.at(off+4, n))
 }
 
 // addr 返回第 i 篇的地址。
@@ -208,7 +212,7 @@ func (r *v2Reader) postings(ti int) []byte {
 		return nil
 	}
 	off := r.postsBase + int(r.u64(r.postOffBase+ti*8))*8
-	return r.buf[off : off+n*8]
+	return r.src.at(off, n*8)
 }
 
 // tokens 返回第 di 篇的 token 下标序列（就地视图，同 postings 的约束）。
@@ -221,7 +225,7 @@ func (r *v2Reader) tokenIdx(di int) []byte {
 		return nil
 	}
 	off := r.toksBase + int(r.u64(r.tokOffBase+di*8))*4
-	return r.buf[off : off+n*4]
+	return r.src.at(off, n*4)
 }
 
 // countDocs 是文档数。
@@ -230,38 +234,54 @@ func (r *v2Reader) countDocs() int { return r.docs }
 // countTerms 是词数。
 func (r *v2Reader) countTerms() int { return r.terms }
 
-// openV2 校验一个 zmb2 缓冲区并定位各表。
+// v2Layout 算快照里五个定宽表的起点。
+//
+// # 为什么单独一份
+//
+// 两处需要它：openV2 要定位各表才能读，fileSource.prime 要知道
+// 「热区该读到哪」。写成两遍的后果是它们迟早分叉，而分叉的表现是
+// 「有的词查得到有的查不到」——比慢可怕得多。
+//
+// 全部是纯函数，不需要一个字节的快照内容。
+func v2TablesEnd(docs, terms int) int {
+	return v2HeaderSize + docs*8 + terms*8 + docs*24 + terms*8 + terms*4 + docs*8 + docs*4
+}
+func v2AddrOffBase(docs int) int         { return v2HeaderSize }
+func v2TermOffBase(docs, terms int) int  { return v2AddrOffBase(docs) + docs*8 }
+func v2DocTableBase(docs, terms int) int { return v2TermOffBase(docs, terms) + terms*8 }
+func v2PostOffBase(docs, terms int) int  { return v2DocTableBase(docs, terms) + docs*24 }
+func v2PostCntBase(docs, terms int) int  { return v2PostOffBase(docs, terms) + terms*8 }
+func v2TokOffBase(docs, terms int) int   { return v2PostCntBase(docs, terms) + terms*4 }
+func v2TokCntBase(docs, terms int) int   { return v2TokOffBase(docs, terms) + docs*8 }
+func v2AddrsBase(docs, terms int) int    { return v2TablesEnd(docs, terms) }
+
+// openV2 校验一个 zmb2 数据源并定位各表。
 //
 // 只做边界校验，不做内容校验：快照是缓存，坏了就整体重建
 // （调用方收到错误后走全量重建，那是 40 分钟，但仍比读到错数据好）。
-func openV2(buf []byte) (*v2Reader, error) {
-	if len(buf) < v2HeaderSize {
-		return nil, fmt.Errorf("snapshot too short: %d bytes", len(buf))
+func openV2(src dataSource) (*v2Reader, error) {
+	size := src.size()
+	if size < v2HeaderSize {
+		return nil, fmt.Errorf("snapshot too short: %d bytes", size)
 	}
-	if string(buf[:4]) != binV2Magic {
-		return nil, fmt.Errorf("bad snapshot magic %q", string(buf[:4]))
+	if magic := string(src.at(0, 4)); magic != binV2Magic {
+		return nil, fmt.Errorf("bad snapshot magic %q", magic)
 	}
-	r := &v2Reader{buf: buf}
-	r.docs = int(binary.LittleEndian.Uint32(buf[8:]))
-	r.terms = int(binary.LittleEndian.Uint32(buf[12:]))
+	r := &v2Reader{src: src}
+	r.docs = int(r.u32(8))
+	r.terms = int(r.u32(12))
 
-	// 表按固定顺序紧接头部。变长区的长度由表本身的最后一个偏移决定，
-	// 所以这里先把定宽表定位好，再算变长区起点。
-	p := v2HeaderSize
-	r.addrOffBase = p
-	p += r.docs * 8
-	r.termOffBase = p
-	p += r.terms * 8
-	r.docTableBase = p
-	p += r.docs * 24
-	r.postOffBase = p
-	p += r.terms * 8
-	r.postCntBase = p
-	p += r.terms * 4
-	r.tokOffBase = p
-	p += r.docs * 8
-	r.tokCntBase = p
-	p += r.docs * 4
+	// 表按固定顺序紧接头部。布局只在 v2Layout 里算一次——
+	// ReadAt 模式的预读（fileSource.prime）用的是同一组函数，
+	// 两份偏移数学一先一后改动，症状是「有的词查得到有的查不到」。
+	r.addrOffBase = v2AddrOffBase(r.docs)
+	r.termOffBase = v2TermOffBase(r.docs, r.terms)
+	r.docTableBase = v2DocTableBase(r.docs, r.terms)
+	r.postOffBase = v2PostOffBase(r.docs, r.terms)
+	r.postCntBase = v2PostCntBase(r.docs, r.terms)
+	r.tokOffBase = v2TokOffBase(r.docs, r.terms)
+	r.tokCntBase = v2TokCntBase(r.docs, r.terms)
+	p := v2TablesEnd(r.docs, r.terms)
 
 	// 变长区（地址串、词串）紧接在定宽表之后。它们的长度不是定值，
 	// 但 addrOff/termOff 的最后一项 + 串长给出了终点。
@@ -289,8 +309,8 @@ func openV2(buf []byte) (*v2Reader, error) {
 		p += (lastOff + lastCnt) * 4
 	}
 
-	if p > len(buf) {
-		return nil, fmt.Errorf("snapshot truncated: tables need %d bytes, have %d", p, len(buf))
+	if p > size {
+		return nil, fmt.Errorf("snapshot truncated: tables need %d bytes, have %d", p, size)
 	}
 	return r, nil
 }

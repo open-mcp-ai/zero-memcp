@@ -193,6 +193,52 @@ SSH 私钥与 HTTP token 由 root 写入服务端密钥库，配置只引用名�
 
 ---
 
+## 小内存机器（2 GB / 2 核）
+
+能跑，但要把三个开销大的东西按需关掉。先看钱花在哪（140k 篇的库）：
+
+| 什么 | 多少 | 怎么关 |
+| :-- | :-- | :-- |
+| 语义向量 | 573 MB（映射，可回收） | 不配 `[[semantic.provider]]` |
+| BM25 索引快照 | 538 MB（映射，可回收） | `[index] enabled = false` |
+| 树结构（每篇一个块） | ~130 MB 堆 | 同上 |
+| 词关联图 | 邻居表在盘，热时进堆 | `[wordgraph] enabled = false` |
+
+两张 500 MB 是**文件页映射**，不是堆：OS 内存紧张时直接丢弃，下次读再回来。
+所以它们不把机器卡死，只是慢一下。真正要紧的是堆里那 200 MB 级。
+
+一套 2 GB 的配置：
+
+```toml
+[index]
+enabled = true
+# 只索引需要被 recall 的分支；归档流（聊天记录、原始日志）走 read/grep。
+exclude = ["*@main.chat", "*@inbox", "*@main.record"]
+
+[wordgraph]
+enabled = false
+
+# 不写 [[semantic.provider]] = 不加载向量层
+```
+
+这样启动后的常驻在 100 MB 级，recall 仍有 BM25。要更小就把 `[index] enabled`
+也关掉——recall 退回 `grep`，只剩 git 读路径。
+
+### mmap 用不了的时候
+
+9p、部分网络挂载、某些容器与沙箱里 mmap 会直接失败。那里把映射关掉：
+
+```toml
+[index]
+mmap = false
+```
+
+它改成按需 `ReadAt`：查找结构（表 + 词串，~40 MB）进堆，大的倒排表与
+词序列只在命中时读那几个字节。实测同库 3200 次随机查词：mmap 2.0 ms，
+ReadAt 15.6 ms（约 8 倍），堆 22 MB → 40 MB。慢但能跑，而且快照格式不变。
+
+mmap 失败时**不需要**这个开关——它会自动降到 ReadAt 并在日志里说一句。
+
 ## 构建与测试
 
 ```bash

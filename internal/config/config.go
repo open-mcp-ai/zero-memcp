@@ -151,6 +151,36 @@ type IndexConfig struct {
 	// 同步语义，否则「New() 返回后立刻查询」会随机拿到半份索引。
 	Async    bool
 	asyncSet bool
+
+	// Mmap 控制索引快照是否用 mmap 打开。
+	//
+	// 默认**开**（见 UseMmap）。两条路的内存账不同：
+	//
+	//	mmap     查找结构在堆（~22 MB），其余是文件页，OS 可随时丢掉
+	//	ReadAt   查找结构在堆（~40 MB），大段数据按需读，不映射
+	//
+	// 实测 140833 篇 / 538 MB 快照：mmap 打开 49 ms、3200 次随机查词
+	// 2.0 ms；ReadAt 打开 57 ms、15.6 ms（约 8 倍）。所以 mmap 仍是
+	// 默认——它更快，而且内存上不吃亏。
+	//
+	// 这个开关存在的理由是**环境**：9p、部分网络挂载、某些容器与沙箱
+	// 里 mmap 直接失败。那里 ReadAt 是唯一能跑的路。
+	//
+	// 真正的低内存手段是三个，都只需配置：
+	//   1. [index] enabled = false —— 不建索引，recall 退回 grep，
+	//      省掉快照与树结构；
+	//   2. 不配 [[semantic.provider]] —— 不加载向量层（~573 MB）；
+	//   3. [index] include/exclude —— 只索引需要搜的分支。
+	Mmap    bool
+	mmapSet bool
+}
+
+// UseMmap 报告快照是否走 mmap。未显式配置时为 true。
+func (c IndexConfig) UseMmap() bool {
+	if c.mmapSet {
+		return c.Mmap
+	}
+	return true
 }
 
 // AsyncBuild 报告是否后台建索引。未显式配置时为 true。
@@ -551,7 +581,7 @@ var knownKeys = map[string]map[string]bool{
 	"gc":     {"interval": true},
 	"sync":   {"interval": true, "disabled": true},
 	"search": {"body_cache_mb": true},
-	"index":  {"enabled": true, "include": true, "exclude": true, "async": true},
+	"index":  {"enabled": true, "include": true, "exclude": true, "async": true, "mmap": true},
 	"wordgraph": {
 		"enabled": true, "min_df": true, "max_df": true, "min_idf": true, "semantic_min_df": true,
 		"top_k": true, "cooccur_top_k": true, "semantic_top_k": true,
@@ -914,6 +944,12 @@ func ParseFile(raw []byte) (*File, error) {
 		} else if set {
 			f.Index.Async = v
 			f.Index.asyncSet = true
+		}
+		if v, set, verr := booleanIfSet(sec, "[index]", "mmap"); verr != nil {
+			return nil, verr
+		} else if set {
+			f.Index.Mmap = v
+			f.Index.mmapSet = true
 		}
 		if err := f.Index.Validate(); err != nil {
 			return nil, err

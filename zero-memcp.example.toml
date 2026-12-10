@@ -62,6 +62,26 @@ enabled = true
 # exclude = ["BlackEggAI/zero@main.chat", "BlackEggAI/zero@inbox"]
 # include = ["BlackEggAI/zero@ops", "*@main.fact"]
 
+# 快照的读取方式。默认 true（mmap）。
+#
+#   true   文件映射进地址空间。查找结构在堆（~22 MB），其余是文件页，
+#          OS 内存紧张时可以直接丢掉，需要时再读回来。最快。
+#   false  不映射，按需 ReadAt。查找结构在堆（~40 MB），大段数据
+#          （倒排表、词序列）只在命中时读那几个字节。
+#
+# 实测 140833 篇 / 538 MB 快照：mmap 打开 49 ms、3200 次随机查词 2.0 ms；
+# ReadAt 打开 57 ms、15.6 ms（约 8 倍慢）。所以 mmap 是默认——它更快，
+# 内存上也不吃亏。
+#
+# 这个开关是为**环境**留的，不是为了省内存：9p、部分网络挂载、某些容器
+# 与沙箱里 mmap 直接失败。那里 ReadAt 是唯一能跑的路。
+#
+# 真要降内存，动这三个：
+#   1. [index] enabled = false —— 不建索引，recall 退回 grep
+#   2. 不配 [[semantic.provider]] —— 不加载向量层（~573 MB）
+#   3. [index] include / exclude —— 只索引需要搜的分支
+# mmap = true
+
 # 检索性能调优
 [search]
 # 正文缓存预算（MB）。默认 512。设为 0 表示禁用（省内存，但大库 grep 变慢）。

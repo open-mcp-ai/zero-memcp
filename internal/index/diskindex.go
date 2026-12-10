@@ -156,22 +156,164 @@ func (d *diskIndex) close() {
 	}
 }
 
-// openDiskIndex 打开一个 zmb2 快照并 mmap 它。
+// mmap 开关。
+//
+// 它是进程级的部署事实（这台机器的文件系统支不支持 mmap），不是一次调用
+// 的参数，所以放在包里一次设定、全局生效——把它顺着 4 层调用链往下传，
+// 只会让每个中间函数多一个自己用不到的参数。
+//
+// 默认开。关掉之后不走映射，改走 ReadAt 按需读文件（见 fileSource）：
+// 内存只占一个 256 KB 的块，与快照大小无关。
+var noMap atomic.Bool
+
+// SetNoMap 关掉 mmap（进程级，启动时设一次）。
+func SetNoMap(v bool) { noMap.Store(v) }
+
+// NoMapEnabled 报告当前是否关掉了 mmap。
+func NoMapEnabled() bool { return noMap.Load() }
+
+// openSnapshot 把一个快照文件变成 dataSource。
+//
+// 三条路，按优先顺序：
+//
+//  1. mmap——文件页映射进地址空间，读是切片。常驻的只有摸过的页，
+//     内存紧张时 OS 直接丢掉。这是最省的一条。
+//  2. ReadAt——不映射、不整读，查一个词就读那几个字节，加一个
+//     256 KB 的块缓存兜住顺序扫描。mmap 用不了（9p、网络挂载、
+//     容器、盘满）时的正解。
+//  3. 读进堆——最后兜底，整个文件变成一个 []byte。这条路很贵
+//     （538 MB 的活跃对象），只在 1、2 都失败时走，总比启动失败好。
+func openSnapshot(path string) (dataSource, error) {
+	if !noMap.Load() {
+		buf, unmap, err := mmapFile(path)
+		if err == nil {
+			return &mmapSource{buf: buf, unmap: unmap}, nil
+		}
+		// mmap 失败就当场降到 ReadAt，**不往上抛**。
+		//
+		// 上层的反应是「回落到 v1 旧格式」→ ReadBinary 把倒排表解码成
+		// Go 对象（实测 2058 MB，比它想避开的 538 MB 还大四倍）。
+		// mmap 失败几乎总是环境原因，而环境原因不代表这份快照读不了。
+		baseSwapLogf("snapshot: mmap unavailable (%v); reading through ReadAt", err)
+	}
+	if s, err := openFileSource(path); err == nil {
+		return s, nil
+	}
+	return openHeapSource(path)
+}
+
+// openFileSource 用 os.File + ReadAt 打开快照，并把热区（表 + 字符串）读进堆。
+func openFileSource(path string) (dataSource, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil || fi.Size() <= 0 {
+		f.Close()
+		return nil, os.ErrInvalid
+	}
+	s := &fileSource{f: f, n: int(fi.Size())}
+	if err := s.prime(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// prime 把 [0, 词串区末尾) 读进堆。
+//
+// 边界靠与 openV2 同一套偏移公式算出来。宁可把一段不用的字节多读
+// 进堆，也不把布局算两遍——两份布局数学迟早一先一后改动，而症状是
+// 「有的词查得到有的查不到」，比慢可怕得多。所以这里**保守**取到
+// 词串区末尾（postings 的起点），而那之后才是两段大的。
+func (s *fileSource) prime() error {
+	header := make([]byte, v2HeaderSize)
+	if _, err := s.f.ReadAt(header, 0); err != nil {
+		return err
+	}
+	if string(header[:4]) != binV2Magic {
+		return nil // 交给 openV2 报错（它有一致的错误信息）
+	}
+	docs := int(binary.LittleEndian.Uint32(header[8:]))
+	terms := int(binary.LittleEndian.Uint32(header[12:]))
+	if docs < 0 || terms < 0 {
+		return nil
+	}
+
+	// 五个定宽表紧接头部。
+	tablesEnd := v2TablesEnd(docs, terms)
+	if tablesEnd > s.n {
+		return nil
+	}
+	tables := make([]byte, tablesEnd)
+	if _, err := s.f.ReadAt(tables, 0); err != nil {
+		return err
+	}
+	// 两个串区（地址串、词串）的长度由各自最后一项的偏移 + 长度给出。
+	// 那最后一项的偏移就在刚读上来的表里，而长度得去串区里取——两次 4 字节读。
+	addOff := v2AddrsBase(docs, terms)
+	strEnd := addOff
+	if docs > 0 {
+		probe := make([]byte, 4)
+		last := int(binary.LittleEndian.Uint64(tables[v2AddrOffBase(docs)+(docs-1)*8:]))
+		if _, err := s.f.ReadAt(probe, int64(addOff+last)); err != nil {
+			return nil // 热区没预读成，退回按需读：性能差但正确
+		}
+		strEnd = addOff + last + 4 + int(binary.LittleEndian.Uint32(probe))
+	}
+	termOff := strEnd
+	if terms > 0 {
+		probe := make([]byte, 4)
+		last := int(binary.LittleEndian.Uint64(tables[v2TermOffBase(docs, terms)+(terms-1)*8:]))
+		if _, err := s.f.ReadAt(probe, int64(termOff+last)); err != nil {
+			return nil
+		}
+		strEnd = termOff + last + 4 + int(binary.LittleEndian.Uint32(probe))
+	}
+	if strEnd > s.n {
+		return nil
+	}
+
+	s.hot = make([]byte, strEnd)
+	copy(s.hot, tables)
+	if strEnd > tablesEnd {
+		if _, err := s.f.ReadAt(s.hot[tablesEnd:], int64(tablesEnd)); err != nil {
+			s.hot = nil
+			return nil
+		}
+	}
+	return nil
+}
+
+// openHeapSource 把整个文件读进堆（最后兜底）。
+func openHeapSource(path string) (dataSource, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) == 0 {
+		return nil, os.ErrInvalid
+	}
+	return &bytesSource{buf: b}, nil
+}
+
+// openDiskIndex 打开一个 zmb2 快照。
 //
 // 只校验头部与边界（见 openV2）：快照是派生缓存，坏了就重建，
 // 绝不能「读到一半发现不对再返回错误」——那会让调用方拿到
 // 半份正确的检索结果，比整体失败更难查。
 func openDiskIndex(path string) (*diskIndex, error) {
-	buf, unmap, err := mmapFile(path)
+	src, err := openSnapshot(path)
 	if err != nil {
-		return nil, fmt.Errorf("mmap %s: %w", path, err)
+		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
-	rd, err := openV2(buf)
+	rd, err := openV2(src)
 	if err != nil {
-		unmap()
+		src.close()
 		return nil, err
 	}
-	di := &diskIndex{rd: rd, buf: buf, unmap: unmap}
+	di := &diskIndex{rd: rd, unmap: func() { _ = src.close() }}
 	// 地址反查表：140047 次 mmap 内读，约 10 ms。
 	di.addrOf = make(map[string]uint32, rd.countDocs())
 	for i := 0; i < rd.countDocs(); i++ {

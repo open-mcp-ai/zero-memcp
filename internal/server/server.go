@@ -779,6 +779,15 @@ func (s *Server) startDataPlane() {
 	if !s.dataStarted.CompareAndSwap(false, true) {
 		return
 	}
+	// 部署级的 mmap 开关：这台机器的文件系统能不能映射大文件。
+	//
+	// 在数据面启动时设一次，早于任何快照被打开。之所以不把[它]顺着
+	// AttachBase → openDiskIndex → openReadOnly 传，是因为它在一个进程
+	// 里不会变——而不变的参数往下传，只让每个中间函数多一个自己用不上
+	// 的参数。
+	if f := s.cfgFilePtr.Load(); f != nil {
+		index.SetNoMap(!f.Index.UseMmap())
+	}
 	if s.indexEnabled {
 		// 后台构建：[index] async（默认开启，配置驱动的实例）。
 		//

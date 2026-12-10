@@ -14,9 +14,17 @@ package vecindex
 //
 // # 布局
 //
-//	[header 64B][ids][prints][model][rev][padding][vectors: n*dim*4B]
+//	[header 64B][model][rev][ids][prints][padding][vectors: n*dim*4B][sigs: n*w*8B]
 //
 // 向量区按 8 字节对齐（float32 视图要求 4 字节对齐，留余量）。
+// 签名区（见 bitsig.go）同理，紧跟向量区之后。
+//
+// # 版本 1 与 2 共存
+//
+// v1 没有签名区。碰到 v1 **不重建基座**——重建是 573 MB 顺序写，
+// 而为一蹇 18 MB 的派生数据付这个代价不值。读侧碰到 v1 就现算一份
+// 签名放堆（见 loadFromBase），下一轮 SaveRev 自然写成 v2。
+// 所以版本号只升不拒：这就是「派生缓存可以降级使用」的意思。
 //
 // # 生命周期
 //
@@ -37,9 +45,10 @@ import (
 )
 
 const (
-	vecBaseName   = "vecbase.bin"
-	vecBaseMagic  = uint32(0x5a4d5642) // "ZMVB"
-	vecBaseVer    = 1
+	vecBaseName  = "vecbase.bin"
+	vecBaseMagic = uint32(0x5a4d5642) // "ZMVB"
+	// vecBaseVer 是写出的版本；parse 接受 <= 它的全部版本。
+	vecBaseVer    = 2
 	vecBaseHeader = 64
 )
 
@@ -54,8 +63,16 @@ type vecBase struct {
 	// 简化留给真正值得动的地方。
 	prints map[string]string
 	vecs   []float32 // 映射区的视图，不占堆
-	buf    []byte
-	dim    int
+	// sigs 是映射区里的二值签名（见 bitsig.go），同样零拷贝。
+	//
+	// v1 基座里没有这一段，此时为 nil——调用方（loadFromBase）
+	// 会现算一份堆上的。nil 不等于错误。
+	sigs []uint64
+	buf  []byte
+	dim  int
+	// ver 是这份基座文件的格式版本。加载方用它判断要不要顺手升级成
+	// 带签名区的新版本（v1 → v2）。
+	ver int
 }
 
 func basePathOf(dir string) string { return filepath.Join(dir, vecBaseName) }
@@ -91,7 +108,11 @@ func (b *vecBase) parse(dim int, model, rev string) bool {
 	if binary.LittleEndian.Uint32(buf[0:]) != vecBaseMagic {
 		return false
 	}
-	if int(binary.LittleEndian.Uint32(buf[4:])) != vecBaseVer {
+	ver := int(binary.LittleEndian.Uint32(buf[4:]))
+	// 接受旧版本：派生的签名缺失可以现算，不值得为它重建 573 MB。
+	// 但未来版本（ver > 本进程认识的）必须拒——那个布局我们不知道，
+	// 拆出来的偏移全错。
+	if ver < 1 || ver > vecBaseVer {
 		return false
 	}
 	if int(binary.LittleEndian.Uint32(buf[8:])) != dim {
@@ -111,6 +132,7 @@ func (b *vecBase) parse(dim int, model, rev string) bool {
 	idsOff := revOff + revLen
 	printsOff := idsOff + idsLen
 	vecOff := (printsOff + printsLen + 7) &^ 7
+	sigOff := (vecOff + n*dim*4 + 7) &^ 7
 	if idsOff < 0 || printsOff < 0 || vecOff < 0 ||
 		vecOff+int(int64(n)*int64(dim)*4) > len(buf) {
 		return false
@@ -146,6 +168,16 @@ func (b *vecBase) parse(dim int, model, rev string) bool {
 	if len(b.vecs) != n*dim {
 		return false
 	}
+	// 签名区：v2 且长度够才挂。不够就当没有（不报错）——
+	// 一份短了的签名区只会让粗筛少秩，而让整个基座作废会
+	// 把一个可恢复的小问题变成一次 573 MB 重建。
+	if ver >= 2 {
+		w := sigWords(dim)
+		if sigOff+n*w*8 <= len(buf) {
+			b.sigs = bytesAsUint64(buf[sigOff:], n*w)
+		}
+	}
+	b.ver = ver
 	b.dim = dim
 	return true
 }
@@ -221,7 +253,9 @@ func writeBase(dir string, ids []string, vecs []float32, dim int, model, rev str
 	idsOff := revOff + len(rev)
 	printsOff := idsOff + idsLen
 	vecOff := (printsOff + printsLen + 7) &^ 7
-	total := vecOff + n*dim*4
+	sigOff := (vecOff + n*dim*4 + 7) &^ 7
+	sw := sigWords(dim)
+	total := sigOff + n*sw*8
 	buf := make([]byte, total)
 
 	binary.LittleEndian.PutUint32(buf[0:], vecBaseMagic)
@@ -253,6 +287,17 @@ func writeBase(dir string, ids []string, vecs []float32, dim int, model, rev str
 	}
 	for i, v := range vecs {
 		binary.LittleEndian.PutUint32(buf[vecOff+i*4:], math.Float32bits(v))
+	}
+	// 签名区：一边写向量一边算，不再走一遍 573 MB。
+	//
+	// 用 unsafe 视图直接写 uint64 区：这里 buf 刚 make 出来、
+	// 没有任何并发读者，对齐也由 sigOff 的 8 字节对齐保证。
+	sigView := bytesAsUint64(buf[sigOff:], n*sw)
+	if sigView == nil {
+		return fmt.Errorf("writeBase: sig region too short: need %d words", n*sw)
+	}
+	for i := 0; i < n; i++ {
+		sigOf(sigView[i*sw:(i+1)*sw], vecs[i*dim:(i+1)*dim])
 	}
 
 	tmp := basePathOf(dir) + ".tmp"

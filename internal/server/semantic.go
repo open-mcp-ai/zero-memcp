@@ -555,7 +555,9 @@ func (s *Server) buildSemanticIndex(vecDir string, heads map[string]string, cach
 	// protected 是「本轮嵌入失败」的 id：prune 不能把它们当成已删除。
 	protected := make(map[string]bool, len(jobs))
 	var toEmbed []job // 指纹变了或新增的，需要真推理
-	var reused int    // 指纹没变直接复用的
+	// 「可复用的切片拷不回去」不是推理失败，但账上必须归到同一栏。
+	var failed int
+	var reused int // 指纹没变直接复用的
 	start := time.Now()
 
 	// 按内容指纹反查旧向量：指纹 → 任意一个曾有该内容的旧地址。
@@ -605,6 +607,19 @@ func (s *Server) buildSemanticIndex(vecDir string, heads map[string]string, cach
 		s.logf("semantic: %d slice(s) in backoff, skipped this round", skipped)
 	}
 
+	// reuseJob 是一条「不用推理、直接拿旧向量」的切片。
+	//
+	// from 为空的表示自己就有这份向量；非空表示地址变了（改名/换分支），
+	// 向量在旧地址上，要借过来。两者必须分开记：前者的 id 在 cached 里本来就
+	// 有，后者没有——这正是「能不能直接沿用 cached」的判据。
+	type reuseJob struct{ id, fp, from string }
+	var reuseJobs []reuseJob
+
+	// 第一遍：只分拣，不复制。
+	//
+	// 复制是这里唯一昂贵的动作：实测 14 万条 × 1024 维 = 558MB 堆、155 秒
+	// （pprof 2026-12-10，vecindex.(*Index).Add 占全堆 62.8%）。必须在知道
+	// 「到底要不要另建一份索引」之后再付这笔钱，所以分成两遍。
 	for _, j := range jobs {
 		if v, ok := s.semantic.quarantine.Load(j.id); ok {
 			if e, _ := v.(quarantineEntry); e.nextTry.After(now) {
@@ -613,26 +628,24 @@ func (s *Server) buildSemanticIndex(vecDir string, heads map[string]string, cach
 		}
 		fp := fingerprint(j.text)
 		if old, had := cachedPrints[j.id]; had && old == fp && cached != nil && cached.Has(j.id) {
-			// 内容没变：把旧向量原样搬进新索引，零推理开销。
-			if vecs := cached.VectorOf(j.id); vecs != nil {
-				if err := ix.Add(j.id, vecs); err == nil {
-					prints[j.id] = fp
-					reused++
-					continue
-				}
+			// 内容没变，且这个地址自己就有向量。
+			if cached.VectorOf(j.id) != nil {
+				reuseJobs = append(reuseJobs, reuseJob{id: j.id, fp: fp})
+				prints[j.id] = fp
+				reused++
+				continue
 			}
 		}
 		// 地址换了、内容没换：向旧地址借这份向量，同样零推理。
 		// 这一支就是「规整化 / 改名 / 换分支」不重算的根据。
 		if cached != nil {
 			if oldID, ok := byPrint[fp]; ok {
-				if vecs := cached.VectorOf(oldID); vecs != nil {
-					if err := ix.Add(j.id, vecs); err == nil {
-						prints[j.id] = fp
-						reused++
-						reusedByPrint++
-						continue
-					}
+				if cached.VectorOf(oldID) != nil {
+					reuseJobs = append(reuseJobs, reuseJob{id: j.id, fp: fp, from: oldID})
+					prints[j.id] = fp
+					reused++
+					reusedByPrint++
+					continue
 				}
 			}
 		}
@@ -649,10 +662,57 @@ func (s *Server) buildSemanticIndex(vecDir string, heads map[string]string, cach
 		s.logf("semantic: embedding %d thought slices (full build)", len(toEmbed))
 	}
 
+	// ── 全程复用：直接沿用旧索引，一条向量也不复制 ──
+	//
+	// 走到这里说明：没有一条需要推理、没有一条改名、也没有一条被删。
+	// 那么 prints 与 cached 里的 id 集合完全相同，唯一要做的事就是更新指纹表——
+	// 而 cached 本来就是那份 mmap 基座的零拷贝视图（19MB 堆），
+	// 再把它逐条 Add 进一份新建的空索引，得到的东西逐字节相同，代价是 558MB。
+	//
+	// 日志上的形状（修正前）：
+	//
+	//	delta: 140761 reusable, 0 need embed, 0 removed
+	//	semantic: 3 slice(s) reused across renamed paths
+	//	semantic: ready with 140761 vectors (140761 reused, 0 failed) in 155.8s
+	//
+	// 三片改名 → 把十四万条全拷一遍，155 秒 + 558MB，换来零好处。
+	//
+	// 三条必须同时成立，缺一不可：
+	//   1. toEmbed 为空：没有要推理的。
+	//   2. reusedByPrint == 0：没改名。改名不产生 toEmbed，但新地址不在
+	//      cached 里，沿用就等于丢掉它们的向量——症状是「刚改过名的记忆
+	//      语义搜不到」，而 status 一切正常。
+	//   3. len(prints) == cached.Len()：没删。少一条就意味着 prune 该动手，
+	//      而不 prune 会把已删内容的向量永久留在索引里。
+	//
+	// 隔离期跳过的切片会让第 3 条不成立（它们不进 prints），于是落回重建。
+	// 那是故意的：跳过意味着状态不明，不明时不赌。
+	if cached != nil && len(toEmbed) == 0 && reusedByPrint == 0 && len(prints) == cached.Len() {
+		s.semantic.setActive(cached, prints)
+		s.logf("semantic: nothing to embed, nothing renamed, nothing removed; "+
+			"adopting the cached index as-is (%d vectors, 0 copied into the heap)", cached.Len())
+		return nil
+	}
+
+	// 需要另建一份索引：才把可复用的向量拷过去。
+	for _, r := range reuseJobs {
+		src := r.id
+		if r.from != "" {
+			src = r.from
+		}
+		vecs := cached.VectorOf(src)
+		if vecs == nil {
+			failed++
+			continue
+		}
+		if err := ix.Add(r.id, vecs); err != nil {
+			failed++
+		}
+	}
+
 	// 批量嵌入：HTTP 后端（TEI/Ollama）靠一次请求吃多条才能真正
 	// 并发起来——逐条调用会让 5,000+ 片的建索引慢一个量级。
 	// ONNX 后端的 EmbedBatch 是加锁循环，行为不变。
-	var failed int
 	lastSave := time.Now()
 	for i := 0; i < len(toEmbed); i += batchSize {
 		end := i + batchSize

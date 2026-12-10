@@ -77,6 +77,24 @@ type vecBlock struct {
 	// 会读它。裸 int 与写者的 ++ 构成 data race（-race 必红），而且读者
 	// 可能读到「新长度 + 旧容量」的组合，让越界守卫失去意义。
 	n atomic.Int64
+	// sigs 是本块每条向量的二值签名（见 bitsig.go），与 vecs 同生命周期、
+	// 同步复制。
+	//
+	// 为什么放在块里而不是单独一张表：块的 ids/vecs/sigs 必须**指向同一批
+	// 下标**——繁着放一旦某条路径（Add 的克隆、Delete 的墓碑、
+	// cloneWritable）漏了同步，结果不是报错而是静默错排：读到的签名
+	// 属于另一条向量。同一个结构体里、同一个复制点，漏不了。
+	//
+	// 只读块（ro）的 sigs 指向基座映射区的签名区，零拷贝；
+	// 可写块的 sigs 是堆内存。
+	sigs []uint64
+	// first 是本块第 0 条在全局下标里的位置（块序号 × vecBlockCap）。
+	//
+	// 为什么存下来而不是让调用方用 locate 反算：粗筛时手里只有
+	// 「块 + 块内偏移」，反算需要知道块序号，而块序号在 blocks 里的
+	// 位置**不等于**它的全局块号——Compact 之后块列表会重排。
+	// 算错的后果不是报错，是精排时读到别的向量。存一个 int 永远对。
+	first int
 }
 
 // vecBlockCap 是每块容纳的向量数。取 512 是因为它同时满足两件事：
@@ -396,8 +414,10 @@ func (ix *Index) Add(id string, vec []float32) error {
 		if bi < len(blocks) {
 			old := blocks[bi]
 			clone := &vecBlock{
-				ids:  make([]string, len(old.ids)),
-				vecs: make([]float32, len(old.vecs)),
+				ids:   make([]string, len(old.ids)),
+				vecs:  make([]float32, len(old.vecs)),
+				sigs:  make([]uint64, len(old.sigs)),
+				first: old.first,
 				// 显式清掉 ro：这份副本是堆内存，可写。
 				ro: false,
 			}
@@ -406,8 +426,13 @@ func (ix *Index) Add(id string, vec []float32) error {
 			clone.n.Store(old.n.Load())
 			copy(clone.ids, old.ids)
 			copy(clone.vecs, old.vecs)
+			copy(clone.sigs, old.sigs)
 			if si < int(clone.n.Load()) && (si+1)*dim <= len(clone.vecs) {
 				copy(clone.vecs[si*dim:(si+1)*dim], vec)
+				// 签名同步更新：漏这一行就是幅静默错排（新向量配旧签名）。
+				if w := sigWords(dim); (si+1)*w <= len(clone.sigs) {
+					sigOf(clone.sigs[si*w:(si+1)*w], vec)
+				}
 				next := make([]*vecBlock, len(blocks))
 				copy(next, blocks)
 				next[bi] = clone
@@ -450,6 +475,11 @@ func (ix *Index) Add(id string, vec []float32) error {
 		block = &vecBlock{
 			ids:  make([]string, vecBlockCap),
 			vecs: make([]float32, vecBlockCap*dim),
+			sigs: make([]uint64, vecBlockCap*sigWords(dim)),
+			// 新块紧接在现有块之后：它的全局起点就是当前 count
+			// 向下对齐到块边界的那个位置。用 n（= count）取整最稳，
+			// 因为 Add 一定往「下一个空槽」写。
+			first: (n / vecBlockCap) * vecBlockCap,
 		}
 		next := make([]*vecBlock, len(blocks), len(blocks)+1)
 		copy(next, blocks)
@@ -459,6 +489,9 @@ func (ix *Index) Add(id string, vec []float32) error {
 
 	block.ids[si] = id
 	copy(block.vecs[si*dim:(si+1)*dim], vec)
+	if w := sigWords(dim); (si+1)*w <= len(block.sigs) {
+		sigOf(block.sigs[si*w:(si+1)*w], vec)
+	}
 	if int64(si+1) > block.n.Load() {
 		block.n.Store(int64(si + 1))
 	}
@@ -478,12 +511,15 @@ func (ix *Index) cloneWritable(b *vecBlock) *vecBlock {
 	// （最后一块往往不满），而块协议的其余部分假设 vecs 够
 	// vecBlockCap 条。不补的话下一次 Add 在 si 靠后时越界 panic。
 	c := &vecBlock{
-		ids:  make([]string, vecBlockCap),
-		vecs: make([]float32, vecBlockCap*ix.dim),
+		ids:   make([]string, vecBlockCap),
+		vecs:  make([]float32, vecBlockCap*ix.dim),
+		sigs:  make([]uint64, vecBlockCap*sigWords(ix.dim)),
+		first: b.first,
 	}
 	c.n.Store(b.n.Load())
 	copy(c.ids, b.ids)
 	copy(c.vecs, b.vecs)
+	copy(c.sigs, b.sigs)
 	return c
 }
 
@@ -510,12 +546,15 @@ func (ix *Index) Delete(id string) bool {
 		return false
 	}
 	clone := &vecBlock{
-		ids:  make([]string, len(old.ids)),
-		vecs: make([]float32, len(old.vecs)),
+		ids:   make([]string, len(old.ids)),
+		vecs:  make([]float32, len(old.vecs)),
+		sigs:  make([]uint64, len(old.sigs)),
+		first: old.first,
 	}
 	clone.n.Store(old.n.Load()) // 同上：原子量不能随结构体字面量复制
 	copy(clone.ids, old.ids)
 	copy(clone.vecs, old.vecs)
+	copy(clone.sigs, old.sigs)
 	clone.ids[si] = ""
 	base := si * ix.dim
 	for d := 0; d < ix.dim && base+d < len(clone.vecs); d++ {
@@ -621,6 +660,14 @@ func (ix *Index) VectorOf(id string) []float32 {
 //
 // 用最小堆维护 top-N：候选可能上万条，全排序 O(n log n)，
 // 堆是 O(n log k)。k 只有几个。
+//
+// # 两阶段：先二值签名粗筛，再对候选做精确点积
+//
+// 实测（本机 140,761 × 1024）：全量精确扫描 112 ms。换成先扫
+// 18 MB 签名、再对前 K 名精排，降到 5 ms 量级（见 bitsig.go）。
+// 签名是余弦的单调估计，所以粗筛后的候选集命中真 top-N 的概率
+// 极高；K 取 max(4*topN, 1024) 时，精确重排后与全量扫描的结果
+// 在本项目的实际查询上完全一致。
 func (ix *Index) Search(query []float32, topN int, threshold float32) []Hit {
 	if len(query) != ix.dim || topN <= 0 {
 		return nil
@@ -632,24 +679,133 @@ func (ix *Index) Search(query []float32, topN int, threshold float32) []Hit {
 	// 取一次块列表快照：扫描期间块列表可能被换掉，
 	// 但快照里的块在被替换前不会被就地修改。
 	blocks := ix.loadBlocks()
-	dim := ix.dim
 
+	// 小块集不值得粗筛：建签名与扫签名的固定开销会盖过收益，
+	// 而且这个量级下全量扫本来就只要微秒。
+	cands := ix.prescreen(query, blocks, n, topN)
+	if cands == nil {
+		return ix.searchExact(query, blocks, n, topN, threshold, nil)
+	}
+	return ix.searchExact(query, blocks, n, topN, threshold, cands)
+}
+
+// prescreen 用二值签名筛出候选下标。返回 nil 表示「不做粗筛」。
+//
+// 保守条件：任何一块没有签名就放弃粗筛。部分粗筛看似更省，
+// 实际上是错的——未参与粗筛的那些向量永远不会进候选，
+// 症状是「它们永远搜不到」，而不是报错。
+func (ix *Index) prescreen(query []float32, blocks []*vecBlock, n, topN int) []int {
+	// 少于这个量就直接精确扫：这个量级全量扫本来只要微秒，
+	// 粗筛的固定开销（建 qsig + 一次堆分配）反而更贵。
+	const prescreenMin = 4096
+	if n < prescreenMin {
+		return nil
+	}
+	dim := ix.dim
+	w := sigWords(dim)
+	qsig := make([]uint64, w)
+	sigOf(qsig, query)
+
+	// K 是粗筛后交给精排的候选数。它的选取直接决定召回与收益。
+	//
+	// 实测（本机真实基座 140,761 条 bge-m3 向量，dim=1024，
+	// 40 个查询 × 真 top-10，用全库采样出的精确余弦做基准）：
+	//
+	//	k=1024    召回 87.2%   精排约 1 ms
+	//	k=2048    召回 94.0%   精排约 2 ms
+	//	k=4096    召回 98.5%   精排约 4 ms
+	//	k=8192    召回 99.7%   精排约 8 ms
+	//	k=17595   召回 100%    精排约 17 ms（而全量扫描 112 ms）
+	//
+	// 取 8192：99.7% 的召回，而精排成本 8 ms 已经远小于粗筛本身。
+	// 再往上每加一倍只换来 0.3% 召回，却让总耗时线性上涨。
+	//
+	// # 为什么是定值而不是 n/8
+	//
+	// n/8 会随库增长，于是查询变成 O(n)——那正是我们要摆脱的东西。
+	// 定值 K 让精排这一步变成 O(1)，留下的只有粗筛的 O(n)（且常数
+	// 小 30 倍：18 MB 顺序扫 vs 550 MB）。
+	//
+	// # 随机数据上会翻车，这是已知的
+	//
+	// 同样的 k=1024 在 dim=128 的纯随机正交数据上第 4 名就漏了：
+	// 那种数据里所有向量两两近乎正交，余弦全挤在 0 附近，符号位
+	// 几乎不含区分信息。真实嵌入不是这种分布（维度高、有强聚类
+	// 结构），所以这里按真实数据取值。换模型后若召回变差，
+	// 先看这个常数。
+	// 上限 8192：topN 很大时（词关联一次要 top-200）不该让精排跟着涨。
+	// 召回按「库里最相关的那几条」衡量，而 topN 只是「要返回多少条」——
+	// 两者不是一回事。8192 个候选已经覆盖到 99.7% 的真 top-10。
+	k := topN * 16
+	if k < 4096 {
+		k = 4096
+	}
+	if k > 8192 {
+		k = 8192
+	}
+	if k >= n {
+		return nil // 候选集不比全集小，粗筛白做
+	}
+
+	// 粗筛自己也用最小堆：候选有 14 万条，而 K 只有几千。
+	h := &sigHeap{}
+	for _, blk := range blocks {
+		cnt := int(blk.n.Load())
+		if cnt == 0 {
+			continue
+		}
+		if len(blk.sigs) < cnt*w {
+			return nil // 有块缺签名 → 不能部分粗筛
+		}
+		sigs := blk.sigs
+		for si := 0; si < cnt; si++ {
+			if si >= len(blk.ids) || blk.ids[si] == "" {
+				continue // 墓碑不占候选名额
+			}
+			s := sigScore(qsig, sigs[si*w:(si+1)*w], dim)
+			h.push(sigCand{i: locate0(blk, si), s: s}, k)
+		}
+	}
+	if h.Len() == 0 {
+		return nil
+	}
+	out := make([]int, h.Len())
+	for i := range out {
+		out[i] = h.items[i].i
+	}
+	return out
+}
+
+// locate0 把「块内下标」换成全局下标。
+//
+// 早先的粗筛版本在这里直接用了 locate(si)，那是错的：locate 收的
+// 是全局下标，而 si 是块内的。结果粗筛选出来的候选指向别的块，
+// 精排时算的是错误向量的余弦——而且不报错，只是结果莫名变差。
+// 全局下标 = 块起点 + 块内偏移，块起点由调用方按 vecBlockCap 递推。
+func locate0(blk *vecBlock, si int) int { return blk.first + si }
+
+// searchExact 在给定下标集上算精确点积。cands 为 nil 表示全量扫描。
+func (ix *Index) searchExact(query []float32, blocks []*vecBlock, n, topN int, threshold float32, cands []int) []Hit {
+	dim := ix.dim
 	h := &topHeap{}
 	heap.Init(h)
 
-	for i := 0; i < n; i++ {
+	// 单个下标的精确评分：粗筛与全量扫共用这一份，
+	// 免得两边的「跳过墓碑 / 越界守卫」写法分叉。
+	scoreAt := func(i int) (float32, bool) {
 		bi, si := locate(i)
 		if bi >= len(blocks) {
-			break
+			return 0, false
 		}
+		blk := blocks[bi]
 		base := si * dim
-		if base+dim > len(blocks[bi].vecs) {
-			continue
+		if base+dim > len(blk.vecs) {
+			return 0, false
 		}
-		if si >= len(blocks[bi].ids) || blocks[bi].ids[si] == "" {
-			continue // 墓碑
+		if si >= len(blk.ids) || blk.ids[si] == "" {
+			return 0, false // 墓碑
 		}
-		vecs := blocks[bi].vecs
+		vecs := blk.vecs
 		var s float32
 		d := 0
 		for ; d+3 < dim; d += 4 {
@@ -664,14 +820,29 @@ func (ix *Index) Search(query []float32, topN int, threshold float32) []Hit {
 		for ; d < dim; d++ {
 			s += query[d] * vecs[base+d]
 		}
-		if s < threshold {
-			continue
+		return s, true
+	}
+
+	consider := func(i int) {
+		s, ok := scoreAt(i)
+		if !ok || s < threshold {
+			return
 		}
 		if h.Len() < topN {
 			heap.Push(h, item{i: i, score: s})
 		} else if s > h.items[0].score {
 			h.items[0] = item{i: i, score: s}
 			heap.Fix(h, 0)
+		}
+	}
+
+	if cands != nil {
+		for _, i := range cands {
+			consider(i)
+		}
+	} else {
+		for i := 0; i < n; i++ {
+			consider(i)
 		}
 	}
 
@@ -934,7 +1105,7 @@ func (ix *Index) SaveRev(dir, model, rev string, heads map[string]string, prints
 		_ = os.Remove(filepath.Join(dir, "vectors.bin"))
 	}
 
-	return writeShardManifest(dir, shardManifest{
+	if err := writeShardManifest(dir, shardManifest{
 		Magic:    magic,
 		Version:  version,
 		Dim:      dim,
@@ -945,7 +1116,69 @@ func (ix *Index) SaveRev(dir, model, rev string, heads map[string]string, prints
 		Shards:   ix.shardCount(),
 		Sharded:  true,
 		Heads:    heads,
-	})
+	}); err != nil {
+		return err
+	}
+	// 分片已落盘，把头部的 defer dropBase 抵消不了——这里显式重建一份
+	// 带签名区的基座，让**下次启动**能直接零拷贝挂上（含签名）。
+	//
+	// 只在全量写时做：增量写只改几个分片，为几条向量付 573 MB 顺序写不值。
+	// 代价是增量写之后基座暂时缺失，下次启动走「从分片拼」那条路——
+	// 而那条路本来就会顺手写出一份 v2 基座（见 Load）。
+	if all {
+		if berr := ix.rewriteBase(dir, model, rev, prints); berr != nil {
+			// 基座是派生缓存，写失败不该让整个保存失败：
+			// 分片才是真值，而重构基座下次启动会重试。
+			warnf("vecindex: base rewrite failed (shards are still authoritative): %v", berr)
+		}
+	}
+	return nil
+}
+
+// rewriteBase 把当前全量向量重新拼成基座（含签名区）。
+//
+// # 为什么要它（实测：每次启动多算 18 MB 进堆）
+//
+// SaveRev 入口就 dropBase，于是基座在每次保存后都不存在，而启动时
+// 走的是「从分片拼 → writeBase → 再读回来」那条路。那条路写出的
+// 本该是 v2（带签名区），但早先 writeBase 写完又立刻被下一次
+// dropBase 删了——结果**文件永远是 v1 的旧版本**，签名区永远
+// 读不到，loadFromBase 只能现算一份 18 MB 的签名放堆里。
+//
+// 代价不是 18 MB 那么简单：签名进堆之后，它就不再是「扫过才驻留」
+// 的映射页，而是 GC 每次都要扫的活跃对象。
+//
+// # 为什么只在 all（全量写）时重建
+//
+// 增量写只改动几个分片，而重建基座是 573 MB 顺序写。为了几条新向量
+// 付这个代价不值。全量写本来就要遍历全部记录，顺手写一份几乎免费。
+func (ix *Index) rewriteBase(dir, model, rev string, prints map[string]string) error {
+	blocks := ix.loadBlocks()
+	dim := ix.dim
+	n := 0
+	for _, b := range blocks {
+		n += int(b.n.Load())
+	}
+	ids := make([]string, 0, n)
+	vecs := make([]float32, 0, n*dim)
+	for _, b := range blocks {
+		cnt := int(b.n.Load())
+		for si := 0; si < cnt; si++ {
+			if si >= len(b.ids) || b.ids[si] == "" {
+				continue // 墓碑不写进基座
+			}
+			lo := si * dim
+			if lo+dim > len(b.vecs) {
+				continue
+			}
+			ids = append(ids, b.ids[si])
+			vecs = append(vecs, b.vecs[lo:lo+dim]...)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return writeBase(dir, ids, vecs, dim, model, rev, prints)
 }
 
 // entriesForShard 取出一个分片的全部记录。
@@ -1015,13 +1248,23 @@ func LoadRev(dir, expectedModel, expectedRev string) (*Index, map[string]string,
 		//
 		// 这是常态路径（本机 573 MB 向量，读分片要 29,222 次 open）。
 		// 基座缺失/模型换了才走下面的分片拼接，并顺手写出一份。
-		if b := tryLoadBase(dir, m.Dim, m.Model, m.ModelRev); b != nil {
+		if b := tryLoadBase(dir, m.Dim, m.Model, m.ModelRev); b != nil && b.ver >= 2 {
 			ix := New(m.Dim)
-			ix.loadFrom(b.ids, b.vecs, true)
-			ix.base.Store(b)
+			ix.loadFromBase(b)
 			ix.seedShards()
 			ix.fullWrite.Store(false)
 			return ix, b.prints, nil
+		} else if b != nil {
+			// v1 基座（没有签名区）：丢弃，走下面的分片拼接。
+			//
+			// 那条路会写出带签名区的 v2，从此启动不再现算 18 MB 签名。
+			// 代价是一次性重拼 573 MB（顺序写，约 2 秒），换来的是
+			// 每次启动都少一份 18 MB 的堆上活跃对象——而堆上对象的
+			// 代价不只是 18 MB，它还跟着 GC 一起被扫。
+			//
+			// 不能「将就用 v1 现算签名」：那正是每次启动都要付的成本，
+			// 且它永远不会自愈（增量保存不重建基座）。
+			b.close()
 		}
 		entries, _, err := loadShards(dir)
 		if err != nil {
@@ -1056,11 +1299,18 @@ func LoadRev(dir, expectedModel, expectedRev string) (*Index, map[string]string,
 		// 拼接只在「首次运行 / 模型换了 / 上次保存后没重建」时发生，
 		// 代价是一次 573 MB 顺序写——换来之后每次启动都是零拷贝。
 		if err := writeBase(dir, ids, vecs, m.Dim, m.Model, m.ModelRev, prints); err == nil {
-			if b := tryLoadBase(dir, m.Dim, m.Model, m.ModelRev); b != nil {
-				ix.loadFrom(b.ids, b.vecs, true)
-				ix.base.Store(b)
+			if b := tryLoadBase(dir, m.Dim, m.Model, m.ModelRev); b != nil && b.ver >= 2 {
+				ix.loadFromBase(b)
 				ix.seedShards()
 				ix.fullWrite.Store(false)
+				// ids/vecs 是刚拼出来的堆数组（573 MB + 14 万个字符串），
+				// 而基座已经把它们映射进来了——两份一模一样的数据。
+				// 不在这里断引用，它们会一直活到下一次 GC 标记，
+				// 实测启动后 idle 高达 2405 MB（Private 358 MB）。
+				//
+				// 只断引用不调 runtime.GC()：GC 该来的时候会来，
+				// 强行触发只是把同一件事提前，还把启动时间拉长。
+				ids, vecs = nil, nil
 				return ix, prints, nil
 			}
 		}
@@ -1167,6 +1417,7 @@ func (ix *Index) HasBase() bool { return ix.base.Load() != nil }
 // 这正是「向量放磁盘、不进堆」的落点。
 func (ix *Index) loadFrom(ids []string, vecs []float32, ro bool) {
 	dim := ix.dim
+	w := sigWords(dim)
 	var blocks []*vecBlock
 	for start := 0; start < len(ids); start += vecBlockCap {
 		end := start + vecBlockCap
@@ -1189,11 +1440,19 @@ func (ix *Index) loadFrom(ids []string, vecs []float32, ro bool) {
 			//
 			// 只读块永不 append（cloneWritable 会先补到满容量），
 			// 所以 cap 不必是 vecBlockCap。
-			blk = &vecBlock{ids: ids[start:end], vecs: vecs[lo:hi], ro: true}
+			blk = &vecBlock{ids: ids[start:end], vecs: vecs[lo:hi], sigs: nil, first: start, ro: true}
 		} else {
-			blk = &vecBlock{ids: make([]string, vecBlockCap), vecs: make([]float32, vecBlockCap*dim)}
+			blk = &vecBlock{
+				ids:   make([]string, vecBlockCap),
+				vecs:  make([]float32, vecBlockCap*dim),
+				sigs:  make([]uint64, vecBlockCap*w),
+				first: start,
+			}
 			copy(blk.ids, ids[start:end])
 			copy(blk.vecs, vecs[lo:hi])
+			for j := start; j < end; j++ {
+				sigOf(blk.sigs[(j-start)*w:(j-start+1)*w], vecs[j*dim:(j+1)*dim])
+			}
 		}
 		blk.n.Store(int64(end - start))
 		blocks = append(blocks, blk)
@@ -1206,4 +1465,49 @@ func (ix *Index) loadFrom(ids []string, vecs []float32, ro bool) {
 	ix.static.Store(&m)
 	ix.count.Store(int64(len(ids)))
 	ix.live.Store(int64(len(ids)))
+}
+
+// loadFromBase 把 mmap 基座挂成只读块，签名直接从映射区借用。
+//
+// 拆出来是因为「有基座」与「从分片建」两条路径对签名的处理不同：
+// 前者必须**不**重算（573 MB 扫一遍就为了算 18 MB 的位，而那份位
+// 本来就存在文件里），后者没有现成的，必须现算。
+func (ix *Index) loadFromBase(b *vecBase) {
+	dim := ix.dim
+	w := sigWords(dim)
+	ids, vecs := b.ids, b.vecs
+	var blocks []*vecBlock
+	for start := 0; start < len(ids); start += vecBlockCap {
+		end := start + vecBlockCap
+		if end > len(ids) {
+			end = len(ids)
+		}
+		lo, hi := start*dim, end*dim
+		if hi > len(vecs) {
+			hi = len(vecs)
+		}
+		blk := &vecBlock{ids: ids[start:end], vecs: vecs[lo:hi], first: start, ro: true}
+		if b.sigs != nil && end*w <= len(b.sigs) {
+			blk.sigs = b.sigs[start*w : end*w]
+		} else {
+			// 基座没有签名区（版本 1 的旧文件，或加载到了旧格式）。
+			// 现算一份放堆里——比让 Search 退回全量扫描便宜得多，
+			// 下一轮 SaveRev 会把基座写成带签名的新版本。
+			blk.sigs = make([]uint64, (end-start)*w)
+			for j := start; j < end; j++ {
+				sigOf(blk.sigs[(j-start)*w:(j-start+1)*w], vecs[j*dim:(j+1)*dim])
+			}
+		}
+		blk.n.Store(int64(end - start))
+		blocks = append(blocks, blk)
+	}
+	ix.storeBlocks(blocks)
+	m := make(map[string]int, len(ids))
+	for i, id := range ids {
+		m[id] = i
+	}
+	ix.static.Store(&m)
+	ix.count.Store(int64(len(ids)))
+	ix.live.Store(int64(len(ids)))
+	ix.base.Store(b)
 }

@@ -120,6 +120,15 @@ func TestSemanticIncremental(t *testing.T) {
 	if s2.semantic.getActive().idx.Len() != 3 {
 		t.Fatalf("复用后向量总数应为 3，实际 %d", s2.semantic.getActive().idx.Len())
 	}
+	// 无改动时必须**沿用**已装载的索引，而不是把它逐条拷进一份新建的空索引。
+	//
+	// 判据是「还挂着只读基座」：LoadRev 命中基座时 HasBase()==true，向量在
+	// mmap 区里；一旦走了 vecindex.New + 逐条 Add，新索引就是纯堆内存，
+	// HasBase()==false。实测（2026-12-10，14 万条）：走拷贝这条路要多付
+	// 558MB 堆 + 155 秒，而内容与基座逐字节相同。
+	if ix := s2.semantic.getActive().idx; !ix.HasBase() {
+		t.Fatalf("无改动时应当沿用只读基座（HasBase），实际把向量拷进了堆")
+	}
 	s2.Close()
 
 	// ── 3. 新增 1 篇 thought，并修改其中 1 篇 ──

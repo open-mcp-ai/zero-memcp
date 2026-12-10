@@ -19,6 +19,18 @@ func bytesAsFloat32(raw []byte, n int) []float32 {
 
 func mathFloat32bits(v float32) uint32 { return math.Float32bits(v) }
 
+// bytesAsUint64 把一段映射区/缓冲区字节看成 []uint64，不复制。
+//
+// 前提：off 是 8 字节对齐。快照里签名区的起点由 sigOff 的
+// `&^ 7` 保证，写侧 buf 是 make 出来的切片（Go 保证 ≥ 8 字节对齐）。
+// 不对齐在 ARM 上会直接硬件异常，不只是慢。
+func bytesAsUint64(raw []byte, n int) []uint64 {
+	if n <= 0 || len(raw) < n*8 {
+		return nil
+	}
+	return unsafe.Slice((*uint64)(unsafe.Pointer(&raw[0])), n)
+}
+
 // unsafeString 把一段映射区字节包成字符串，不复制。
 //
 // 前提：底层字节的生命周期长于返回的字符串。vecindex 里唯一的

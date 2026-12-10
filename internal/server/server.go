@@ -2780,6 +2780,21 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		if werr != nil {
 			return TermResult{}, werr
 		}
+		// --has <字面量>：只保留正文里真的含这段字面量的命中。
+		//
+		// 用户 2026-12-10 提的形状：「recall 可以在后面添加是否有这个词
+		// 在里面，也可以参与排序，这样省一个 grep」。
+		//
+		// 为什么它必须存在：recall 是按**相关度**排的，稀有精确串会被
+		// 常见词淡掉——实测 `recall GOMEMLIMIT` 首条是一篇根本不含这个词
+		// 的对话。而单独跑 grep 在 14 万篇上要 26 秒到超时。
+		// 两步合一：recall 选候选（有索引、便宜），逐篇核对字面量（精确）。
+		//
+		// 必须在 splitScopes 之前摘掉，否则字面量会被当成查询词。
+		var hasLiteral string
+		if rv, ok := takeFlagValue(rest, "--has"); ok {
+			hasLiteral, rest = rv.val, rv.rest
+		}
 		query, scopes := splitScopes(rest)
 		// 显式点名一条未建索引的分支时，必须报错而不是回「没有命中」。
 		//
@@ -2807,7 +2822,18 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		// 一次取到底（tuningNow 返回值），后续循环里不再读共享状态——
 		// 中途被 `tune` 改掉会让同一个响应用两套门槛，读者无法解释。
 		tn := s.tuningNow(c)
-		hits := idxNow.SearchCoveredReal(query, tn.RecallPool, 0, tn.MinCoverage, s.weightCount, func(addr string) bool {
+		// --has 时把候选池放大。
+		//
+		// RecallPool 默认 12，是给「按意思找」用的：相关度排前 12 条就够。
+		// 而核对字面量需要更多候选才有机会命中——12 条里没有那篇写着
+		// 这个字面量的文件，`--has` 就会回空，调用方据此得出「记忆里没有」。
+		//
+		// 200 是「读起来还便宜」与「够宽」的交点：200 篇 × 1.6 ms ≈ 0.3 秒。
+		pool := tn.RecallPool
+		if hasLiteral != "" && pool < hasLiteralPool {
+			pool = hasLiteralPool
+		}
+		hits := idxNow.SearchCoveredReal(query, pool, 0, tn.MinCoverage, s.weightCount, func(addr string) bool {
 			return allowedHit(addr) && scopeMatch(addr) && windowMatch(addr)
 		}, s.realWordFuncFor(tn.Frag))
 		// fusedScores 记录分数是否已换成 RRF 量纲（见 previewN 处）。
@@ -2884,6 +2910,71 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			})
 			hits = fused
 			fusedScores = true
+		}
+		// --has：逐篇核对字面量，只留下真的含它的命中。
+		//
+		// 放在融合之后：顺序已经是 RRF 名次，过滤不改变相对次序，
+		// 所以留下的仍然是「相关度最高的那几篇里真写了这个字的」。
+		if hasLiteral != "" {
+			// 先并上倒排那一路。
+			//
+			// 为什么不能只靠相关度候选：BM25 是相关性排序，一个稀有精确串
+			// 可能一篇都排不进前 200。实测（2026-12-10）：
+			// `recall GOMEMLIMIT --has GOMEMLIMIT` 回「no matches」——
+			// 而库里确实写着它。调用方据此得出「记忆里没有」，是错的。
+			//
+			// 倒排给的是**超集**（词元包含子串即可，见 TermsContaining），
+			// 不漏；相关度那一路负责排序。两路并起来才既能找到、又排得好。
+			if idx := idxNow; idx != nil {
+				if toks, union, ok := grepNarrow(idx, hasLiteral); ok {
+					seen := make(map[string]bool, len(hits)+8)
+					for _, h := range hits {
+						seen[h.Addr] = true
+					}
+					add := func(addr string) {
+						if addr == "" || seen[addr] {
+							return
+						}
+						// 权限、scope、时间窗与词法路同一套判定。
+						// 少了这一层，--has 就成了绕开 chroot 的读取通道。
+						if !allowedHit(addr) || !scopeMatch(addr) || !windowMatch(addr) {
+							return
+						}
+						seen[addr] = true
+						hits = append(hits, index.Hit{Addr: addr})
+					}
+					if union {
+						for _, tk := range toks {
+							for _, ps := range idx.PostingsOf(tk) {
+								add(ps.Addr)
+							}
+						}
+					} else {
+						// 中文：取最小的一张倒排（与 grep 同一套做法）。
+						// 取交集是错的：正文核对那一步已经保证了精确性，
+						// 这里只需要一个「一定包含全部命中」的超集。
+						var smallest []index.Posting
+						for i, tk := range toks {
+							ps := idx.PostingsOf(tk)
+							if len(ps) == 0 {
+								smallest = nil
+								break
+							}
+							if i == 0 || len(ps) < len(smallest) {
+								smallest = ps
+							}
+						}
+						for _, ps := range smallest {
+							add(ps.Addr)
+						}
+					}
+				}
+			}
+			filtered, ferr := s.filterByLiteral(hits, hasLiteral)
+			if ferr != nil {
+				return TermResult{}, ferr
+			}
+			hits = filtered
 		}
 		// 摘要必须在锁内取完：snippet 读的是 s.treeList()，而 Reload 会在
 		// s.mu.Lock() 里把它整体换掉。在锁外调用等于读一份随时会
@@ -3886,7 +3977,7 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			return TermResult{}, fmt.Errorf("index is disabled on this instance (cold backup node); " +
 				"configure [index] enabled = true in zero-memcp.toml to enable search")
 		}
-		// grep [-i] <pattern> [--scope <tree>]
+		// grep [-i] <pattern> (--scope <tree> | --in <addr>[,<addr>...])
 		//
 		// 正则匹配全文，带上下文。
 		// 模型换 bash 的头号原因就是想搜精确串（比如 "254203716" 或 "BlackEgg"）
@@ -3935,6 +4026,28 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		if countOnly && filesOnly {
 			return TermResult{}, invalidf(nil, "grep: -c and -l cannot be combined (choose count or filenames)")
 		}
+		// --in <addr>[,<addr>...]：只在给定的这几篇里搜。
+		//
+		// 这是 grep 唯一合理的输入形状之一（另一个是 --scope 给一棵树）：
+		// grep 的定位是「这个字面在**这几篇**里的哪一行」，而不是「全库
+		// 哪儿有这个字」。而 --in 的值通常就是上一步 recall 的输出地址。
+		//
+		// 可重复、可逗号分隔：一次给多篇不用写一串 --in。
+		// 必须在 splitScopes 之前摘掉，否则地址会被当成 pattern 的一部分
+		// （splitScopes 把所有非开关词拼成 query）。
+		var inAddrs []string
+		for {
+			rv, ok := takeFlagValue(rest, "--in")
+			if !ok {
+				break
+			}
+			rest = rv.rest
+			for _, part := range strings.Split(rv.val, ",") {
+				if p := strings.Trim(strings.TrimSpace(part), "/"); p != "" {
+					inAddrs = append(inAddrs, p)
+				}
+			}
+		}
 		if bad, ok := unknownFlag(rest); ok {
 			// 以 - 开头的搜索词：必须当搜索词，不能当开关。
 			//
@@ -3953,10 +4066,29 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		}
 		pattern, scopes := splitScopes(rest)
 		if pattern == "" {
-			return TermResult{}, invalidf(nil, "grep syntax: grep [-i] [-c | -l] <pattern> [--scope <tree>]")
+			return TermResult{}, invalidf(nil, "grep syntax: grep [-i] [-c | -l] <pattern> (--scope <tree> | --in <addr>[,<addr>...])")
+		}
+		// 范围必填。
+		//
+		// 2026-12-10 实测：`grep 身份`（无范围，140762 篇里命中 6520 篇）
+		// 26.1 秒；`grep zero` / `grep 我` / `grep a|b` 直接 90 秒超时。
+		// 而同一个词加 `--scope` 收到一棵树（706 篇）是 1.2 秒。
+		//
+		// 所以这不是「限制功能」，是承认 grep 的输入本来就应该有边界：
+		// 「这个字面在**这几篇/这棵树**里的哪一行」。没有边界的 grep 就是
+		// 把 14 万篇正文重读一遍——它永远会超时，超时之后调用方什么也
+		// 不知道。直接拒绝比跑到超时好：至少能告诉它该怎么改。
+		//
+		// 也不提供「全库」开关：那个开关的名字就是「超时」。
+		if len(scopes) == 0 && len(inAddrs) == 0 {
+			return TermResult{}, invalidf(nil,
+				"grep: 必须给搜索范围。全库扫描会读 14 万篇正文（实测 26 秒到 90 秒超时）。\n"+
+					"  grep <pattern> --scope <树>              在一棵树里找\n"+
+					"  grep <pattern> --in <addr>[,<addr>...]   只在这几篇里找（recall 的结果就是地址）\n"+
+					"找「跟这个意思相关的有哪些」用 recall，不要用 grep。")
 		}
 		grepText, grepFound, grepErr := s.execGrepWith(pattern, scopes, c,
-			grepOpts{ignoreCase: ignoreCase, countOnly: countOnly, filesOnly: filesOnly})
+			grepOpts{ignoreCase: ignoreCase, countOnly: countOnly, filesOnly: filesOnly, addrs: inAddrs})
 		if grepErr != nil {
 			return TermResult{}, grepErr
 		}
@@ -4134,6 +4266,66 @@ func (s *Server) snippet(addr, query string, limit int) string {
 //
 // 为什么一次读而不是分别读：block 要经 treeList 遍历 + blob 解压，
 // 两次读就是两次查找（解压有 bodyCache 托底，但树查找没有）。
+// bodyOfAddr 按索引地址取正文。取不到返回 ok=false。
+//
+// 为什么不用 resolveAddr：recall 手里的地址已经带了 project@branch
+// （索引就是这么存的），不需要再走一遍挂载表解析；而且那条路会按
+// 调用方的默认分支改写地址，等于把「这条命中在哪个分支」丢掉。
+func (s *Server) bodyOfAddr(addr string) (string, bool) {
+	project, branch, path, ok := memory.SplitID(addr)
+	if !ok {
+		return "", false
+	}
+	for _, t := range s.treeList() {
+		if t.Project != project || t.Branch != branch {
+			continue
+		}
+		b, found := t.Find(path)
+		if !found {
+			return "", false
+		}
+		raw, err := s.readBlock(b)
+		if err != nil {
+			return "", false
+		}
+		return string(raw), true
+	}
+	return "", false
+}
+
+// filterByLiteral 只留下正文里**真的含**这段字面量的命中。
+//
+// 这是「精确串查找」与「按意思找」的合流点（2026-12-10 用户提议）：
+// recall 先按相关度排出候选，再逐篇核对字面量。一次调用同时回答
+// 「哪条在讲这件事」与「哪条真的写了这个字」——不必再单独跑一趟 grep。
+//
+// 为什么不直接用 BM25 查这个字面量：BM25 是相关性排序，常见词会把
+// 稀有精确串淡掉。实测 `recall GOMEMLIMIT` 的首条是「你 zeromem
+// 权限是 root？」——那个词根本不在文里。核对这一步是精确的。
+//
+// 代价与 grep 同源：读一篇正文约 1.6 ms（见 maxGrepCands 处的实测）。
+// 候选来自 recall 已经排好序的命中，而 `--has` 会把候选池放大到
+// hasLiteralPool，所以这个数是有界的。
+func (s *Server) filterByLiteral(hits []index.Hit, literal string) ([]index.Hit, error) {
+	if len(hits) > maxGrepCands {
+		return nil, invalidf(nil,
+			"recall --has: 候选有 %d 篇，超过上限 %d（逐篇核对正文约 1.6 ms/篇）。\n"+
+				"把查询写得更具体，或用 --scope 把范围收到一棵树。",
+			len(hits), maxGrepCands)
+	}
+	keep := make([]index.Hit, 0, len(hits))
+	for _, h := range hits {
+		body, ok := s.bodyOfAddr(h.Addr)
+		if !ok {
+			continue
+		}
+		if strings.Contains(body, literal) {
+			keep = append(keep, h)
+		}
+	}
+	return keep, nil
+}
+
 func (s *Server) snippetWithProvenance(addr, query string, limit int) (string, string) {
 	var block *memory.Block
 	// 索引地址是 project@branch/path；Tree.Find 接受的是仓库内路径。
@@ -4285,6 +4477,12 @@ type grepOpts struct {
 	ignoreCase bool
 	countOnly  bool
 	filesOnly  bool
+
+	// addrs 是 `--in` 给的具体地址（recall 的结果就是地址）。
+	//
+	// 为什么要有这个而不仅是 --scope：--scope 是「一棵树」，而调用方
+	// 手里常常已经有 recall 返回的那几篇。就那几篇，不需要再猜树。
+	addrs []string
 }
 
 // execGrep 保留原签名（既有调用点与测试不受影响）。
@@ -4344,6 +4542,35 @@ func grepNarrow(idx *index.Index, pattern string) (toks []index.Token, union boo
 	}
 	return nil, false, false
 }
+
+// maxGrepCands 是 grep 允许读的正文篇数上限。
+//
+// 实测（2026-12-10，140762 篇）每篇正文约 **1.6 ms**（读 git 对象 +
+// 解压 + 跑正则），另有约 250 ms 固定开销：
+//
+//	grep -c 的 --scope BlackEggAI/zero@main   706 块   1156 ms
+//	grep -c 的 --scope BlackEggAI/weft@main     8 块    288 ms
+//	grep 身份（全库，6520 块）                          26 s
+//	grep zero / grep $RE（14 万块）                    >90 s 超时
+//
+// 1000 块 ≈ 1.9 秒，是「一次显式精确查找」能接受的边界。
+// 上限取 1000 而不是更高，是因为这个动词的使用者是模型：它在等，
+// 而 26 秒之后调用方那边已经是超时——结果一样是失败，只是白烧了
+// CPU 和用户的一次等待。
+//
+// 注意 706 < 1000：`--scope <一棵树>` 这种正常用法必须留在上限之内。
+// 改这个数之前先量一遍上面那条 scoped 命令。
+//
+// ponytail: 常量不是配置项。它管的是一个该被拒绝的场景，不是一个
+// 值得调的旋钮——真要按机器调，再进 tune。
+const maxGrepCands = 1000
+
+// hasLiteralPool 是 `recall --has` 用的候选池大小。
+//
+// 比 RecallPool（默认 12）大一个数量级：12 条是给「按意思找」用的，
+// 而核对字面量要的是「那篇写着这个字的文件在不在候选里」。
+// 200 × 1.6 ms ≈ 0.3 秒，仍然远低于一次 grep 全扫。
+const hasLiteralPool = 200
 
 func (s *Server) execGrepWith(pattern string, scopes []string, c Caller, opts grepOpts) (string, bool, error) {
 	ignoreCase, countOnly, filesOnly := opts.ignoreCase, opts.countOnly, opts.filesOnly
@@ -4503,6 +4730,78 @@ func (s *Server) execGrepWith(pattern string, scopes []string, c Caller, opts gr
 				}
 			}
 		}
+	}
+
+	// `--in` 给的地址：把候选收到那几篇。
+	//
+	// 判据同时认两种写法，因为调用方手里的地址可能来自 recall（虚拟
+	// 路径，`entities/jian.md`）也可能来自 grep -l / read（带项目与
+	// 分支，`BlackEggAI/zero@main/entities/jian.md`）。两种都是我们自己
+	// 吐出去的，就必须两种都收得回来。
+	//
+	// 认不出的地址必须报错，不能静默当成空结果：调用方会据此得出
+	// 「这几篇里没有这个字」——而真相是地址写错了。这是本仓最贵的一类
+	// 错误（错误结论会一路被引用下去）。
+	if len(opts.addrs) > 0 {
+		want := make(map[string]bool, len(opts.addrs))
+		for _, a := range opts.addrs {
+			want[a] = true
+		}
+		keep := make([]cand, 0, len(opts.addrs))
+		seen := make(map[string]bool, len(opts.addrs))
+		for _, cd := range cands {
+			for _, form := range []string{cd.virt, cd.block.ID()} {
+				if want[form] && !seen[form] {
+					seen[form] = true
+					keep = append(keep, cd)
+				}
+			}
+		}
+		var unknown []string
+		for _, a := range opts.addrs {
+			if !seen[a] {
+				unknown = append(unknown, a)
+			}
+		}
+		if len(unknown) > 0 {
+			return "", false, invalidf(nil,
+				"grep --in: 认不出这些地址：%s\n"+
+					"地址要写成 recall 的输出形状（`entities/jian.md`）或 `project@branch/path`。\n"+
+					"也可能是这张凭证看不到它们——看不见的路径不会出现在候选里。",
+				strings.Join(unknown, ", "))
+		}
+		cands = keep
+	}
+
+	// 代价上限：候选块数。
+	//
+	// 为什么必须有这个上限（2026-12-10 实测，140762 篇）：
+	//
+	//	grep 身份                      26.1 s   （能收窄，但「身份」太常见）
+	//	grep zero                      >90 s 超时（收窄不成，全扫）
+	//	grep 我（单汉字）                >90 s 超时（收窄不成，全扫）
+	//	grep $RE（identity|身份|zero…）  >90 s 超时（正则，收窄不成）
+	//	recall 身份                     0.61 s
+	//
+	// 读一篇正文 + 跑正则大约 0.05ms（并行），2000 篇约 0.1 秒。
+	// 超过这个数就拒绝，而不是慢慢跑——26 秒的调用在调用方那里已经是
+	// 超时，结果一样是失败，只是白烧了 26 秒 CPU 和用户的一次等待。
+	//
+	// 这不是「限制功能」，是承认一件事：**用常见词或正则扫全库，
+	// 不是 grep 该用的场景**。grep 的定位是「这个精确字面量在哪」
+	// （IP、端口、QQ 号、函数名），那些词稀有，倒排收窄后只剩几十篇。
+	// 而「跟我说的这个意思相关的有哪些」是 recall 的活。
+	//
+	// 拒绝比慢好：拒绝会告诉调用方换个做法，慢只是让它等到超时，
+	// 然后什么也不知道。
+	if len(cands) > maxGrepCands {
+		return "", false, fmt.Errorf("grep: 这个模式会扫 %d 篇正文（上限 %d），慢到超时——不是 grep 该用的场景。\n"+
+			"grep 用于「这个精确字面量在哪」：IP、端口、QQ 号、函数名、hash。\n"+
+			"换成：\n"+
+			"  recall <词>                  按意思/相关度找（走倒排+语义，0.6 秒）\n"+
+			"  grep <字面量> --scope <树>    把范围收到一棵树（通常只剩几十篇）\n"+
+			"  read <addr>                 已知地址时直接读全文",
+			len(cands), maxGrepCands)
 	}
 
 	// 并行读盘 + 匹配。

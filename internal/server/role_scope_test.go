@@ -113,7 +113,7 @@ func TestRoleNarrowsSubtreeAcrossAllVerbs(t *testing.T) {
 	if _, e := rawTermWithRole(t, srv, botTok, "read record/chat/1.md", "forum-only"); e == "" {
 		t.Fatal("role 范围外的 read 必须被拒")
 	}
-	for _, cmd := range []string{"grep CHATWORD", "ls", "log", "recall CHATWORD"} {
+	for _, cmd := range []string{"grep CHATWORD --scope BlackEggAI/zero@main.record", "ls", "log", "recall CHATWORD"} {
 		out, e := rawTermWithRole(t, srv, botTok, cmd, "forum-only")
 		if e != "" {
 			t.Fatalf("%s 不该报错（应当只是过滤掉）: %s", cmd, e)
@@ -123,7 +123,7 @@ func TestRoleNarrowsSubtreeAcrossAllVerbs(t *testing.T) {
 		}
 	}
 	// 范围内的内容在这些动词里仍应看得见（否则「收窄」变成了「全禁」）。
-	if out, _ := rawTermWithRole(t, srv, botTok, "grep FORUMWORD", "forum-only"); !strings.Contains(out, "forum/1.md") {
+	if out, _ := rawTermWithRole(t, srv, botTok, "grep FORUMWORD --scope BlackEggAI/zero@main.record", "forum-only"); !strings.Contains(out, "forum/1.md") {
 		t.Fatalf("role 范围内的 grep 命中应保留:\n%s", out)
 	}
 	if out, _ := rawTermWithRole(t, srv, botTok, "recall FORUMWORD", "forum-only"); !strings.Contains(out, "forum/1.md") {
@@ -223,7 +223,7 @@ func TestEmptyRoleDeniesEverything(t *testing.T) {
 		t.Fatal("role 没写到的位置必须拒绝（空 role ≠ 不限制）")
 	}
 	// grep / recall 也要一致：不能只在 read 上拒。
-	if out, _ := rawTermWithRole(t, srv, tok, "grep FORUMWORD", "nothing"); strings.Contains(out, "FORUMWORD") {
+	if out, _ := rawTermWithRole(t, srv, tok, "grep FORUMWORD --scope BlackEggAI/zero@main.record", "nothing"); strings.Contains(out, "FORUMWORD") {
 		t.Fatalf("role 未覆盖的位置不能从 grep 漏出:\n%s", out)
 	}
 }
@@ -306,7 +306,7 @@ func TestRoleViaHTTPHeaderMatchesMCPField(t *testing.T) {
 		t.Fatalf("HTTP 头带 role 必须拦截范围外的读: %s", b)
 	}
 	// 扫库动词也要受同一份限制
-	if _, b := callHdr("grep CHATWORD", "forum-hdr"); strings.Contains(b, "CHATWORD") {
+	if _, b := callHdr("grep CHATWORD --scope BlackEggAI/zero@main.record", "forum-hdr"); strings.Contains(b, "CHATWORD") {
 		t.Fatalf("HTTP 头带 role 不能从 grep 漏出范围外内容: %s", b)
 	}
 	// 伪造未绑定 role 必须被拒

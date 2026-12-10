@@ -119,7 +119,12 @@ func TestGrepAcceptsLiteralStartingWithDash(t *testing.T) {
 	if _, err := callMCP(t, srv, tok, "commit blackegg/me@fact -m seed"); err != nil {
 		t.Fatal(err)
 	}
-	out, err := callMCP(t, srv, tok, `grep -- "--at"`)
+	// 字面量走 vars：termcp 的 cutoff 规则不允许 `--scope X -- "literal"`
+	// 这种「值 + 第二个裸词」的形状（那本来就是要报错的一种写法）。
+	// 而 vars 这条路一直是可用的，也正是当初为「搜以 - 开头的东西」
+	// 准备的入口。
+	out, err := callMCPWithVars(t, srv, tok, `grep $P --scope blackegg/me@fact`,
+		map[string]string{"P": "--at"})
 	if err != nil {
 		t.Fatalf("`grep -- \"--at\"` 应当能搜: %v", err)
 	}

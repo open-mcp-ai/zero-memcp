@@ -61,9 +61,9 @@ var zeroGrammar = term.NewGrammar(dataWordsAreTheCallers([]term.Op{
 		// 加 flag 而不是配置项：排障时要能把联想层单独摘掉看召回本身，
 		// 而配置项要重启。
 		// role 带值（q,a,t），同样不进 Valueless。
-		Flags:     []string{"scope", "all", "json", "before", "after", "older-than", "no-graph", "role"},
+		Flags:     []string{"scope", "all", "json", "before", "after", "older-than", "no-graph", "role", "has"},
 		Valueless: []string{"all", "json", "no-graph"},
-		Usage:     "recall <query> [--scope <tree>] [--role q,a,t] [--before <date>] [--older-than <2h|3d>] [--json] [--no-graph]",
+		Usage:     "recall <query> [--scope <tree>] [--role q,a,t] [--has <literal>] [--before <date>] [--older-than <2h|3d>] [--json] [--no-graph]",
 	},
 	{
 		Name:      "srecall",
@@ -87,7 +87,7 @@ var zeroGrammar = term.NewGrammar(dataWordsAreTheCallers([]term.Op{
 		Name:   "grep",
 		Detail: detail_grep,
 		Kind:   term.KindFlags,
-		Flags:  []string{"scope", "all", "i", "ignore-case", "c", "count", "l", "files-only"},
+		Flags:  []string{"scope", "in", "all", "i", "ignore-case", "c", "count", "l", "files-only"},
 		// DataArgs 1：<pattern> 是数据，不是语法。
 		//
 		// 库内容一大半是命令行开关（--at / --as / --around），而
@@ -99,7 +99,7 @@ var zeroGrammar = term.NewGrammar(dataWordsAreTheCallers([]term.Op{
 		// `grep -- "--at"` 和 `grep $1` + args=["--at"]。
 		// 实测（2026-12-07）：`grep --at` 报错，另两种都能搜到。
 		DataArgs: 1,
-		Usage:    "grep [-i] [-c | -l] <pattern> [--scope <tree>]",
+		Usage:    "grep [-i] [-c | -l] <pattern> (--scope <tree> | --in <addr>[,<addr>...])",
 	},
 	{
 		Name:      "log",

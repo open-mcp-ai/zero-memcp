@@ -13,9 +13,10 @@ import "github.com/open-mcp-ai/termcp/mcp"
 func memTool() mcp.Tool {
 	return mcp.NewTool("mem",
 		mcp.WithDescription("This agent's persistent memory. Accepts one line of DSL:\n"+
-			"  recall <text> [--scope T] semantic search (returns addresses and excerpts)\n"+
+			"  recall <text> [--scope T] [--has L] semantic search; --has keeps only entries whose text contains that literal (exact string lookup in one call)\n"+
 			"  read <addr> [<addr>...]  read full text; accepts multiple addresses\n"+
-			"  grep [-i] [-c|-l] <regex> search full text (-i ignore case, -c count, -l files only)\n"+"  log [N]                  show dates and summaries of the most recent N entries (default 5)\n"+
+			"  grep [-i] [-c|-l] <regex> (--scope T | --in A,B)  find a literal inside one tree or in given entries (-i ignore case, -c count, -l files only)\n"+
+			"  log [N]                  show dates and summaries of the most recent N entries (default 5)\n"+
 			"  ls [date]                list entries for a date\n"+
 			"  put [<tree>] $TEXT       write content to a memory tree (pass content through vars/args, not in the DSL)\n"+
 			"  ref <tree> <addr>        append a reference to existing memory in a tree\n"+

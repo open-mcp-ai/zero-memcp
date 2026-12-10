@@ -110,7 +110,7 @@ func TestIssue6LightweightOutputPipes(t *testing.T) {
 	}
 
 	// ⑥ 未命中时不做截断：不能把「没有命中」这条信息截掉或加工。
-	out, _ = rawTerm(t, srv, tok, "grep zzq-no-such-token-zzq | head 1", nil)
+	out, _ = rawTerm(t, srv, tok, "grep zzq-no-such-token-zzq --scope "+project+" | head 1", nil)
 	if !strings.Contains(out, "no matches") {
 		t.Fatalf("未命中的正文不该被管道加工，实际: %q", out)
 	}

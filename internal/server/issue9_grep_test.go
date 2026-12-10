@@ -132,7 +132,10 @@ mode  = "rwxr-xr-x"
 	}
 
 	// ② chroot 隔离绝不能退化：main 分支下的 secret/hidden.md 不能出现在结果里。
-	allOut, e := rawTerm(t, srv, weftTok, "grep 关键词-UNIQUE9", nil)
+	// 范围必须显式给：全库 grep 已经不提供了（见 maxGrepCands / 范围必填）。
+	// 这里列出这张凭证挂载表里的两棵树，覆盖「兄弟子树不可见」这条。
+	allOut, e := rawTerm(t, srv, weftTok,
+		"grep 关键词-UNIQUE9 --scope BlackEggAI/weft@zero,BlackEggAI/weft@ops", nil)
 	if e != "" {
 		t.Fatalf("全局 grep 失败: %s", e)
 	}

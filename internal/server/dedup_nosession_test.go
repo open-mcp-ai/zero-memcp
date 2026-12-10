@@ -36,7 +36,7 @@ func TestDedupIgnoresSession(t *testing.T) {
 		t.Fatalf("第二次写入失败: %v", err)
 	}
 
-	out, err := callMCP(t, srv, tok, "grep -c ZMNOSESS")
+	out, err := callMCP(t, srv, tok, "grep -c ZMNOSESS --scope blackegg/daily")
 	if err != nil {
 		t.Fatalf("grep 失败: %v", err)
 	}
@@ -59,7 +59,7 @@ func TestDedupDifferentiatesDifferentText(t *testing.T) {
 		t.Fatalf("写入乙失败: %v", err)
 	}
 
-	out, err := callMCP(t, srv, tok, "grep -c ZMDIFF")
+	out, err := callMCP(t, srv, tok, "grep -c ZMDIFF --scope blackegg/daily")
 	if err != nil {
 		t.Fatalf("grep 失败: %v", err)
 	}
@@ -171,7 +171,7 @@ func TestDedupHealsAfterDelete(t *testing.T) {
 		t.Fatalf("删除后重写同一段正文必须成功。判重命中了已删除的陈旧路径会导致写丢失，实际错误: %v", err)
 	}
 
-	gout, err := callMCP(t, srv, tok, "grep -c ZMGHOST")
+	gout, err := callMCP(t, srv, tok, "grep -c ZMGHOST --scope blackegg/daily")
 	if err != nil {
 		t.Fatalf("grep 失败: %v", err)
 	}

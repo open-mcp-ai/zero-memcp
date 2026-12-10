@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/base64"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -23,9 +24,25 @@ import (
 //
 // 返回值里的 hasRef 表示是否真有引用被替换（用于判断是否需要该校验）。
 func expandArgs(cmd string, vars map[string]string, args []string) (string, error) {
+	// vars 的纯数字键并入位置参数。
+	//
+	// 位置参数和命名参数本是两套，但对写调用的人来说「键是数字」就等于
+	// 「这是第 1 个」——想传一个正则或一段正文时，vars={"1":...} 配 cmd 里的
+	// $1 是最自然的写法之一。
+	//
+	// 实测（2026-12-10，Q8 超时）：模型先撞内联 '|' 的语法拒绝，再撞这个
+	// （vars={"1":...} 配 $1 被判成「传了没人用」），60 秒里两次白跑在试
+	// 语法上，最后差几秒没把已知的答案说完。
+	//
+	// 只在 args 没占住那个位置时搬：两边都给同一个位置是笔误，留着让既有
+	// 的「传了没人用」报错指出来，比静默取一个更诚实。
+	vars, posVars := foldNumericVars(vars)
 	tokens := strings.Fields(cmd)
 	usedVar := map[string]bool{}
 	usedArg := map[int]bool{}
+	// 位置参数与数字键分开记：两边都给同一个位置时，args 生效、数字键
+	// 那一份必须仍然算「没人用」，否则它被静默丢掉。
+	usedPos := map[int]bool{}
 
 	out := make([]string, 0, len(tokens))
 	for _, tok := range tokens {
@@ -51,11 +68,20 @@ func expandArgs(cmd string, vars map[string]string, args []string) (string, erro
 			out = append(out, encodePayload(v))
 			continue
 		}
-		if pos <= 0 || pos > len(args) {
-			return "", fmt.Errorf("cmd references $%d, but args has only %d values", pos, len(args))
+		// args 优先：两边都给同一个位置是笔误，让 args 生效并由下面的
+		// 「传了没人用」把 posVars 那一份指出来。
+		if pos > 0 && pos <= len(args) {
+			usedArg[pos] = true
+			out = append(out, encodePayload(args[pos-1]))
+			continue
 		}
-		usedArg[pos] = true
-		out = append(out, encodePayload(args[pos-1]))
+		if v, ok := posVars[pos]; ok {
+			usedPos[pos] = true
+			out = append(out, encodePayload(v))
+			continue
+		}
+		return "", fmt.Errorf("cmd references $%d, but only %d value(s) were supplied (args has %d, vars has %d numeric key(s))",
+			pos, len(args)+len(posVars), len(args), len(posVars))
 	}
 
 	// 传了却没人用的参数必须报错。
@@ -72,7 +98,58 @@ func expandArgs(cmd string, vars map[string]string, args []string) (string, erro
 			return "", fmt.Errorf("args value %d is not referenced by cmd (argument was discarded)", i+1)
 		}
 	}
+	for n := range posVars {
+		if !usedPos[n] {
+			return "", fmt.Errorf("vars value %q is not referenced by cmd (argument was discarded)", strconv.Itoa(n))
+		}
+	}
 	return strings.Join(out, " "), nil
+}
+
+// foldNumericVars 把 vars 里键为纯数字的项搬成位置参数。
+//
+// 不改调用方的 map 与切片：map 是引用类型，就地删键会让调用方手里那份
+// 悄悄少一项；切片追加在容量够时会写进原数组，同样会漏出去。
+func foldNumericVars(vars map[string]string) (map[string]string, map[int]string) {
+	numeric := 0
+	for k := range vars {
+		if _, ok := decimalKey(k); ok {
+			numeric++
+		}
+	}
+	if numeric == 0 {
+		return vars, nil
+	}
+	out := make(map[string]string, len(vars)-numeric)
+	pos := make(map[int]string, numeric)
+	for k, v := range vars {
+		if n, ok := decimalKey(k); ok {
+			pos[n] = v
+			continue
+		}
+		out[k] = v
+	}
+	return out, pos
+}
+
+// decimalKey 判断 vars 的键是不是位置参数写法（"1"、"2"…），返回位置号。
+//
+// 拒绝前导零（"01"）与 "0"：位置从 1 起，接受它们等于让一次写错看起来成功。
+func decimalKey(k string) (int, bool) {
+	if k == "" || (len(k) > 1 && k[0] == '0') {
+		return 0, false
+	}
+	n := 0
+	for _, c := range k {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	if n == 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // parseRef 判断一个词是不是引用。

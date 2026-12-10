@@ -15,8 +15,53 @@ import (
 	"github.com/open-mcp-ai/zero-memcp/internal/memory"
 )
 
-//go:embed static/index.html
+//go:embed static/index.html static/app.css static/i18n.js static/app.js
 var uiFS embed.FS
+
+// uiStaticTypes 是 /ui/static/ 能提供的文件。白名单，不是前缀匹配：
+// 前缀匹配会把 embed 里将来任何一个文件都暴露出去，而「哪些文件该被
+// 浏览器直接取到」是一个应该显式回答的问题。
+var uiStaticTypes = map[string]string{
+	"app.css": "text/css; charset=utf-8",
+	"i18n.js": "application/javascript; charset=utf-8",
+	"app.js":  "application/javascript; charset=utf-8",
+}
+
+// handleUIStatic 提供面板的样式与脚本。
+//
+// 缓存策略与 index.html 一致：no-cache + ETag。
+//
+// 为什么不给长缓存 + 内容哈希文件名：那要在构建时改名并改写 index.html
+// 里的引用，为一个本地面板引入一套资源流水线不划算。而 no-cache 的代价
+// 只是每次多一个 304——ETag 让「回源校验」不重传内容。
+//
+// 踩过的坑（2026-11-29）：整页原先什么缓存头都不发，浏览器按启发式规则
+// 缓存了它，于是「改了前端、服务也重启了，用户看到的还是旧页面」。
+// 拆文件之后同样的坑会在每个文件上各出现一次，所以三个文件都显式设头。
+func (s *Server) handleUIStatic(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimPrefix(r.URL.Path, "/ui/static/")
+	ctype, ok := uiStaticTypes[name]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := uiFS.ReadFile("static/" + name)
+	if err != nil {
+		http.Error(w, "admin panel assets are missing", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", ctype)
+	w.Header().Set("Cache-Control", "no-cache, must-revalidate")
+	sum := sha256.Sum256(data)
+	etag := `"` + hex.EncodeToString(sum[:12]) + `"`
+	w.Header().Set("ETag", etag)
+	if match := r.Header.Get("If-None-Match"); match == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	_, _ = w.Write(data)
+}
 
 // validDayKey 只接受 YYYY-MM-DD。
 //

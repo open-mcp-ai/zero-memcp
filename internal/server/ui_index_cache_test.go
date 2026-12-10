@@ -56,7 +56,7 @@ func TestIndexSendsCacheHeadersAndETag(t *testing.T) {
 // 目录展开去取孩子，一路钻到叶子——首屏上千个请求，浏览器资源耗尽。
 // 那不是懒加载，那是把「一次 11 MB」换成了「一千次请求」。
 func TestPrimeNodesDoesNotDrillIntoBranches(t *testing.T) {
-	raw, err := os.ReadFile("static/index.html")
+	raw, err := os.ReadFile("static/app.js")
 	if err != nil {
 		t.Fatal(err)
 	}

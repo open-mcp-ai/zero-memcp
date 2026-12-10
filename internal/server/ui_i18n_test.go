@@ -8,14 +8,14 @@ import (
 	"testing"
 )
 
-// uiCatalog 从内联的 index.html 里抠出三份语言目录。
+// uiCatalog 从 i18n.js 里抠出三份语言目录。
 //
-// 面板是单文件（CSS/JS/目录全内联在一个 embed 里），所以这里用标记定位，
-// 而不是把目录搬成单独的 JSON 再嵌回去——搬出去会多一次读文件、多一处
-// 可能不同步的地方。
+// 目录和引擎在同一个文件里（目录是数据，引擎读它），但目录仍用标记
+// 定位而不是直接 eval：这里要的是「三份字典的键集一致」，解析 JSON
+// 比执行脚本可靠得多。
 func uiCatalog(t *testing.T) map[string]map[string]string {
 	t.Helper()
-	data, err := uiFS.ReadFile("static/index.html")
+	data, err := uiFS.ReadFile("static/i18n.js")
 	if err != nil {
 		t.Fatalf("读 index.html: %v", err)
 	}
@@ -117,7 +117,7 @@ func TestUICatalogLanguagesMatch(t *testing.T) {
 // "tree.heads"，运行时 t() 会回退成键名本身显示在屏幕上——
 // 不报错，也不崩，只是界面上一块写着 tree.heads。
 func TestUICatalogEveryMarkedKeyExists(t *testing.T) {
-	data, err := uiFS.ReadFile("static/index.html")
+	data, err := uiFS.ReadFile("static/i18n.js")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -18,6 +18,7 @@ func (s *Server) uiMux(mux *http.ServeMux) {
 	mux.HandleFunc("/ui/login", s.handleUILogin)
 	mux.HandleFunc("/ui/logout", s.handleUILogout)
 	mux.HandleFunc("/ui/password", s.handleUIPassword)
+	mux.HandleFunc("/ui/static/", s.handleUIStatic)
 	mux.HandleFunc("/ui/api/", s.handleUIAPI)
 }
 

@@ -23,7 +23,7 @@ import (
 // 结构断言而不是行为断言：前端没有可单测的入口，这里能做的是钉住形状。
 // 真正的行为验证在真实实例上做（分层请求实测 73B/658B/312B/178B）。
 func TestUITreeIsLazyAndCollapsed(t *testing.T) {
-	raw, err := os.ReadFile("static/index.html")
+	raw, err := os.ReadFile("static/app.js")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/open-mcp-ai/zero-memcp/internal/manifest"
 	"github.com/open-mcp-ai/zero-memcp/internal/memory"
 )
 
@@ -201,6 +202,15 @@ func roundTime(path string) time.Time {
 		// 路径上已经有的时间必须取出来用——这正是日期优先布局的意义。
 		stem := strings.TrimSuffix(strings.TrimSuffix(dirBaseName(path), ".meta"), ".md")
 		if !isRoundDirName(stem) {
+			// 文件名里没有时刻（新布局：<内容哈希>.md）。时间只能退到
+			// 槽目录那一级——日期 + 槽号 × 槽宽。
+			//
+			// 不这么做，同一天的所有条目都塌到 00:00:00：log 按时间排序
+			// 就变成了按路径排序（下面这段注释说的正是同一个症状）。
+			// 新布局把文件名换成哈希之后，槽目录成了路径上唯一的时刻。
+			if s, ok := slotOf(path); ok {
+				return d.Add(time.Duration(s) * manifest.DefaultSpan)
+			}
 			return d
 		}
 		base = stem
@@ -226,3 +236,43 @@ func roundTime(path string) time.Time {
 //
 // 不读文件：日期优先布局的全部意义就是时间 O(1) 可得。取不到返回零值，
 // 调用方回落到日期那一级。
+
+// slotOf 从路径里取出槽号（日期目录下面那一级，形如 023）。
+//
+// 槽宽与写入侧同一个常量（manifest.DefaultSpan），不各写一份——
+// 两边不一致的话，读出来的时刻会系统性地偏移。
+func slotOf(path string) (int, bool) {
+	// path 可能是槽目录本身，也可能是槽里的一个文件——两种都认。
+	base := dirBaseName(path)
+	if !isSlotName(base) {
+		dir := path
+		if i := strings.LastIndex(strings.TrimSuffix(path, "/"), "/"); i > 0 {
+			dir = path[:i]
+		} else {
+			return 0, false
+		}
+		base = dirBaseName(dir)
+	}
+	if !isSlotName(base) {
+		return 0, false
+	}
+	n := int((base[0]-'0')*100 + (base[1]-'0')*10 + (base[2] - '0'))
+	max := int(24*time.Hour/manifest.DefaultSpan) - 1
+	if n < 0 || n > max {
+		return 0, false
+	}
+	return n, true
+}
+
+// isSlotName 判断一个目录名是不是槽号（三位数字）。
+func isSlotName(s string) bool {
+	if len(s) != 3 {
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}

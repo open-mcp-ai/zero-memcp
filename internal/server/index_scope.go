@@ -256,7 +256,9 @@ type indexCounters struct {
 // 所以改 classifyContent 的判据时**必须**把这个版本号加一。
 // 代价是一次全量重建（这里 15,795 文件约 25 秒），换的是
 // 「改了就是改了」。
-const classifyVersion = "v4"
+// v5：新布局的 node/ 整棵树不进索引（classifyContent 里那条前缀判断）。
+// 不加这一步，旧快照会被原样采用，74,569 个辅助节点 JSON 一条都挡不住。
+const classifyVersion = "v5"
 
 func (s *Server) indexScopeFingerprint() string {
 	var inc, exc []string

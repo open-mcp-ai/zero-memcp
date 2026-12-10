@@ -396,6 +396,18 @@ func classifyContent(project, path string, data []byte, mode gitstore.Mode) (pol
 		return pol, false, true
 	}
 
+	// node/ 是新布局的辅助节点树（node/blob/<hash>.json 记出处、
+	// node/chain/<id>.json 记链），不是记忆正文。
+	//
+	// 为什么必须在这里挡：新布局下一棵库里 node/ 有 74,569 个 JSON，
+	// 而原文只有 65,438 份。放进去的后果不是「多几条」，是**召回里
+	// 一半命中是出处记录和链表**——搜一句话先命中「谁写的」。
+	// 与 .meta 的道理完全相同，只是新布局把它从一个旁挂文件
+	// 变成了一棵目录树。
+	if strings.HasPrefix(path, "node/") {
+		return pol, false, true
+	}
+
 	if !strings.HasSuffix(path, ".md") {
 		// 非 Markdown 一律不是规则。
 		// 可执行脚本再「可执行」也只是工具，不是给模型的指令。

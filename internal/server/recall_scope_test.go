@@ -70,7 +70,7 @@ func TestGrepScopeActuallyFilters(t *testing.T) {
 		t.Fatalf("put beta: %v", err)
 	}
 
-	out, err := callMCP(t, srv, tok, "grep zzz-grep --scope blackegg/me@fact/alpha")
+	out, err := callMCP(t, srv, tok, inTree(srv, "grep zzz-grep --scope blackegg/me@fact/alpha"))
 	if err != nil {
 		t.Fatalf("grep: %v", err)
 	}
@@ -79,7 +79,7 @@ func TestGrepScopeActuallyFilters(t *testing.T) {
 	}
 
 	// 分层
-	out, err = callMCP(t, srv, tok, "grep zzz-grep --scope blackegg/me@fact/alpha||blackegg/me@fact/beta")
+	out, err = callMCP(t, srv, tok, inTree(srv, "grep zzz-grep --scope blackegg/me@fact/alpha||blackegg/me@fact/beta"))
 	if err != nil {
 		t.Fatalf("grep 分层 scope 报错：%v", err)
 	}

@@ -18,11 +18,12 @@ func TestExpandArgsNumericVarsAsPositional(t *testing.T) {
 }
 
 func TestExpandArgsNumericVarsMixed(t *testing.T) {
-	got, err := expandArgs("grep $RE --scope $2", map[string]string{"RE": "a|b", "2": "p@main"}, nil)
+	// 这条只测变量替换，不碰服务端：字符串本身要是一个合法命令形状。
+	got, err := expandArgs("grep $RE --in $2", map[string]string{"RE": "a|b", "2": "p@main"}, nil)
 	if err != nil {
 		t.Fatalf("命名键与数字键应当共存: %v", err)
 	}
-	want := "grep " + encodePayload("a|b") + " --scope " + encodePayload("p@main")
+	want := "grep " + encodePayload("a|b") + " --in " + encodePayload("p@main")
 	if got != want {
 		t.Errorf("got %q want %q", got, want)
 	}

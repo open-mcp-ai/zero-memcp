@@ -87,7 +87,7 @@ var zeroGrammar = term.NewGrammar(dataWordsAreTheCallers([]term.Op{
 		Name:   "grep",
 		Detail: detail_grep,
 		Kind:   term.KindFlags,
-		Flags:  []string{"scope", "in", "all", "i", "ignore-case", "c", "count", "l", "files-only"},
+		Flags:  []string{"in", "all", "i", "ignore-case", "c", "count", "l", "files-only"},
 		// DataArgs 1：<pattern> 是数据，不是语法。
 		//
 		// 库内容一大半是命令行开关（--at / --as / --around），而
@@ -99,7 +99,7 @@ var zeroGrammar = term.NewGrammar(dataWordsAreTheCallers([]term.Op{
 		// `grep -- "--at"` 和 `grep $1` + args=["--at"]。
 		// 实测（2026-12-07）：`grep --at` 报错，另两种都能搜到。
 		DataArgs: 1,
-		Usage:    "grep [-i] [-c | -l] <pattern> (--scope <tree> | --in <addr>[,<addr>...])",
+		Usage:    "grep [-i] [-c | -l] <pattern> --in <addr>[,<addr>...]",
 	},
 	{
 		Name:      "log",

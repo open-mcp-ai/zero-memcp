@@ -31,13 +31,13 @@ func TestGrepParallelKeepsStableOrder(t *testing.T) {
 		t.Fatalf("commit: %v", err)
 	}
 
-	first, err := callMCP(t, srv, tok, "grep "+marker+" --scope blackegg/me@fact")
+	first, err := callMCP(t, srv, tok, inTree(srv, "grep "+marker+" --scope blackegg/me@fact"))
 	if err != nil {
 		t.Fatalf("grep: %v", err)
 	}
 	// 连跑多次，顺序必须完全一样。
 	for i := 0; i < 6; i++ {
-		again, gerr := callMCP(t, srv, tok, "grep "+marker+" --scope blackegg/me@fact")
+		again, gerr := callMCP(t, srv, tok, inTree(srv, "grep "+marker+" --scope blackegg/me@fact"))
 		if gerr != nil {
 			t.Fatalf("grep run %d: %v", i, gerr)
 		}
@@ -48,7 +48,7 @@ func TestGrepParallelKeepsStableOrder(t *testing.T) {
 	}
 
 	// -c 的计数也必须稳定，且等于实际命中块数。
-	cnt, err := callMCP(t, srv, tok, "grep -c "+marker+" --scope blackegg/me@fact")
+	cnt, err := callMCP(t, srv, tok, inTree(srv, "grep -c "+marker+" --scope blackegg/me@fact"))
 	if err != nil {
 		t.Fatalf("grep -c: %v", err)
 	}
@@ -90,7 +90,7 @@ func TestGrepReadsEachBlockOnce(t *testing.T) {
 		}
 	})
 
-	if _, err := callMCP(t, srv, tok, "grep "+marker+" --scope blackegg/me@fact"); err != nil {
+	if _, err := callMCP(t, srv, tok, inTree(srv, "grep "+marker+" --scope blackegg/me@fact")); err != nil {
 		t.Fatalf("grep: %v", err)
 	}
 

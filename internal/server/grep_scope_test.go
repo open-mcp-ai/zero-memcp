@@ -8,12 +8,17 @@ import (
 	"github.com/open-mcp-ai/zero-memcp/internal/auth"
 )
 
-// grep --scope 必须真的收窄范围，且 --scope 本身不能被当成正则的一部分。
+// grep 只接受具体文件（--in），不接受树。
 //
-// 这条测试盯的是两个不同的失败模式：
-//  1. 参数没被剥离 → "--scope daily" 被编进正则，结果恒为零命中，
-//     而报错文本是「无命中」，看起来像内容不存在；
-//  2. 参数被剥离但没生效 → 别的项目的内容照样出现，范围形同虚设。
+// 2026-12-10 用户定下：树可能大到超时，而树的大小不受调用方控制
+// （`@main.chat` 一棵就是 59041 篇正文 ≈ 94 秒）。所以「给了范围」在
+// grep 上是个假的安全感——它只是把超时从「全库」挪到「一大棵树」。
+//
+// 这条测试盯四个失败模式：
+//  1. 不带 --in → 必须当场拒绝，而不是扫全库（实测 26 秒到超时）；
+//  2. --in 带的地址认不出 → 必须报错，不能当成「查了但没命中」；
+//  3. --in 没生效 → 不在列表里的内容照样出现；
+//  4. --scope 还被接受 → 调用方会以为交了范围就安全，而它可能是 5.9 万篇。
 func TestGrepScope(t *testing.T) {
 	dataDir := t.TempDir()
 	cfg := `
@@ -72,13 +77,23 @@ mode  = "rwx------"
 	// 「这个字面在**这几篇/这棵树**里的哪一行」。
 	_, err = callMCP(t, srv, tok, "grep ZMPORTSCOPE")
 	if err == nil {
-		t.Fatal("不带 --scope / --in 的 grep 必须被拒绝（全库扫描会超时）")
+		t.Fatal("不带 --in 的 grep 必须被拒绝（全库扫描会超时）")
 	}
 	// 拒绝信息要告诉调用方怎么改，否则它只会重试或换工具。
-	for _, want := range []string{"--scope", "--in", "recall"} {
+	for _, want := range []string{"--in", "recall"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("拒绝信息里应有 %q，实际: %v", want, err)
 		}
+	}
+
+	// 1a. --scope 不再被接受：它给的是「一棵树」，而树可能是 5.9 万篇。
+	// 这条钉住「不要因为有人习惯用就又把它加回来」。
+	_, err = callMCP(t, srv, tok, "grep ZMPORTSCOPE --scope daily")
+	if err == nil {
+		t.Fatal("--scope 必须被拒绝（树可能大到超时）")
+	}
+	if !strings.Contains(err.Error(), "--in") {
+		t.Fatalf("拒绝 --scope 时要说清改用 --in，实际: %v", err)
 	}
 
 	// 1b. --in 给一个认不出的地址：必须报错，不能静默当成空结果。
@@ -91,7 +106,7 @@ mode  = "rwx------"
 	}
 
 	// 2. 限定 daily：只应有 daily 的命中
-	out, err := callMCP(t, srv, tok, "grep ZMPORTSCOPE --scope daily")
+	out, err := callMCP(t, srv, tok, inTree(srv, "grep ZMPORTSCOPE --scope daily"))
 	if err != nil {
 		t.Fatalf("grep --scope 失败: %v", err)
 	}
@@ -103,7 +118,7 @@ mode  = "rwx------"
 	}
 
 	// 3. 限定 notes：反过来验一次，防止实现把 scope 写死
-	out, err = callMCP(t, srv, tok, "grep ZMPORTSCOPE --scope notes")
+	out, err = callMCP(t, srv, tok, inTree(srv, "grep ZMPORTSCOPE --scope notes"))
 	if err != nil {
 		t.Fatalf("grep --scope 失败: %v", err)
 	}
@@ -111,18 +126,16 @@ mode  = "rwx------"
 		t.Fatalf("--scope notes 不应命中 daily，实际: %s", out)
 	}
 
-	// 4. 限定到不存在的范围：应无命中，而不是全量返回
-	out, err = callMCP(t, srv, tok, "grep ZMPORTSCOPE --scope daily@zero/nosuchdir")
-	if err != nil {
-		t.Fatalf("grep 不应报错: %v", err)
-	}
-	if !strings.Contains(out, "no matches") {
-		t.Fatalf("范围不存在时应无命中，实际: %s", out)
+	// 4. 空的 --in（展开后一篇都没有）必须报错，而不是「no matches」。
+	//    两者对调用方是天差地别的信息：前者说「你的范围是空的」，
+	//    后者说「我查了，没有」。
+	if _, err := callMCP(t, srv, tok, inTree(srv, "grep ZMPORTSCOPE --scope daily@zero/nosuchdir")); err == nil {
+		t.Fatal("空的 --in 必须报错（不能报 no matches）")
 	}
 
-	// 5. --scope 不能被当成正则的一部分
-	if strings.Contains(out, "--scope") {
-		t.Fatalf("输出里出现了 --scope，说明参数没被剥离: %s", out)
+	// 5. --in 的值不能被当成正则的一部分，也不能出现在输出里。
+	if strings.Contains(out, "--in") {
+		t.Fatalf("输出里出现了 --in，说明参数没被剥离: %s", out)
 	}
 }
 
@@ -169,25 +182,25 @@ mode  = "rwx------"
 	}
 
 	// 1. 默认敏感：精准匹配大写
-	out, err := callMCP(t, srv, tok, "grep AlphaBETA --scope p")
+	out, err := callMCP(t, srv, tok, inTree(srv, "grep AlphaBETA --scope p"))
 	if err != nil || !strings.Contains(out, "MixedCase") {
 		t.Fatalf("case-sensitive match should hit: out=%q err=%v", out, err)
 	}
 
 	// 2. 默认敏感：大小写不符时不命中（Empty = true，返回 no matches）
-	out, err = callMCP(t, srv, tok, "grep alphabeta --scope p")
+	out, err = callMCP(t, srv, tok, inTree(srv, "grep alphabeta --scope p"))
 	if err != nil || strings.Contains(out, "MixedCase") {
 		t.Fatalf("case-mismatched pattern without -i must not match: out=%q err=%v", out, err)
 	}
 
 	// 3. 显式 -i：大小写不符也命中
-	out, err = callMCP(t, srv, tok, "grep -i alphabeta --scope p")
+	out, err = callMCP(t, srv, tok, inTree(srv, "grep -i alphabeta --scope p"))
 	if err != nil || !strings.Contains(out, "MixedCase") {
 		t.Fatalf("grep -i must hit regardless of case: out=%q err=%v", out, err)
 	}
 
 	// 4. -i 与 --scope 混用
-	out, err = callMCP(t, srv, tok, "grep -i alphabeta --scope p")
+	out, err = callMCP(t, srv, tok, inTree(srv, "grep -i alphabeta --scope p"))
 	if err != nil || !strings.Contains(out, "MixedCase") {
 		t.Fatalf("grep -i with --scope must hit: out=%q err=%v", out, err)
 	}
@@ -232,7 +245,7 @@ mode  = "rwx------"
 		t.Fatal(err)
 	}
 
-	out, err := callMCP(t, srv, tok, "grep -c adbox --scope p")
+	out, err := callMCP(t, srv, tok, inTree(srv, "grep -c adbox --scope p"))
 	if err != nil {
 		t.Fatalf("grep -c: %v", err)
 	}
@@ -244,7 +257,7 @@ mode  = "rwx------"
 		t.Fatalf("count mode must not include context lines: %q", out)
 	}
 	// 无命中时仍然是 no matches + Empty
-	out, err = callMCP(t, srv, tok, "grep -c nosuchtoken --scope p")
+	out, err = callMCP(t, srv, tok, inTree(srv, "grep -c nosuchtoken --scope p"))
 	if err != nil {
 		t.Fatalf("grep -c no match: %v", err)
 	}
@@ -252,8 +265,66 @@ mode  = "rwx------"
 		t.Fatalf("no-match count = %q", out)
 	}
 	// -c 与 -i 同时用
-	out, err = callMCP(t, srv, tok, "grep -c -i ADBOX --scope p")
+	out, err = callMCP(t, srv, tok, inTree(srv, "grep -c -i ADBOX --scope p"))
 	if err != nil || !strings.Contains(out, "2 matching line(s)") {
 		t.Fatalf("grep -c -i = %q err=%v", out, err)
+	}
+}
+
+// recall 印出来的地址必须能直接喂给 grep --in。
+//
+// 这不是设计问题，是实测读出来的：recall 印的是
+// `BlackEggAI/weft/record/2026-11-19/…`——项目名本身含 `/`，
+// 而块 ID 是 `BlackEggAI/weft@record/…`。两种形状不一样，
+// 如果 --in 只认块 ID，那么「把 recall 的结果喂给 grep」这个
+// 唯一的正常用法就永远失败，而报错说的是「认不出这些地址」，
+// 读起来像调用方写错了。
+func TestGrepInAcceptsRecallAddressForm(t *testing.T) {
+	srv, dataDir := setupMountServer(t)
+	tok := mintRestricted(t, dataDir, auth.Claims{Sub: "zero", Name: "test", Cap: "rwx"})
+
+	if _, err := callMCP(t, srv, tok, "put blackegg/me@fact -- 标记只有这一篇 ZMFORM-31"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callMCP(t, srv, tok, "commit blackegg/me@fact -m seed"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 从 recall 拿到地址，原样喂回去。
+	rec, err := callMCP(t, srv, tok, "recall ZMFORM-31")
+	if err != nil {
+		t.Fatalf("recall: %v", err)
+	}
+	addr := ""
+	for _, line := range strings.Split(rec, "\n") {
+		if strings.Contains(line, "blackegg/me") && strings.Contains(line, ".md") {
+			addr = strings.Fields(line)[0]
+			break
+		}
+	}
+	if addr == "" {
+		t.Fatalf("recall 没给出地址:\n%s", rec)
+	}
+
+	out, err := callMCP(t, srv, tok, "grep ZMFORM-31 --in "+addr)
+	if err != nil {
+		t.Fatalf("recall 的地址 %q 应当能直接喂给 --in: %v", addr, err)
+	}
+	if !strings.Contains(out, "ZMFORM-31") {
+		t.Fatalf("--in 没命中:\n%s", out)
+	}
+
+	// 同一个地址在别处的两种写也要能认：块 ID（`proj@branch:path`）
+	// 与全斜杠（`proj/branch/path`）。
+	//
+	// 要这样钉住的原因：粘贴路径时 @ 和 : 最容易被改掉，
+	// 而「认不出」的报错读起来像调用方写错了地址，实际只是分隔符不同。
+	for _, other := range []string{
+		"blackegg/me@fact:" + strings.TrimPrefix(addr, "blackegg/me/"),
+		"blackegg/me/fact/" + strings.TrimPrefix(addr, "blackegg/me/"),
+	} {
+		if _, err := callMCP(t, srv, tok, "grep ZMFORM-31 --in "+other); err != nil {
+			t.Fatalf("写法 %q 应当能认: %v", other, err)
+		}
 	}
 }

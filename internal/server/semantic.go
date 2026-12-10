@@ -1426,3 +1426,71 @@ func (s *Server) semanticRouteLabel() string {
 	}
 	return "unknown"
 }
+
+// blockExistsIgnoringVisibility 判一个地址在库里是否真的存在——不看 cap、
+// 不看 role、不看挂载子树。
+//
+// 与 blockExists 分开的原因：grep --in 要区分两种「认不出」
+//
+//	地址根本不存在                         → 写错了，必须报错
+//	地址存在，只是这张凭证/这个 role 看不见 → 静默跳过
+//
+// 第二种是合法的：调用方常把整棵树展开成 --in（`ls --scope <树>` 的
+// 输出），而那棵树里可能有一部分它无权看。把「无权看」报成「写错」，
+// 会让「只给我能看的那几篇」这种正当请求整个失败。
+//
+// 只有被拒的地址才会走到这里，所以不担心常见路径的代价。
+func (s *Server) blockExistsIgnoringVisibility(addr string, c Caller) bool {
+	// 带项目/分支的写法：绕过可见性，直接看树里有没有这个路径。
+	if strings.Contains(addr, "@") {
+		if proj, br, p, err := s.parseBranchAddr(addr); err == nil {
+			return s.pathExistsInTree(proj, br, p)
+		}
+	}
+	// 虚拟路径：只能靠调用方自己的挂载表反解——别的凭证看见的虚拟路径
+	// 对它本来就没有意义。
+	proj, br, p, err := s.resolveAddr(addr, c)
+	if err == nil && s.pathExistsInTree(proj, br, p) {
+		return true
+	}
+	// 斜杠写法：项目名本身可能含 `/`，切不出边界，只能拿每篇自己的 ID
+	// 反过来拼出这个形状去比。
+	for _, t := range s.snapshotTrees() {
+		for _, b := range t.Blocks {
+			if slashAddr(b.ID()) == addr {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// slashAddr 把块 ID（`proj@branch:path`）转成全斜杠写法
+// （`proj/branch/path`）。
+//
+// 为什么需要第三形状：块 ID 用 `@` 分项目与分支、用 `:` 分分支与路径，
+// 两个符号都容易在粘贴时被改掉（编辑器、聊天软件、人自己顺手）。
+// 全斜杠是这份数据在别处最常被写成样子，所以随手写的那版也要能认。
+//
+// 项目名自己含 `/`（`BlackEggAI/weft`），所以这个转换只能单向往回对账，
+// 不能反解——除非拿候选来比。
+func slashAddr(id string) string {
+	at := strings.Index(id, "@")
+	if at < 0 {
+		return ""
+	}
+	rest := strings.Replace(id[at+1:], ":", "/", 1)
+	return id[:at] + "/" + rest
+}
+
+func (s *Server) pathExistsInTree(proj, br, p string) bool {
+	for _, t := range s.snapshotTrees() {
+		if t.Project != proj || t.Branch != br {
+			continue
+		}
+		if _, found := t.Find(p); found {
+			return true
+		}
+	}
+	return false
+}

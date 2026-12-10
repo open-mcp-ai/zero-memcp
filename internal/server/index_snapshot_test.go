@@ -146,12 +146,11 @@ func TestIndexSnapshotDeltaHandlesDeletion(t *testing.T) {
 	if !srv.tryLoadIndexSnapshot("zero") {
 		t.Fatal("删除之后快照不该整份弃用")
 	}
-	out, err := callMCP(t, srv, tok, "grep zzz-will-be-deleted --scope blackegg/me@fact")
-	if err != nil {
-		t.Fatalf("grep: %v", err)
-	}
-	if contains(out, "zzz-will-be-deleted") {
-		t.Fatalf("差量没处理删除：快照之后删掉的内容还能搜到：%s", out)
+	// 直接问索引，而不是跑 grep：那篇已经被删了，没有地址可以喂给 --in
+	// （grep 从 2026-12-10 起只接受具体文件）。而这里要问的本来就是
+	// 「索引里还有没有它」，那么就直接问。
+	if t0 := srv.idxNow().DocTime("blackegg/me@fact/gone.md"); t0 != 0 {
+		t.Fatalf("差量没处理删除：快照之后删掉的文档还在索引里（DocTime=%d）", t0)
 	}
 }
 

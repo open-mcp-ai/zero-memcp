@@ -291,7 +291,7 @@ turn's directory), which is why it can be moved to the end of the output without
 `
 
 const detail_grep = `
-grep [-i] [-c | -l] <pattern> (--scope <tree> | --in <addr>[,<addr>...])
+grep [-i] [-c | -l] <pattern> --in <addr>[,<addr>...]
 
 Search full text with a regular expression and surrounding lines.
 

@@ -117,7 +117,7 @@ func TestRefreshPathKeepsIndexConsistent(t *testing.T) {
 	if _, err := callMCP(t, srv, tok, "write blackegg/me@fact:toolbox.md -- marker-write-beta"); err != nil {
 		t.Fatalf("rewrite: %v", err)
 	}
-	out, err = callMCP(t, srv, tok, "grep marker-write-alpha --scope blackegg/me@fact")
+	out, err = callMCP(t, srv, tok, inTree(srv, "grep marker-write-alpha --scope blackegg/me@fact"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestRefreshPathKeepsIndexConsistent(t *testing.T) {
 	if _, err := callMCP(t, srv, tok, "delete blackegg/me@fact:toolbox.md"); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	out, err = callMCP(t, srv, tok, "grep marker-write-beta --scope blackegg/me@fact")
+	out, err = callMCP(t, srv, tok, inTree(srv, "grep marker-write-beta --scope blackegg/me@fact"))
 	if err != nil {
 		t.Fatal(err)
 	}

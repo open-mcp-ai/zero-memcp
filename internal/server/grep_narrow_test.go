@@ -35,7 +35,7 @@ func TestGrepNarrowMatchesFullScan(t *testing.T) {
 
 	for _, pat := range []string{"水位", "迁移", "快照", "索引基座", "中文分词", "完全不同的内容",
 		"term", "termcp", "head", "mmap", "2G"} {
-		res, err := s.execTermVars("grep "+pat+" --scope daily@main", nil, nil, Viewer{}, c)
+		res, err := s.execTermVars(inTree(s, "grep "+pat+" --scope daily@main"), nil, nil, Viewer{}, c)
 		if err != nil {
 			t.Fatalf("grep %q: %v", pat, err)
 		}
@@ -50,7 +50,7 @@ func TestGrepNarrowMatchesFullScan(t *testing.T) {
 		if s.idxNow() != nil {
 			t.Fatalf("索引没摘掉，全扫根本没测到")
 		}
-		res2, err2 := s.execTermVars("grep "+pat+" --scope daily@main", nil, nil, Viewer{}, c)
+		res2, err2 := s.execTermVars(inTree(s, "grep "+pat+" --scope daily@main"), nil, nil, Viewer{}, c)
 		s.publishTrees(s.treeList(), idx)
 		if err2 != nil {
 			t.Fatalf("grep fullscan %q: %v", pat, err2)

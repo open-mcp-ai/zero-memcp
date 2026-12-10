@@ -42,8 +42,9 @@ func TestPositionalWordsTakeReferences(t *testing.T) {
 		{"recall $1", []string{"位置词测试"}, "位置词测试"},
 		// grep <pattern>：这条一直能用（DataArgs 1 早就声明了），
 		// 钉住它是为了「改白名单时别把它弄坏」。
-		// grep 现在必须带范围，所以这里也带上（钉的是位置词，不是范围）。
-		{"grep $1 --scope " + strings.SplitN(addr, "/", 2)[0], []string{"位置词测试"}, "位置词测试"},
+		// grep 只接受具体文件，所以位置词直接就是上一步 put 返回的地址
+		// （钉的是位置词能不能当参数，不是范围）。
+		{"grep $1 --in " + addr, []string{"位置词测试"}, "位置词测试"},
 		// help <verb>：动词名也是数据。
 		{"help $1", []string{"read"}, "read <addr>"},
 	}

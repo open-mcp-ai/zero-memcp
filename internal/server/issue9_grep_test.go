@@ -114,7 +114,7 @@ mode  = "rwxr-xr-x"
 	})
 
 	// ① grep @ops 必须带上可定位地址，绝不允许出现空的 `--  --`。
-	out, e := rawTerm(t, srv, weftTok, "grep 关键词-UNIQUE9 --scope BlackEggAI/weft@ops", nil)
+	out, e := rawTerm(t, srv, weftTok, inTree(srv, "grep 关键词-UNIQUE9 --scope BlackEggAI/weft@ops"), nil)
 	if e != "" {
 		t.Fatalf("grep @ops 失败: %s", e)
 	}
@@ -135,7 +135,7 @@ mode  = "rwxr-xr-x"
 	// 范围必须显式给：全库 grep 已经不提供了（见 maxGrepCands / 范围必填）。
 	// 这里列出这张凭证挂载表里的两棵树，覆盖「兄弟子树不可见」这条。
 	allOut, e := rawTerm(t, srv, weftTok,
-		"grep 关键词-UNIQUE9 --scope BlackEggAI/weft@zero,BlackEggAI/weft@ops", nil)
+		inTree(srv, "grep 关键词-UNIQUE9 --scope BlackEggAI/weft@zero,BlackEggAI/weft@ops"), nil)
 	if e != "" {
 		t.Fatalf("全局 grep 失败: %s", e)
 	}
@@ -147,7 +147,7 @@ mode  = "rwxr-xr-x"
 	}
 
 	// ③ -l / --files-only 只列文件路径，每块一行，不含正文字面行。
-	lOut, e := rawTerm(t, srv, weftTok, "grep -l 关键词-UNIQUE9 --scope BlackEggAI/weft@ops", nil)
+	lOut, e := rawTerm(t, srv, weftTok, inTree(srv, "grep -l 关键词-UNIQUE9 --scope BlackEggAI/weft@ops"), nil)
 	if e != "" {
 		t.Fatalf("grep -l 失败: %s", e)
 	}
@@ -158,7 +158,7 @@ mode  = "rwxr-xr-x"
 		!strings.Contains(lOut, "ops/ports/8080.md") {
 		t.Fatalf("grep -l 应列出两份命中文件:\n%s", lOut)
 	}
-	lLongOut, e := rawTerm(t, srv, weftTok, "grep --files-only 关键词-UNIQUE9 --scope BlackEggAI/weft@ops", nil)
+	lLongOut, e := rawTerm(t, srv, weftTok, inTree(srv, "grep --files-only 关键词-UNIQUE9 --scope BlackEggAI/weft@ops"), nil)
 	if e != "" || lLongOut != lOut {
 		t.Fatalf("--files-only 应与 -l 完全等价: err=%q\n-l=%q\n--files-only=%q", e, lOut, lLongOut)
 	}

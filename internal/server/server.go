@@ -3977,14 +3977,24 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			return TermResult{}, fmt.Errorf("index is disabled on this instance (cold backup node); " +
 				"configure [index] enabled = true in zero-memcp.toml to enable search")
 		}
-		// grep [-i] <pattern> (--scope <tree> | --in <addr>[,<addr>...])
+		// grep [-i] [-c|-l] <pattern> --in <addr>[,<addr>...]
 		//
 		// 正则匹配全文，带上下文。
 		// 模型换 bash 的头号原因就是想搜精确串（比如 "254203716" 或 "BlackEgg"）
 		// 而 BM25 不擅长这类纯符号/专有名词。给它原生的 grep，它就不用换工具。
 		//
-		// --scope 收窄搜索范围：记忆树大了之后，不分范围的全量扫
-		// 会把命中堆到与本次无关的项目上。
+		// # 只接受具体文件，不接受树（2026-12-10 用户定下）
+		//
+		// 早先这里是 `--scope <tree>`。但树能大到什么程度不由调用方控制：
+		// `--scope BlackEggAI/zero@main.chat` 是 59041 篇正文，按实测
+		// 1.6 ms/篇算是 94 秒——仍然超时。所以「给了范围」在 grep 上是个
+		// 假的安全感：它只是把超时从「全库」挪到「一大棵树」。
+		//
+		// 唯一可控的输入是**具体文件**：一篇的正文就那么多，几篇加起来
+		// 仍然是几篇。而调用方手里通常已经有这些地址——上一句 recall 的输出。
+		//
+		// 需要「在一棵树里找」时两步走：先 `recall ... --scope <树>` 拿候选
+		// 地址（走索引，快），再 `grep ... --in <那些地址>`。
 		//
 		// 未知选项必须报错：`grep -c . zero-agi` 早先会把 "-c" 编进正则，
 		// 最后返回 "no matches"——调用方据此得出「库里没有」，而事实只是参数错了。
@@ -4028,9 +4038,9 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 		}
 		// --in <addr>[,<addr>...]：只在给定的这几篇里搜。
 		//
-		// 这是 grep 唯一合理的输入形状之一（另一个是 --scope 给一棵树）：
-		// grep 的定位是「这个字面在**这几篇**里的哪一行」，而不是「全库
-		// 哪儿有这个字」。而 --in 的值通常就是上一步 recall 的输出地址。
+		// 这是 grep 唯一接受的输入形状：grep 的定位是「这个字面在**这几篇**
+		// 里的哪一行」，而不是「哪儿有这个字」。而 --in 的值通常就是上一步
+		// recall 的输出地址。
 		//
 		// 可重复、可逗号分隔：一次给多篇不用写一串 --in。
 		// 必须在 splitScopes 之前摘掉，否则地址会被当成 pattern 的一部分
@@ -4057,34 +4067,39 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 			//
 			// 判据：不在白名单里的、看起来像开关的 token，**第一个**就是搜索词。
 			// 不靠白名单反过来列（开关只会越来越多），而是默认它是字面量。
-			// 真要搜的东西正好叫 -i / -c / -l 时，用 --scope 之外的办法：
-			// 写 `grep \-i` 或 `grep "(-i)"`——正则本来就是调用方的表达手段。
+			// 真要搜的东西正好叫 -i / -c / -l 时，用 vars 传：`grep $P --in <addr>`。
 			return TermResult{}, invalidf(nil,
-				"grep: unknown flag %q (supported: --scope, -i, -c, -l, --files-only). "+
-					"To search for a literal that starts with '-', put it after a `--`: `grep -- \"--at\"`",
+				"grep: unknown flag %q (supported: --in, -i, -c, -l, --files-only). "+
+					"To search for a literal that starts with '-', pass it through vars: `grep $P --in <addr>`",
 				bad)
+		}
+		// --scope 不再是合法输入：树的大小不受调用方控制，而「一大棵树」
+		// 与「全库」在代价上没有区别（实测 @main.chat = 59041 篇 ≈ 94 秒）。
+		// 报错要说清替代做法，否则调用方会以为只是写法问题，换棵树再试一次。
+		if hasFlag(rest, "--scope") {
+			return TermResult{}, invalidf(nil,
+				"grep: 不接受 --scope（树可能大到超时：@main.chat 就是 59041 篇正文 ≈ 94 秒）。\n"+
+					"grep 只接受具体文件，两步走：\n"+
+					"  1) recall <词> --scope <树>     先拿到候选地址\n"+
+					"  2) grep <pattern> --in <地址>   只在那几篇里找")
 		}
 		pattern, scopes := splitScopes(rest)
 		if pattern == "" {
-			return TermResult{}, invalidf(nil, "grep syntax: grep [-i] [-c | -l] <pattern> (--scope <tree> | --in <addr>[,<addr>...])")
+			return TermResult{}, invalidf(nil, "grep syntax: grep [-i] [-c | -l] <pattern> --in <addr>[,<addr>...]")
 		}
-		// 范围必填。
+		// 范围必填，且只能是具体文件。
 		//
-		// 2026-12-10 实测：`grep 身份`（无范围，140762 篇里命中 6520 篇）
+		// 2026-12-10 实测（140762 篇）：`grep 身份`（无范围，命中 6520 篇）
 		// 26.1 秒；`grep zero` / `grep 我` / `grep a|b` 直接 90 秒超时。
-		// 而同一个词加 `--scope` 收到一棵树（706 篇）是 1.2 秒。
+		// 而 706 篇是 1.2 秒——所以代价完全由**篇数**决定，而篇数只有
+		// 「具体文件」这个形状才受调用方控制。
 		//
-		// 所以这不是「限制功能」，是承认 grep 的输入本来就应该有边界：
-		// 「这个字面在**这几篇/这棵树**里的哪一行」。没有边界的 grep 就是
-		// 把 14 万篇正文重读一遍——它永远会超时，超时之后调用方什么也
-		// 不知道。直接拒绝比跑到超时好：至少能告诉它该怎么改。
-		//
-		// 也不提供「全库」开关：那个开关的名字就是「超时」。
-		if len(scopes) == 0 && len(inAddrs) == 0 {
+		// 直接拒绝比跑到超时好：至少能告诉它该怎么改。
+		if len(inAddrs) == 0 {
 			return TermResult{}, invalidf(nil,
-				"grep: 必须给搜索范围。全库扫描会读 14 万篇正文（实测 26 秒到 90 秒超时）。\n"+
-					"  grep <pattern> --scope <树>              在一棵树里找\n"+
+				"grep: 必须给具体文件。全库扫描会读 14 万篇正文（实测 26 秒到 90 秒超时）。\n"+
 					"  grep <pattern> --in <addr>[,<addr>...]   只在这几篇里找（recall 的结果就是地址）\n"+
+					"要在一棵树里找：先 recall <词> --scope <树>，再把它的地址喂给 --in。\n"+
 					"找「跟这个意思相关的有哪些」用 recall，不要用 grep。")
 		}
 		grepText, grepFound, grepErr := s.execGrepWith(pattern, scopes, c,
@@ -4734,14 +4749,29 @@ func (s *Server) execGrepWith(pattern string, scopes []string, c Caller, opts gr
 
 	// `--in` 给的地址：把候选收到那几篇。
 	//
-	// 判据同时认两种写法，因为调用方手里的地址可能来自 recall（虚拟
-	// 路径，`entities/jian.md`）也可能来自 grep -l / read（带项目与
-	// 分支，`BlackEggAI/zero@main/entities/jian.md`）。两种都是我们自己
-	// 吐出去的，就必须两种都收得回来。
+	// 认三种写法，因为三种都可能是我们自己吐出去的东西：
+	//
+	//   entities/jian.md                            虚拟路径（树内相对）
+	//   BlackEggAI/zero@main/entities/jian.md        块 ID（带 @）
+	//   BlackEggAI/zero/main/entities/jian.md        块 ID 的斜杠写法（带 /）
+	//
+	// 第三种是 recall 实际印出来的形状——不是设计出来的，是读实测输出
+	// 读出来的：`recall 竹简` 印 `BlackEggAI/weft/record/2026-11-19/…`，
+	// 而项目名本身含 `/`（`BlackEggAI/weft`），所以不能靠切字符串猜
+	// project/branch 的边界，只能拿候选自己的 ID 反过来拼出这个形状去比。
 	//
 	// 认不出的地址必须报错，不能静默当成空结果：调用方会据此得出
 	// 「这几篇里没有这个字」——而真相是地址写错了。这是本仓最贵的一类
 	// 错误（错误结论会一路被引用下去）。
+	//
+	// 但「认不出」要分两种，否则会误报：
+	//
+	//   地址根本不存在                 → 报错（写错了）
+	//   地址存在，但被权限/role/--scope 挡住了 → 静默跳过（看不见不是写错）
+	//
+	// 第二种是合法的：调用方常把整棵树展开成 --in（`ls --scope <树>` 的
+	// 输出），而那棵树里可能有一部分它无权看。把它当「写错」报错，会让
+	// 「只给我能看的那几篇」这种正当请求直接失败。
 	if len(opts.addrs) > 0 {
 		want := make(map[string]bool, len(opts.addrs))
 		for _, a := range opts.addrs {
@@ -4750,7 +4780,11 @@ func (s *Server) execGrepWith(pattern string, scopes []string, c Caller, opts gr
 		keep := make([]cand, 0, len(opts.addrs))
 		seen := make(map[string]bool, len(opts.addrs))
 		for _, cd := range cands {
-			for _, form := range []string{cd.virt, cd.block.ID()} {
+			id := cd.block.ID()
+			for _, form := range []string{cd.virt, id, slashAddr(id)} {
+				if form == "" {
+					continue
+				}
 				if want[form] && !seen[form] {
 					seen[form] = true
 					keep = append(keep, cd)
@@ -4759,7 +4793,11 @@ func (s *Server) execGrepWith(pattern string, scopes []string, c Caller, opts gr
 		}
 		var unknown []string
 		for _, a := range opts.addrs {
-			if !seen[a] {
+			if seen[a] {
+				continue
+			}
+			// 看不见：库里到底有没有这篇？
+			if !s.blockExistsIgnoringVisibility(a, c) {
 				unknown = append(unknown, a)
 			}
 		}

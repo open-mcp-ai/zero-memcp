@@ -18,7 +18,7 @@ round [<tree>] $ROUND        write a whole turn at once: {"q":…,"a":…,"t":[�
 ref <tree> <addr>            add a reference to existing memory in a tree without copying its content
 recall <text> [--scope T] [--role q,a,t] [--has L]  search; --role picks a turn layer; --has keeps only entries containing that literal
 read <addr> [<addr>...]     read full text; a turn's directory gives the whole turn (q + a + reasoning)
-grep [-i|-c|-l] <re> (--scope T | --in A,B)  find a literal inside a tree or in given entries (-i ignore case, -c count, -l files only)
+grep [-i|-c|-l] <re> --in A,B  find a literal in the given entries (-i ignore case, -c count, -l files only); get the addresses from recall
 log [N] [--scope <tree>]    timeline of recent turns (--session <id>: one conversation)
 ls [date] [--since D --until D]   list memories, one line per turn, for a day or a range
 trees <project>[@<branch>]  view the tree directory

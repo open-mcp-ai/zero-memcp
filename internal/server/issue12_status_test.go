@@ -50,7 +50,7 @@ func TestIssue12MissAndDenialAreMachineReadable(t *testing.T) {
 	// read 走地址解析后的未命中、grep/recall 走索引未命中、ls 走日期筛选未命中。
 	for _, cmd := range []string{
 		"read blackegg/me@zero:1999-01-01/000000.000000-0-nobody.md",
-		"grep zzq-no-such-token-zzq --scope blackegg/me@zero",
+		inTree(srv, "grep zzq-no-such-token-zzq --scope blackegg/me@zero"),
 		"recall zzq-no-such-token-zzq",
 		"ls 1999-01-01",
 	} {

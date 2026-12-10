@@ -89,11 +89,11 @@ func TestRefreshPathMatchesFullRebuild(t *testing.T) {
 	// 索引坏了（该加的没加、该删的没删）这里就会变。
 	searchableView := func(t *testing.T) string {
 		t.Helper()
-		out, err := callMCP(t, srv, tok, "grep 正文 --scope "+proj+"@"+br)
+		out, err := callMCP(t, srv, tok, inTree(srv, "grep 正文 --scope "+proj+"@"+br))
 		if err != nil {
 			t.Fatalf("grep: %v", err)
 		}
-		count, err := callMCP(t, srv, tok, "grep -c 正文 --scope "+proj+"@"+br)
+		count, err := callMCP(t, srv, tok, inTree(srv, "grep -c 正文 --scope "+proj+"@"+br))
 		if err != nil {
 			t.Fatalf("grep -c: %v", err)
 		}
@@ -271,7 +271,7 @@ func TestRefreshPathAddsBrandNewFile(t *testing.T) {
 	}
 
 	// 索引里也必须能搜到。
-	out, err := callMCP(t, srv, tok, "grep "+marker+" --scope "+proj+"@"+br)
+	out, err := callMCP(t, srv, tok, inTree(srv, "grep "+marker+" --scope "+proj+"@"+br))
 	if err != nil {
 		t.Fatalf("grep: %v", err)
 	}

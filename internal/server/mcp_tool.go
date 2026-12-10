@@ -15,7 +15,7 @@ func memTool() mcp.Tool {
 		mcp.WithDescription("This agent's persistent memory. Accepts one line of DSL:\n"+
 			"  recall <text> [--scope T] [--has L] semantic search; --has keeps only entries whose text contains that literal (exact string lookup in one call)\n"+
 			"  read <addr> [<addr>...]  read full text; accepts multiple addresses\n"+
-			"  grep [-i] [-c|-l] <regex> (--scope T | --in A,B)  find a literal inside one tree or in given entries (-i ignore case, -c count, -l files only)\n"+
+			"  grep [-i] [-c|-l] <regex> --in A,B  find a literal in the given entries (-i ignore case, -c count, -l files only); get the addresses from recall\n"+
 			"  log [N]                  show dates and summaries of the most recent N entries (default 5)\n"+
 			"  ls [date]                list entries for a date\n"+
 			"  put [<tree>] $TEXT       write content to a memory tree (pass content through vars/args, not in the DSL)\n"+

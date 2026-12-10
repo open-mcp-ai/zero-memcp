@@ -15,8 +15,7 @@ func memTool() mcp.Tool {
 		mcp.WithDescription("This agent's persistent memory. Accepts one line of DSL:\n"+
 			"  recall <text> [--scope T] semantic search (returns addresses and excerpts)\n"+
 			"  read <addr> [<addr>...]  read full text; accepts multiple addresses\n"+
-			"  grep [-i] [-c|-l] <regex> search full text (-i ignore case, -c count, -l files only)\n"+
-			"  log [N]                  show dates and summaries of the most recent N entries (default 5)\n"+
+			"  grep [-i] [-c|-l] <regex> search full text (-i ignore case, -c count, -l files only)\n"+"  log [N]                  show dates and summaries of the most recent N entries (default 5)\n"+
 			"  ls [date]                list entries for a date\n"+
 			"  put [<tree>] $TEXT       write content to a memory tree (pass content through vars/args, not in the DSL)\n"+
 			"  ref <tree> <addr>        append a reference to existing memory in a tree\n"+
@@ -30,7 +29,9 @@ func memTool() mcp.Tool {
 			"search for exact strings (IP, port, QQ number, function name) -> grep;\n"+
 			"ask \"what was I working on recently?\" -> log.\n"+
 			"If the first word is the name of a downstream MCP, pass the rest through unchanged."),
-		mcp.WithString("cmd", mcp.Description("DSL command line, e.g. 'recall napcat' or 'put $TEXT'. Pass content in vars/args and reference it with $NAME / $1; a reference must occupy a whole word.")),
+		mcp.WithString("cmd", mcp.Description("DSL command line, e.g. 'recall napcat' or 'put $TEXT'. Pass content in vars/args and reference it with $NAME / $1; a reference must occupy a whole word.\n"+
+			"A pattern containing '|' MUST go through vars/args: '|' is a pipeline separator, so `grep a|b` is split before substitution. "+
+			"Write `grep $RE` with vars={\"RE\":\"a|b\"}, never `grep a|b` inline.")),
 		mcp.WithArray("args",
 			mcp.Description("Arguments referenced as $1, $2, etc. in cmd — or, for round, the whole turn itself: cmd:\"round\" with a turn object in args needs no reference at all. A reference must occupy a whole word. Values are not escaped or concatenated; pass content here instead of embedding it in cmd."),
 			mcp.Items(map[string]any{"type": "string"})),

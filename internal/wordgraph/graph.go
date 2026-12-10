@@ -254,6 +254,14 @@ type Graph struct {
 	// filling 记录正在后台补算的词，避免同一个词被并发算多遍。
 	filling sync.Map
 
+	// fillWG 等所有在飞的补算退出，CloseStore 用。
+	//
+	// 为什么必须有：补算是后台协程，而 CloseStore 会关掉 disk 的文件。
+	// 不等的话，关文件之后协程才算出结果、往里写——轻则这次结果丢掉，
+	// 重则写到已关的句柄上。实测（2026-12-10）表现为 TempDir 清理报
+	// "unlinkat ...wordgraph.nb: The process cannot access the file"。
+	fillWG sync.WaitGroup
+
 	// disk 是邻居表的磁盘版本：算过一次的词，结果追加进文件，
 	// 重启后直接读盘，不再重算。见 nbstore.go 顶部的完整理由。
 	disk *nbStore
@@ -270,6 +278,9 @@ func (g *Graph) CloseStore() error {
 	if g == nil || g.disk == nil {
 		return nil
 	}
+	// 先在飞的补算跑完，再刷盘关文件。顺序不能反：先关文件的话，
+	// 补算出来的邻居写到已关闭的句柄上，那一次结果白算。
+	g.fillWG.Wait()
 	g.disk.Flush()
 	return g.disk.Close()
 }

@@ -53,6 +53,9 @@ type nbStore struct {
 	ch   chan nbWrite
 	done chan struct{}
 
+	// closing 在关队列之前置位，Put 靠它拒绝关之后的写入。
+	closing atomic.Bool
+
 	size atomic.Int64
 	err  atomic.Value // error
 }
@@ -163,6 +166,18 @@ func (s *nbStore) Put(tok Token, nb []Neighbor) {
 	if s == nil || len(nb) == 0 {
 		return
 	}
+	// 关掉之后不再接受写入。
+	//
+	// 补算是后台协程，它可能在 Close 之后才算完。没有这道门，
+	// 那次 Put 就是 send on closed channel——直接 panic，
+	// 而它发生在服务已经停下的时刻，没人能处理。
+	//
+	// 判 closing 而不是 done：done 要等 loop 退出才关，
+	// 而 close(s.ch) 在它之前——那中间就是一段「队列已关、
+	// done 还没关」的窗口，正是崩溃发生的地方。
+	if s.closing.Load() {
+		return
+	}
 	s.ch <- nbWrite{tok: tok, nb: nb}
 }
 
@@ -171,12 +186,18 @@ func (s *nbStore) Flush() {
 	if s == nil {
 		return
 	}
+	// 已关就别投哨兵：队列已经关了，投递就是 send on closed channel。
+	// Server.Close 与测试清理可能各叫一次，幂等靠这里守。
+	if s.closing.Load() {
+		return
+	}
 	ack := make(chan struct{})
 	s.ch <- nbWrite{ack: ack}
 	<-ack
 }
 
 func (s *nbStore) loop() {
+	defer close(s.done)
 	lastSync := time.Now()
 	for w := range s.ch {
 		if w.ack != nil {
@@ -211,15 +232,31 @@ func (s *nbStore) loop() {
 const syncEvery = 5 * time.Second
 
 // Close 关文件。调用前应先 Flush。
+//
+// 用 defer 关，而不是在每条 return 前自己写：早先的写法是
+// 「先 return 队列错误，否则 return f.Close()」——一旦队列里有过写失败，
+// 那个 return 就把关文件绕过去了，句柄活到进程结束。
+// 实测（2026-12-10）：Server.Close 之后 wordgraph.nb 仍被占用，
+// 测试的 TempDir 清理报 "The process cannot access the file"。
+// 一个写错误不值得让资源泄漏，所以错误与释放分开：
+// 文件无论如何关，错误照旧返回。
 func (s *nbStore) Close() error {
 	if s == nil {
 		return nil
 	}
+	// 幂等：Server.Close 与测试清理都会叫它，第二次必须是空操作。
+	if !s.closing.CompareAndSwap(false, true) {
+		return nil
+	}
+	defer func() { _ = s.f.Close() }()
 	close(s.ch)
+	// 等 loop 把队列排空并退出，再关文件（defer 在返回时执行）。
+	// 不等的话，f.Close() 会与 loop 里的 WriteAt 撞在一起。
+	<-s.done
 	if err, ok := s.err.Load().(error); ok && err != nil {
 		return err
 	}
-	return s.f.Close()
+	return nil
 }
 
 // ── 编解码 ────────────────────────────────────────────────────

@@ -120,6 +120,7 @@ func (s *Server) EnableWordGraph(cfg config.WordGraphConfig) error {
 	if err != nil {
 		return err
 	}
+	old := s.wordGraphNow()
 	// 邻居表落盘：算过一次的词重启后直接读，不再重算。
 	// 关不掉是刻意的——它是 warm=false 下唯一避免「每次查询几秒」的路。
 	if s.cfg.DataDir != "" {
@@ -132,6 +133,20 @@ func (s *Server) EnableWordGraph(cfg config.WordGraphConfig) error {
 		}
 	}
 	s.wordGraph.Store(g)
+	// 旧图（若已有一份）的邻居表要关掉。
+	//
+	// EnableWordGraph 会被叫两次：一次是 Initialize 按配置装配，
+	// 一次是运行期 tune/配置变更。不关旧 store 的话，那个句柄
+	// 再无人引用、也不会被 GC 关掉（*os.File 要显式 Close），
+	// 于是文件一直被占着——实测（2026-12-10）Server.Close 之后
+	// wordgraph.nb 仍被占用，TempDir 清理失败。
+	//
+	// 先 Store 再关旧的：反过来会有一瞬间 wordGraphNow() 为空。
+	if old != nil && old != g {
+		if oerr := old.CloseStore(); oerr != nil {
+			s.logf("wordgraph: previous neighbor table close failed: %v", oerr)
+		}
+	}
 	s.logf("wordgraph: enabled (min_df=%d max_df=%d min_idf=%.2f semantic_min_df=%d top_k=%d warm=%v)",
 		cfg.MinDF, cfg.MaxDF, cfg.MinIDF, cfg.SemanticMinDF, cfg.TopK, cfg.Warm)
 	if cfg.Warm {

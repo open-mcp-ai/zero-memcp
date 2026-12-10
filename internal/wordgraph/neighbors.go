@@ -92,7 +92,11 @@ func (g *Graph) fillAsync(tok Token, th Thresholds) {
 	if _, busy := g.filling.LoadOrStore(tok, struct{}{}); busy {
 		return
 	}
+	// Add 在 go 之前：CloseStore 的 Wait 要靠它看见这个协程。
+	// 被 busy 挡下的分支已经 return 了，不会多算一个永不 Done 的计数。
+	g.fillWG.Add(1)
 	go func() {
+		defer g.fillWG.Done()
 		defer g.filling.Delete(tok)
 		nb := g.computeNeighbors(tok, th)
 		if len(nb) > 0 {

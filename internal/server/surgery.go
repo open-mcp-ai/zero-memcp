@@ -670,7 +670,15 @@ func (s *Server) execCommit(rest string, c Caller, defaultBranch string) (string
 	// addBlockLocked），commit 只是把工作层折叠进 Git 树，正文内容一个字没变，
 	// 索引不需要重建。只有外部（git push、修改磁盘）推了新提交时，
 	// checkExternalUpdates 才会去全量 Reload。
-	return fmt.Sprintf("committed %s@%s (%d entries, %s)", proj, branch, count, shortSHA(sha)), nil
+	// 打印**全号**，并附短号。
+	//
+	// 2026-12-10 狗粮实测：`commit` 只回 8 位短号，而 `since` 只接受 40 位
+	// 全号——于是「提交 → 取变更」这条最自然的连线中间断了一刀，子代理
+	// 只好去裸仓库 `git rev-parse` 捞全号。给号的地方就该给能用的号。
+	//
+	// 短号保留在括号里：它是人眼核对 `status` / 日志时习惯看的那个。
+	return fmt.Sprintf("committed %s@%s (%d entries, %s)", proj, branch, count, sha) +
+		"\n  short " + shortSHA(sha) + " — pass the full SHA to since", nil
 }
 
 // execDiff 实现 diff 动词。

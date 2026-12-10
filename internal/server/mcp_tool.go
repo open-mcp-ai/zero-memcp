@@ -23,12 +23,13 @@ func memTool() mcp.Tool {
 			"  ls [date] [--since D --until D]  list entries for a day or a range\n"+
 			"  trees <project>@<branch>  list one directory level\n"+
 			"  remind [<tree>]          record a baseline; status then reports whether the tree moved (nothing is pushed)\n"+
-			"  since <tree> <full 40-char SHA|empty>  changes since that commit\n"+
+			"  since <tree> <full 40-char SHA|empty>  changes since that commit (commit prints the full SHA)\n"+
 			"  status                   index and semantic readiness\n"+
 			"  help [<verb>]            usage for one verb; an empty command lists every verb\n"+
 			"Addresses are project@branch:path (e.g. BlackEggAI/zero@main:notes/01.md); put and round return a branch-relative path.\n"+
 			"This is your persistent memory: a successful put is stored locally and remains available after a restart.\n"+
-			"Only the common verbs are listed above; an empty command or help lists all of them (cp, mv, delete, write, commit, diff, role, config, …).\n"+
+			"Only the common verbs are listed above. An empty command or help gives the overview of the rest "+
+			"(srecall, cp, mv, delete, write, commit, diff, branch, role, config, …); help --all lists every verb with details.\n"+
 			"Chain statements with ';' (always), '&&' (only if the previous found something), '||' (only if it found nothing); post-process with '| head N' / '| tail N' / '| less'.\n"+
 			"When to use each: ask \"what did I think about X?\" -> recall;\n"+
 			"search for exact strings (IP, port, QQ number, function name) -> grep;\n"+

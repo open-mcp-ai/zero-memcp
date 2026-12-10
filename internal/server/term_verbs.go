@@ -67,6 +67,7 @@ var zeroGrammar = term.NewGrammar(dataWordsAreTheCallers([]term.Op{
 	},
 	{
 		Name:      "srecall",
+		Detail:    detail_srecall,
 		Kind:      term.KindFlags,
 		Flags:     []string{"scope", "json", "role"},
 		Valueless: []string{"json"},

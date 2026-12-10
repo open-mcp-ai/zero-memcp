@@ -199,7 +199,28 @@ Example:
   fetch proj/memories github
 `
 
+const detail_srecall = `
+srecall <query> [--scope <tree>] [--role q,a,t] [--json]
+
+Same intent as recall, but fuses two independent routes by rank (RRF, k=60):
+BM25 on exact terms, and the vector index for cross-language / paraphrased
+intent. Both routes contribute; an entry hit by both scores higher.
+
+Why a separate verb instead of replacing recall: recall's ordering is a
+contract that scripts and plugins depend on, and pure vectors lose badly on
+exact symbols (commit SHA, error code, a specific port). srecall is the one
+to reach for when the wording is different from what was written down.
+
+When a thought layer matches, the record of the same turn is carried along
+automatically - that is the answer the reasoning belongs to.
+
+Difference from recall in practice: recall is BM25-led (a rare exact string
+that appears nowhere in the top candidates will be missed); srecall can find
+an entry that shares no words with the query at all.
+`
+
 const detail_recall = `
+
 recall <text> [--scope <tree>] [--role q,a,t] [--before <date>] [--after <date>] [--older-than <2h|3d>]
 
 Semantic search. Returns addresses, scores, and excerpts of about 240 characters around matching lines.

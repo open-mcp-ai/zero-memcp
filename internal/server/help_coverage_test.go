@@ -20,7 +20,7 @@ import (
 // 所以没有词条是对的。
 func TestEveryDispatchedVerbHasHelp(t *testing.T) {
 	internalOps := map[string]bool{
-		"srecall": true, "deleted": true, "conflict": true, "merged": true,
+		"deleted": true, "conflict": true, "merged": true,
 		"ahead": true, "modified": true, "added": true, "content": true,
 		"initialize": true,
 	}

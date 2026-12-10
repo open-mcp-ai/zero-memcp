@@ -116,6 +116,25 @@ func (s *Server) tryLoadIndexSnapshot(defaultBranch string) bool {
 		}
 	}
 
+	// 树快照只记「已提交」的内容，工作层里还没折叠的写入不在里面。
+	//
+	// # 为什么必须补这一步
+	//
+	// 快照的判据是分支 head（commit id）。而 put 先写工作层、由维护环
+	// 稍后才折叠成提交——在折叠之前 head 一步没动，于是「head 一致」
+	// 成立，快照被采用，刚写进去的那篇却不在树里。
+	//
+	// 症状（实测 2026-12-10）：put 之后 recall 秒查到，Reload 之后
+	// 同一句变成 "no matches"。写成功、read 读得到、recall 搜不到——
+	// 一个不报错的静默失效，而用户会先怀疑自己记错了。
+	//
+	// 早先这条被掩盖着：冷建会把整库正文留在 Block.Body 里，Reload
+	// 走内存建索引时顺手把那篇也算进去了。改成只走盘上之后，树即
+	// 索引的全部输入，缺口才露出来。
+	if s.indexEnabled {
+		trees = s.mergeWorkLayerIntoTrees(trees)
+	}
+
 	// 核对分支集合：比快照多出来的分支要整条补扫，少掉的要摘掉。
 	//
 	// 这里**不再**因为「head 变了」整份弃用。
@@ -748,6 +767,61 @@ func (s *Server) saveIndexSnapshotForced(force bool) error {
 	s.logf("index snapshot saved: %d docs, %d terms, %.1f MB",
 		hdr.Docs, hdr.Terms, float64(written)/(1<<20))
 	return nil
+}
+
+// mergeWorkLayerIntoTrees 把「工作层里有、树里没有」的路径补进树。
+//
+// 只补索引需要的：内容(Read)、大小、时刻、分类。分类要重算，因为
+// 隐藏/规则由路径与 frontmatter 共同决定，新写的那篇可能是任何一类。
+//
+// 不碰已存在的条目：树快照与工作层若同一个路径都有，意味着「提交之后
+// 又改了一次」，此时 head 已经变了、差量补丁会处理，这里不抢它的活。
+func (s *Server) mergeWorkLayerIntoTrees(trees []*memory.Tree) []*memory.Tree {
+	for _, t := range trees {
+		if !s.branchIndexed(t.Project, t.Branch) {
+			continue
+		}
+		repo, rerr := s.projects.Get(t.Project)
+		if rerr != nil {
+			continue
+		}
+		// 廉价门：工作层一枚未折叠条目都没有时，快照不可能漏东西。
+		//
+		// 为什么必须有：List 要展开整棵已提交树再叠上工作层，
+		// 实测（2026-12-10）对 54k 路径的分支每跑一次几秒，
+		// 11 条分支叠起来把「读快照 0.4s」拖成 32s——
+		// 修一个冷门正确性问题不该把每次启动热路径变慢 80 倍。
+		//
+		// Pending 只数未折叠条目，不读任何 blob。稳态下（维护环
+		// 已经把工作层折叠完）它就是 0，这一步全部跳过。
+		if repo.Pending(t.Branch) == 0 {
+			continue
+		}
+		// List 已经把工作层覆盖在历史层之上，所以它给出的就是「此刻
+		// 这条分支上应该有什么」。用它跟树里的路径做差集，只补新增的。
+		entries, lerr := repo.List(t.Branch)
+		if lerr != nil {
+			continue
+		}
+		have := make(map[string]bool, len(t.Blocks))
+		for _, b := range t.Blocks {
+			have[b.Path] = true
+		}
+		var missing []gitstore.Entry
+		for _, e := range entries {
+			if !have[e.Path] {
+				missing = append(missing, e)
+			}
+		}
+		if len(missing) == 0 {
+			continue
+		}
+		added := s.makeBlocksParallel(repo, t.Project, t.Branch, missing)
+		t.Blocks = append(t.Blocks, added...)
+		startupStage("reload: snapshot missed %d work-layer path(s) in %s@%s; added",
+			len(added), t.Project, t.Branch)
+	}
+	return trees
 }
 
 // restoreTreesFromSnapshot 从树快照重建内存树（不扫盘）。

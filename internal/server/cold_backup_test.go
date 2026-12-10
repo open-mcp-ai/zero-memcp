@@ -91,6 +91,15 @@ enabled = false
 // 「配置说不建、代码还在建」比完全不建更坏：人以为省了。
 func TestIndexDisabledSkipsRefreshPath(t *testing.T) {
 	srv, dataDir := setupMountServer(t)
+	// 先等启动时的异步建索引跑完。
+	//
+	// 不等的话，它会在下面把索引清空之后才发布那几篇种子文档，
+	// 而本测试验的是「关闭之后写入不进索引」——那 4 篇是启动的，
+	// 不是这次写入的，却会被计入，看上去像 refreshPath 漏了守卫。
+	// （这个竞态在盘上建索引之前不明显：建得快，发布总在清空之前。）
+	if srv.indexBuildDone != nil {
+		<-srv.indexBuildDone
+	}
 	srv.indexEnabled = false
 	// 换一个空索引，确保后续计数只反映新增
 	srv.treesPtr.Store(&treeSet{trees: nil, idx: index.New()})

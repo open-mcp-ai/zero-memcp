@@ -56,8 +56,9 @@ func TestPutAsSharesOneRoundDir(t *testing.T) {
 			t.Fatalf("一轮的部件必须同目录：\n  q: %s\n  该: %s\n  实际: %s", base, f.addr, got)
 		}
 	}
-	if !strings.Contains(base, "113032.322562") {
-		t.Fatalf("轮次 id 应由 --at 决定（113032.322562），实际 %s", base)
+	_, _, stamp := roundSlotParts(t, at)
+	if !strings.Contains(base, stamp) {
+		t.Fatalf("轮次 id 应由 --at 决定（%s），实际 %s", stamp, base)
 	}
 	// 不带序号的证据：轮次 id 里不能出现 "-<数字>-" 那一段。
 	stem := base[strings.LastIndex(base, "/")+1:]

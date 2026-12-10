@@ -2,11 +2,32 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/open-mcp-ai/zero-memcp/internal/memory"
 )
+
+// 轮次目录的槽位由 --at 转成本地时区后算出。测试不能写硬编码的数字：
+// CI 是 UTC、开发机是 +08:00，同一份数据会落在两个不同的路径里，
+// 而那种失败看上去像「ls 少列了东西」——实测在 release 构建里就是这样红的。
+//
+// 这里按服务端同一条规则（at.Local() → 日期 / 槽 / 时间戳）算出来，
+// 于是断言的是「这一轮落到哪」而不是「这台机器在哪个时区」。
+func roundSlotParts(t *testing.T, atRFC3339 string) (date, slot, stamp string) {
+	t.Helper()
+	at, err := time.Parse(time.RFC3339Nano, atRFC3339)
+	if err != nil {
+		t.Fatalf("解析 --at %q: %v", atRFC3339, err)
+	}
+	local := at.Local()
+	span := 10 * time.Minute // manifest.DefaultSpan
+	dayStart := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, local.Location())
+	slot = fmt.Sprintf("%03d", int(local.Sub(dayStart)/span))
+	return local.Format("2006-01-02"), slot, local.Format("150405.000000")
+}
 
 // `ls` 一行一轮。
 //
@@ -39,7 +60,7 @@ func TestLsListsRoundAsOneLine(t *testing.T) {
 		t.Errorf("ls 应把问句当标签\n%s", out)
 	}
 	// 一行一轮：轮次目录只出现一次。
-	dir := "113032.322562"
+	_, _, dir := roundSlotParts(t, at)
 	if n := strings.Count(out, dir); n != 1 {
 		t.Errorf("轮次目录应只出现一次，实际 %d 次\n%s", n, out)
 	}

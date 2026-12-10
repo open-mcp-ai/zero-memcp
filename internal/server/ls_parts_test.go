@@ -35,7 +35,8 @@ func TestLsListsPartsWhenPointedInsideRound(t *testing.T) {
 	put("t/000.md", "第一片推理")
 	put("t/001.md", "第二片推理")
 
-	dir := "daily/record/2026-11-11/069/113032.322562-local"
+	date, slot, stamp := roundSlotParts(t, at)
+	dir := "daily/record/" + date + "/" + slot + "/" + stamp + "-local"
 
 	// 指向轮次目录：列出 q/a/t，各带首行摘要。
 	out, _, err := s.execLs(dir, c)

@@ -17,17 +17,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 )
 
 func TestBridgeForwardsAndKeepsSession(t *testing.T) {
-	var mu sync.Mutex
-	var gotSession []string
+	// 用 channel 而不是 Mutex 收观测值：桥是串行转发（一个 goroutine 逐行处理），
+	// 而 handler 跑在服务端的 goroutine 里——channel 同时解决了「拿到结果」和
+	// 「两边看见同一份数据」两件事，不需要锁。
+	sessions := make(chan string, 8)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		gotSession = append(gotSession, r.Header.Get(mcpSessionHeader))
-		mu.Unlock()
+		sessions <- r.Header.Get(mcpSessionHeader)
 		var req struct {
 			ID     any    `json:"id"`
 			Method string `json:"method"`
@@ -69,8 +68,11 @@ func TestBridgeForwardsAndKeepsSession(t *testing.T) {
 		t.Fatalf("响应顺序被打乱：%q", lines)
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
+	close(sessions)
+	var gotSession []string
+	for s := range sessions {
+		gotSession = append(gotSession, s)
+	}
 	if len(gotSession) != 3 {
 		t.Fatalf("服务端应收到 3 个请求，实际 %d", len(gotSession))
 	}
@@ -123,9 +125,9 @@ func TestBridgeReportsUnreachableEndpoint(t *testing.T) {
 // 轻易超过它——截断后服务端报「解析失败」，看不出是被截的。
 func TestBridgePassesLongLines(t *testing.T) {
 	const size = 200 << 10
-	var got int
+	received := make(chan int, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got = len(readAll(t, r))
+		received <- len(readAll(t, r))
 		w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
 	}))
 	defer srv.Close()
@@ -139,7 +141,7 @@ func TestBridgePassesLongLines(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("bridge: %v", err)
 	}
-	if got != len(req) {
+	if got := <-received; got != len(req) {
 		t.Fatalf("服务端应收到完整的 %d 字节，实际 %d（被截断了）", len(req), got)
 	}
 }

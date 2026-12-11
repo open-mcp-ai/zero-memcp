@@ -3449,8 +3449,13 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 				dir = roundDirOf(path)
 			}
 			if dir == "" {
+				// 新布局没有轮次目录，「这一轮」记在链上（node/chain）。
+				if txt, ok := s.readAroundChain(c, proj, br, path, around); ok {
+					return TermResult{Text: txt}, nil
+				}
 				return TermResult{}, invalidf(nil,
-					"read --around: %s is not part of a turn (no turn directory in its path)", fields[0])
+					"read --around: %s is not part of a turn (no turn directory in its path, and no chain records it)",
+					fields[0])
 			}
 			anchor := &turn{dir: dir, rep: memory.Block{Project: proj, Branch: br, Path: dir}}
 			// 锚点的代表块换成真正的 q.md（如果这一轮有），标签才是问句。

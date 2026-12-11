@@ -44,13 +44,13 @@ root = true
 	if strings.Contains(raw, "session:") || strings.Contains(raw, "source:") {
 		t.Fatalf("落盘正文必须是裸的，实际带元数据: %s", raw)
 	}
-	// 出处没丢，它在同名 .meta 里。
-	meta, err := s.ExecLine(context.Background(), "read "+strings.TrimSuffix(addr1, ".md")+".meta --raw")
+	// 出处没丢，它在新布局的出处节点里（node/blob/<id>.json）。
+	blob, err := s.ExecLine(context.Background(), "read "+nodeBlobAddrOf(addr1)+" --raw")
 	if err != nil {
 		t.Fatalf("读取出处失败: %v", err)
 	}
-	if !strings.Contains(meta, "sess-alpha") {
-		t.Fatalf("出处旁挂里没有 session: %s", meta)
+	if !strings.Contains(blob, "sess-alpha") {
+		t.Fatalf("出处节点里没有 session: %s", blob)
 	}
 
 	// 同一段正文换一个会话再写一次：仍然是同一条记忆，返回已有地址。

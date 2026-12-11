@@ -30,12 +30,16 @@ func TestPendingListsUncommittedChanges(t *testing.T) {
 	}
 
 	out = mustCall(t, srv, tok, "pending blackegg/me@zero")
-	if !strings.Contains(out, "2 pending change(s)") {
-		t.Fatalf("应列出 2 条待提交改动，实际：%q", out)
+	// 新布局下一篇 = 正文 + node/blob 出处，所以两篇是四条改动。
+	// 这里数的是**文件**，不是记忆条数：pending 是「哪些文件动了」，
+	// 拿它当记忆计数会少算一半。
+	if !strings.Contains(out, "4 pending change(s)") {
+		t.Fatalf("应列出 4 条待提交改动（两篇正文 + 两条出处），实际：%q", out)
 	}
-	// 清单里必须有可直接 read 的规范地址（project@branch:path）
-	if !strings.Contains(out, "blackegg/me@zero:") {
-		t.Fatalf("清单应给规范地址，实际：%q", out)
+	for _, want := range []string{"blackegg/me@zero:doc/", "blackegg/me@zero:node/blob/"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("清单里缺 %s，实际：%q", want, out)
+		}
 	}
 
 	// commit 之后清单必须清空

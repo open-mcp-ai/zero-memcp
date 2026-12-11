@@ -89,9 +89,13 @@ write:
 	if br == "" {
 		t.Fatal("分支不应为空")
 	}
-	// 路径必须永远是 日期/槽/文件名 三级——分槽不是可选项。
-	if got := strings.Count(path, "/"); got != 2 {
-		t.Fatalf("路径必须是 日期/槽/文件名 三级（两个斜杠），实际 %d 级: %s", got+1, path)
+	// 路径必须永远是 桶/日期/槽/文件名 四级——分槽不是可选项，
+	// 桶也不能省：省了它就只能靠正文猜内容类型，猜错不会报错。
+	if got := strings.Count(path, "/"); got != 3 {
+		t.Fatalf("路径必须是 桶/日期/槽/文件名 四级（三个斜杠），实际 %d 级: %s", got+1, path)
+	}
+	if !strings.HasPrefix(path, bucketDoc+"/") {
+		t.Fatalf("一句名言没有思维链/问答的特征行，应该进 doc 桶，实际: %s", path)
 	}
 
 	// 2. 写未声明的分类 fact → 应该被策略拒绝

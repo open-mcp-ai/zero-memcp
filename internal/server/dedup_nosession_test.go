@@ -101,13 +101,16 @@ func TestStoredSliceCarriesSessionForProvenance(t *testing.T) {
 	if !strings.Contains(body, "ZMFRONT") {
 		t.Fatalf("读取到的内容不含正文，说明地址解析或写入有问题:\n%s", body)
 	}
-	// session 没丢，它在同名旁挂里。
-	meta, err := callMCP(t, srv, tok, "read "+strings.TrimSuffix(addr, ".md")+".meta --raw")
+	// session 没丢，它在新布局的出处节点里（node/blob/<id>.json）。
+	//
+	// 老布局是同名 .meta 侧挂；新布局把出处按内容哈希收进一个文件，
+	// 同一份内容的 N 次出现只有一条记录，不再 N 份重复信封。
+	blob, err := callMCP(t, srv, tok, "read "+nodeBlobAddrOf(addr)+" --raw")
 	if err != nil {
 		t.Fatalf("读取出处失败: %v", err)
 	}
-	if !strings.Contains(meta, "sess-X") {
-		t.Fatalf("出处旁挂应带 session，实际:\n%s", meta)
+	if !strings.Contains(blob, "sess-X") {
+		t.Fatalf("出处节点应带 session，实际:\n%s", blob)
 	}
 }
 

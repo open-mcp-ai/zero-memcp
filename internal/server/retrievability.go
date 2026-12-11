@@ -14,7 +14,6 @@ package server
 
 import (
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -81,20 +80,13 @@ func sliceAtTime(content, path string) int64 {
 			}
 		}
 	}
-	// frontmatter 没有 → 从地址重建：日期目录给天，文件名给时分秒。
-	if dm := reDateDir.FindStringSubmatch(path); dm != nil {
-		day, err := time.ParseInLocation("2006-01-02", dm[1], time.Local)
-		if err != nil {
-			return day.Unix()
-		}
-		base := day
-		if tm := reFileTime.FindStringSubmatch(path); tm != nil {
-			h, _ := strconv.Atoi(tm[1][0:2])
-			mi, _ := strconv.Atoi(tm[1][2:4])
-			sec, _ := strconv.Atoi(tm[1][4:6])
-			base = time.Date(day.Year(), day.Month(), day.Day(), h, mi, sec, 0, day.Location())
-		}
-		return base.Unix()
+	// frontmatter 没有 → 从地址重建：日期目录给天，文件名或槽目录给时刻。
+	//
+	// 直接用 roundTime：新布局的文件名是内容哈希，里面没有 HHMMSS，
+	// 时刻只能从槽目录（日期 + 槽号 × 槽宽）反推。这里若继续只看文件名，
+	// 同一天的所有条目全塔成 00:00:00，而 sliceAtTime 是召回的新近度输入。
+	if t := roundTime(path); !t.IsZero() {
+		return t.Unix()
 	}
 	return 0
 }

@@ -232,7 +232,20 @@ func (s *Server) writeNoteGitAt(kind, text, session, source string, c Caller, ex
 	// 轮次目录名本身没变，所以 isRoundDirName / roundDirOf 都不用改。
 	stampPath := now.Format("2006-01-02") + "/" + fmt.Sprintf("%03d", slot) + "/" + stamp
 	var path string
-	if sess := sanitizeSession(session); sess != "" {
+	// 新布局：<桶>/<日期>/<槽>/<内容 id>.md，出处搬家到 node/blob。
+	//
+	// 只在「调用方没指定路径、不是轮次部件」时生效：
+	// 指定了路径（`put ...:notes/x.md`、`put --as`）就是指定了位置，
+	// 子树挂载（凭证挂到 record 这种）是一块独立的地址空间——
+	// 往里写桶名会写到凭证自己的挂载范围之外，那是越权。
+	//
+	// 为什么不把这几条也归到桶里：那会把「我让你写到这里」变成
+	// 「我猜你要写到这里」，而错位的写入比报错难查得多。
+	newLayout := strings.Trim(treePrefix, "/") == "" && (anchor == nil || anchor.Name == "")
+	if newLayout {
+		bucket := bucketOf(body)
+		path = blockPath(bucket, now, contentID(body))
+	} else if sess := sanitizeSession(session); sess != "" {
 		path = "sessions/" + sess + "/" + stampPath
 	} else {
 		// 非会话写入：路径与之前完全一致，存量一条都不用搬。
@@ -285,6 +298,16 @@ func (s *Server) writeNoteGitAt(kind, text, session, source string, c Caller, ex
 		if p, _ := prev.(string); p != "" {
 			switch _, rerr := repo.Read(writeBranch, strings.TrimPrefix(p, targetProject+"/")); rerr {
 			case nil:
+				// 同一份正文再写一次：正文不重复写，但**这次出现**要记下来。
+				// 进程内判重比内容哈希更早发现重复，所以出处也得在这里补，
+				// 否则「同一段话在不同的会话里各写了一次」会只剩第一次的出处。
+				if newLayout {
+					if _, err := addOccurrence(repo, writeBranch, contentID(body), path, bucketOf(body),
+						now.UTC().Format(time.RFC3339), source, endpoint, session,
+						targetProject+"@"+writeBranch+":"+path); err != nil {
+						s.logf("record occurrence for %s@%s:%s: %v", targetProject, writeBranch, path, err)
+					}
+				}
 				return targetProject + "/" + p, targetProject, writeBranch, false, nil
 			default:
 				s.dedup.Delete(dk)
@@ -294,6 +317,19 @@ func (s *Server) writeNoteGitAt(kind, text, session, source string, c Caller, ex
 
 	if err := repo.Write(writeBranch, path, []byte(body), gitstore.ModeContent); err != nil {
 		return "", "", "", false, err
+	}
+	// 新布局：出处进 node/blob/<id>.json，不再有 .meta。
+	//
+	// .meta 是老布局「元数据与内容焊在一个文件里」的残留：一篇一份，
+	// 同一份内容的 N 次出现就是 N 份重复的信封。新布局把它收进一个
+	// 按内容哈希分的文件里，重复的部分只有一条 occurrence。
+	if newLayout {
+		if _, err := addOccurrence(repo, writeBranch, contentID(body), path, bucketOf(body),
+			now.UTC().Format(time.RFC3339), source, endpoint, session,
+			targetProject+"@"+writeBranch+":"+path); err != nil {
+			// 出处写不进去不算写入失败：正文已经落盘了，而正文才是记忆本体。
+			s.logf("record occurrence for %s@%s:%s: %v", targetProject, writeBranch, path, err)
+		}
 	}
 	// 出处旁挂在同名 .meta 里。
 	//
@@ -318,7 +354,9 @@ func (s *Server) writeNoteGitAt(kind, text, session, source string, c Caller, ex
 	//
 	// 为什么不在两个场景都统一成目录级：随笔没有「轮次目录」这个容器，
 	// 塞一份 src.md 进去会变成一篇不是记忆的文件。
-	if anchor != nil && anchor.Name != "" {
+	if newLayout {
+		// 新布局的出处已经在 node/blob/<id>.json 里，没有 .meta / src.md。
+	} else if anchor != nil && anchor.Name != "" {
 		// 轮次目录可能是父目录，也可能是祖父——`t/000.md` 的父目录是 `t/`。
 		// 早先用 LastIndex 取父目录，于是思维链片的出处写进了轮次目录下面的
 		// `t/`，一轮因此有两个 src.md，而读取时只会命中一个。

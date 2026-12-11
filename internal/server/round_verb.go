@@ -95,17 +95,45 @@ func (s *Server) execRound(rest string, c Caller) (TermResult, error) {
 		text string
 	}
 	var pieces []piece
+	// 问与答是**一份**原文（`**问**：… **答**：…`），不是一个目录里两个文件。
+	//
+	// 洗出来的 10,359 份 qa 全是这个形状；读取侧按这个形状找。
+	// 写侧拆成两个文件的话，新数据与老数据会同形不同构——同一件事
+	// 两种摆法，而每种摆法都得在读取侧写一遍。
+	//
+	// 前缀（`**问**：` / `**答**：`）不是装饰：它是分桶判据
+	// （layout.go 的 bucketOf 按正文首个特征行判桶），
+	// 去掉就会掉进 doc 桶。
+	qaBody := ""
 	if q := strings.TrimSpace(round.Q); q != "" {
-		pieces = append(pieces, piece{"q.md", q})
+		qaBody = "**问**：" + q
+		if a := strings.TrimSpace(round.A); a != "" {
+			qaBody += "\n\n**答**：" + a
+		}
+	} else if a := strings.TrimSpace(round.A); a != "" {
+		qaBody = "**答**：" + a
 	}
-	if a := strings.TrimSpace(round.A); a != "" {
-		pieces = append(pieces, piece{"a.md", a})
+	if qaBody != "" {
+		// 空 as：新布局的路径由内容决定（<桶>/<日期>/<槽>/<id>.md），
+		// 不再由调用方起的文件名决定。
+		pieces = append(pieces, piece{"", qaBody})
 	}
-	for i, t := range round.T {
+	var thoughtBodies []string
+	for _, t := range round.T {
 		if strings.TrimSpace(t) == "" {
 			continue
 		}
-		pieces = append(pieces, piece{fmt.Sprintf("t/%03d.md", i), strings.TrimSpace(t)})
+		tb := strings.TrimSpace(t)
+		// 思维链片带 `# Reasoning` 头。
+		//
+		// 这不是装饰：分桶判据就是正文首个特征行（layout.go 的 bucketOf），
+		// 没有这个头，一片推理会掉进 doc 桶，和手写文档混在一起——
+		// 而老数据里 40,427 份 thought 全部带这个头，两种历史形状不同构。
+		if !strings.HasPrefix(tb, "# Reasoning") {
+			tb = "# Reasoning\n\n" + tb
+		}
+		thoughtBodies = append(thoughtBodies, tb)
+		pieces = append(pieces, piece{"", tb})
 	}
 	if len(pieces) == 0 {
 		return TermResult{}, fmt.Errorf("round has nothing to write: q, a and t are all empty")
@@ -121,6 +149,8 @@ func (s *Server) execRound(rest string, c Caller) (TermResult, error) {
 	// 写盘那条路径里真正落下去的名字（noterender.go 的 roundDirOf），
 	// 与目录实际叫什么永远一致。
 	dir := ""
+	var paths []string
+	var cproj, cbranch string
 	for i, p := range pieces {
 		res, err := s.putBodyAt(target, p.text, session, p.as, at, c)
 		if err != nil {
@@ -130,18 +160,82 @@ func (s *Server) execRound(rest string, c Caller) (TermResult, error) {
 		if d := roundDirOf(roundRelOf(res)); d != "" && dir == "" {
 			dir = d
 		}
+		rel := roundRelOf(res)
+		paths = append(paths, rel)
+		if cproj == "" {
+			cproj, cbranch = splitAddr(addrOfResult(res))
+		}
 	}
 
-	names := make([]string, 0, len(pieces))
-	for _, p := range pieces {
-		names = append(names, p.as)
+	// ── 第三阶段：把这一轮串成一条链 ─────────────────────
+	//
+	// 这是新数据比老数据多出来的东西：老数据里「这轮问了什么、想了什么」
+	// 只能事后按时间猜（link=time，confidence 0.8）；写入时本来就知道，
+	// 直接声明（link=write_declared，confidence 1.0）。
+	//
+	// 写链失败不算这一轮失败：正文已经落盘，链只是关系，而关系可以
+	// 事后重建（老数据那 9,131 条就是这么来的）。
+	chainID := ""
+	if cproj != "" && cbranch != "" {
+		if repo, rerr := s.projects.Get(cproj); rerr == nil {
+			cid := chainIDFor(at)
+			ch := &nodeChain{
+				Confidence: 1,
+				ID:         cid,
+				Link:       "write_declared",
+				Opened:     at.UTC().Format(time.RFC3339),
+				Session:    session,
+			}
+			if qaBody != "" {
+				ch.QA = blockHash(qaBody)
+				linkChain(repo, cbranch, contentID(qaBody), cid)
+			}
+			for _, tb := range thoughtBodies {
+				ch.Thoughts = append(ch.Thoughts, blockHash(tb))
+				linkChain(repo, cbranch, contentID(tb), cid)
+			}
+			if err := writeChain(repo, cbranch, ch); err == nil {
+				chainID = cid
+			} else {
+				s.logf("write chain for %s@%s: %v", cproj, cbranch, err)
+			}
+		}
 	}
-	out := fmt.Sprintf("ok %s (%s)", dir, strings.Join(names, " "))
-	return TermResult{Text: out, Structured: map[string]any{
+
+	out := fmt.Sprintf("ok %s (%s)", dir, strings.Join(paths, " "))
+	st := map[string]any{
 		"round":  dir,
-		"pieces": names,
+		"pieces": paths,
 		"wrote":  len(pieces),
-	}}, nil
+	}
+	if chainID != "" {
+		st["chain"] = chainID
+	}
+	return TermResult{Text: out, Structured: st}, nil
+}
+
+// addrOfResult 从一次写入的结果里取出完整地址（<project>@<branch>:<相对路径>）。
+func addrOfResult(res TermResult) string {
+	m, _ := res.Structured.(map[string]any)
+	a, _ := m["addr"].(string)
+	return a
+}
+
+// splitAddr 把 <project>@<branch>:<相对路径> 拆成项目与分支。
+//
+// 项目名自己可能带 `/`（BlackEggAI/zero），所以先切 `:` 再切 `@`，
+// 不能反过来——反切会把项目名里的 `/` 当成边界。
+func splitAddr(addr string) (project, branch string) {
+	i := strings.Index(addr, ":")
+	if i < 0 {
+		return "", ""
+	}
+	head := addr[:i]
+	j := strings.Index(head, "@")
+	if j < 0 {
+		return "", ""
+	}
+	return head[:j], head[j+1:]
 }
 
 // roundRelOf 从一次写入的结果里取出项目内的相对路径。

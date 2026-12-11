@@ -1,6 +1,7 @@
 package server
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -90,9 +91,21 @@ write:
 	if parsedTime == 0 {
 		t.Fatalf("新路径无法被 sliceAtTime 识别：%s", fullPath)
 	}
-	diff := time.Now().Unix() - parsedTime
-	if diff < -10 || diff > 10 {
-		t.Fatalf("从新路径抽出的时间和当前时间偏差过大：%d 秒", diff)
+	// 槽宽 10 分钟：新布局的文件名里没有时刻（是内容哈希），时间只能
+	// 精确到「这一槽的起点」。所以要钉的是「槽号 × 槽宽 = 当天第几秒」，
+	// 不是「和此刻差几秒」——后者在槽中间必然差出几百秒。
+	slotNum, _ := strconv.Atoi(slot)
+	dayMidnight, _ := time.ParseInLocation("2006-01-02", today, time.Local)
+	want := dayMidnight.Add(time.Duration(slotNum) * manifest.DefaultSpan).Unix()
+	if parsedTime != want {
+		t.Fatalf("从新路径抽出的时间该是槽起点 %s，实际 %s（槽号 %s）",
+			time.Unix(want, 0).Format("15:04:05"),
+			time.Unix(parsedTime, 0).Format("15:04:05"), slot)
+	}
+	// 而且它必须落在「最近这一槽」里，否则日期/槽号算错了方向
+	// （写成负数或跨天）也不会被发现。
+	if d := time.Now().Unix() - parsedTime; d < -60 || d > int64(manifest.DefaultSpan.Seconds())+60 {
+		t.Fatalf("这一槽与此刻相差 %d 秒，超出一个槽宽", d)
 	}
 }
 

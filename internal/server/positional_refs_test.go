@@ -29,6 +29,22 @@ func TestPositionalWordsTakeReferences(t *testing.T) {
 	// 返回形如 `ok <addr> (default tree <tree>)`：取第一个词。
 	addr = strings.Fields(strings.TrimPrefix(strings.TrimSpace(addr), "ok "))[0]
 
+	rout, err := s.ExecLineVars(ctx, "round $1", nil, []string{`{"q":"位置词这一轮","a":"带链的问答"}`})
+	if err != nil {
+		t.Fatalf("round $1 失败: %v", err)
+	}
+	roundAddr := ""
+	for _, f := range strings.Fields(strings.TrimPrefix(strings.TrimSpace(rout), "ok ")) {
+		f = strings.Trim(f, "(),")
+		if strings.HasPrefix(f, bucketQA+"/") {
+			roundAddr = f
+			break
+		}
+	}
+	if roundAddr == "" {
+		t.Fatalf("round 没回 qa 路径: %s", rout)
+	}
+
 	cases := []struct {
 		line string
 		args []string
@@ -37,7 +53,8 @@ func TestPositionalWordsTakeReferences(t *testing.T) {
 		// read <addr>：地址走 args。
 		{"read $1", []string{addr}, "位置词测试"},
 		// read <addr> --around N：两个位置都在，一个走引用一个走 flag。
-		{"read $1 --around $2", []string{addr, "0"}, addr},
+		// 用 round 写的问答：--around 要靠链找「这一轮」，put 写的没有链。
+		{"read $1 --around $2", []string{roundAddr, "0"}, roundAddr},
 		// recall <text>：查询词走 args。它不该被当成动词名或开关。
 		{"recall $1", []string{"位置词测试"}, "位置词测试"},
 		// grep <pattern>：这条一直能用（DataArgs 1 早就声明了），

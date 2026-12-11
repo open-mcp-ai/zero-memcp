@@ -258,7 +258,10 @@ type indexCounters struct {
 // 「改了就是改了」。
 // v5：新布局的 node/ 整棵树不进索引（classifyContent 里那条前缀判断）。
 // 不加这一步，旧快照会被原样采用，74,569 个辅助节点 JSON 一条都挡不住。
-const classifyVersion = "v5"
+// v6：人工文档还原原始路径（me/、law/、entities/… 不再压在 doc/<hash>.md）。
+// 路径变了但块数不变，快照指纹里带的是清单，不加版本号会原样采用旧清单，
+// 于是 read me/SKILL.md 永远找不到。
+const classifyVersion = "v6"
 
 func (s *Server) indexScopeFingerprint() string {
 	var inc, exc []string

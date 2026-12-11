@@ -261,7 +261,9 @@ type indexCounters struct {
 // v6：人工文档还原原始路径（me/、law/、entities/… 不再压在 doc/<hash>.md）。
 // 路径变了但块数不变，快照指纹里带的是清单，不加版本号会原样采用旧清单，
 // 于是 read me/SKILL.md 永远找不到。
-const classifyVersion = "v6"
+// v7：摘掉 weft 的 8,096 篇 + 时间补齐后重新归桶（2026-12-11），路径整体换了，
+// 块数仍然不变——同一个理由再走一次。
+const classifyVersion = "v7"
 
 func (s *Server) indexScopeFingerprint() string {
 	var inc, exc []string

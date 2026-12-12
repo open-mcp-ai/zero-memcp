@@ -340,6 +340,7 @@ func (s *Server) startSyncLoop() {
 	stop, kick := run.stop, run.kick
 
 	go func() {
+		defer close(run.done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		// 启动后先等 30 秒再跑第一轮：给索引与配置加载留出时间，

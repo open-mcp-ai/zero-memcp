@@ -455,10 +455,10 @@ mode  = "rwx------"
 	// put 只进工作层，不自动推进分支。
 	_, _ = callMCP(t, srv, tok, "put -- 1")
 	_, _ = callMCP(t, srv, tok, "put -- 2")
-	// 一次写入落两个条目：正文（裸存放）+ 出处旁挂（同名 .meta）。
-	// 存储层如实报 4；面向用户的 pending/commit 会滤掉旁挂，报 2。
-	if n := repo.Pending("zero"); n != 4 {
-		t.Fatalf("put 后 pending 应为 4（2 条记忆 × 正文+旁挂），得到 %d", n)
+	// 一次写入落一个条目：正文裸存放。出处不是旁挂文件——随笔没有
+	// 轮次目录，也就没有 src.md；日期/时刻/端点都在路径里。
+	if n := repo.Pending("zero"); n != 2 {
+		t.Fatalf("put 后 pending 应为 2（两条记忆，各一个文件），得到 %d", n)
 	}
 
 	// 显式 commit 之后分支才真正前进。

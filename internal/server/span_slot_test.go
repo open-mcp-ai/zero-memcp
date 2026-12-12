@@ -91,16 +91,18 @@ write:
 	if parsedTime == 0 {
 		t.Fatalf("新路径无法被 sliceAtTime 识别：%s", fullPath)
 	}
-	// 槽宽 10 分钟：新布局的文件名里没有时刻（是内容哈希），时间只能
-	// 精确到「这一槽的起点」。所以要钉的是「槽号 × 槽宽 = 当天第几秒」，
-	// 不是「和此刻差几秒」——后者在槽中间必然差出几百秒。
+	// 文件名里带 HHMMSS.微秒，所以时间能精确到写入那一刻——不是只到
+	// 槽起点。要钉的是「解析出来的时刻落在这一槽里」：槽号 × 槽宽 是
+	// 下界，+槽宽 是上界。只钉下界会漏掉「槽号算错但时刻看着像」的情形。
 	slotNum, _ := strconv.Atoi(slot)
 	dayMidnight, _ := time.ParseInLocation("2006-01-02", today, time.Local)
-	want := dayMidnight.Add(time.Duration(slotNum) * manifest.DefaultSpan).Unix()
-	if parsedTime != want {
-		t.Fatalf("从新路径抽出的时间该是槽起点 %s，实际 %s（槽号 %s）",
-			time.Unix(want, 0).Format("15:04:05"),
-			time.Unix(parsedTime, 0).Format("15:04:05"), slot)
+	slotStart := dayMidnight.Add(time.Duration(slotNum) * manifest.DefaultSpan).Unix()
+	slotEnd := slotStart + int64(manifest.DefaultSpan.Seconds())
+	if parsedTime < slotStart || parsedTime >= slotEnd {
+		t.Fatalf("从新路径抽出的时间 %s 不在槽 %s 的 [%s, %s) 里",
+			time.Unix(parsedTime, 0).Format("15:04:05"), slot,
+			time.Unix(slotStart, 0).Format("15:04:05"),
+			time.Unix(slotEnd, 0).Format("15:04:05"))
 	}
 	// 而且它必须落在「最近这一槽」里，否则日期/槽号算错了方向
 	// （写成负数或跨天）也不会被发现。

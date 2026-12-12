@@ -108,12 +108,8 @@ func (s *Server) execWindow(c Caller, anchor *turn, before, after int) (string, 
 
 // sessionTurns 找出属于同一条会话的全部轮次。
 //
-// 判据是**出处**（ses.md / .meta 里的 session），不是路径：会话 id 不在
-// 路径上，一轮的目录名里只有时间。所以要读出处文件。
-//
-// 代价与规模：一轮一次 Read（ses.md 只有 36 字节，且在 git 里是共享
-// blob），不是一片一次。一个库几千轮，逐轮读一遍是可接受的一次性成本；
-// 而按片读会把 10 万次读盘压在这一个动词上。
+// 判据是**路径**：`sessions/<会话id>/…`。会话 id 在路径里，所以这是
+// 一次纯内存筛选，不读任何出处文件。
 //
 // 这也是为什么它不做成「索引里的一个字段」：会话 id 是写入方的事，
 // 服务端不记住业务字段（那条教训写在 isSemanticBlock 的注释里）。
@@ -139,7 +135,11 @@ func (s *Server) sessionTurns(c Caller, session string, scope string) []*turn {
 	//
 	// 判据是「路径里有一段正好等于会话 id」，不是 strings.Contains：
 	// 后者会让会话 `abc` 命中 `2026-abc-01` 这种不相关的段。
-	want := sanitizeSession(session)
+	want, werr := sanitizeSession(session)
+	if werr != nil || want == "" {
+		// 不合法的会话 id 不可能出现在任何路径里，所以结果是空集。
+		return nil
+	}
 	var keep func(memory.Block) bool
 	if scope == "" {
 		keep = func(b memory.Block) bool { return pathHasSegment(b.Path, want) }

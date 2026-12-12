@@ -89,6 +89,53 @@ func (s *Server) publishTrees(trees []*memory.Tree, idx *index.Index) {
 	s.treesPtr.Store(&treeSet{trees: trees, idx: idx})
 }
 
+// mutateTrees 是「读当前快照 → 改 → 发布」这一整段的原子版本。
+//
+// # 为什么必须有它
+//
+// 写路径（refreshPath / refreshBranch / addBlockLocked）和全量扫描发布
+// （publishScannedTrees）都是这个形状：
+//
+//	cur := s.treeList()      // 读
+//	next := 改(cur)          // 慢慢改（读盘、分词）
+//	s.publishTrees(next)     // 写
+//
+// 两个这样的序列交错，后发布的会带上「自己读到的那份旧 cur」，把先发布的
+// 改动整个盖掉——症状是随机少一条块：写成功了、索引里有、树里没有，
+// 于是 ls / log 看不见它，read 却读得到。它只在两条路径恰好重叠时出现，
+// 所以表现为「同样的代码，跑十次红一次」。
+//
+// 做法用既有纪律里现成的那一个：拷贝-修改-比较交换。fn 只做内存操作
+// （读盘、分词必须在进来之前做完）；返回 nil 表示什么都不改。CAS 失败就
+// 带着新快照重来——重来是免费的，因为没人看得到中间态。
+//
+// project 非空时，交换成功记一代写（见 branchGen）。
+func (s *Server) mutateTrees(project, branch string, fn func(cur *treeSet) *treeSet) {
+	for {
+		cur := s.treesPtr.Load()
+		next := fn(cur)
+		if next == nil {
+			return
+		}
+		if s.treesPtr.CompareAndSwap(cur, next) {
+			if project != "" {
+				s.bumpBranchGen(project, branch)
+			}
+			return
+		}
+	}
+}
+
+// treesWith 返回「保留 cur 的索引、换成这批树」的快照。
+// 写路径改树时不换索引对象（索引自己无锁、已经就地增删过了）。
+func treesWith(cur *treeSet, trees []*memory.Tree) *treeSet {
+	set := &treeSet{trees: trees}
+	if cur != nil {
+		set.idx = cur.idx
+	}
+	return set
+}
+
 // cloneTree 复制一棵树。写路径必须先 clone 再改，绝不能动已发布的树。
 func cloneTree(t *memory.Tree) *memory.Tree {
 	cp := &memory.Tree{Project: t.Project, Branch: t.Branch}

@@ -87,7 +87,7 @@ func TestPutLandsOnRepoHeadBranch(t *testing.T) {
 	if got := s.branchFor("daily"); got != "main" {
 		t.Fatalf("branchFor(daily) = %q，应为 main", got)
 	}
-	out, err := s.execTermVars("put daily@main:record --at 2026-11-11T11:30:32.322562+08:00 --as q.md $TEXT",
+	out, err := s.execTermVars("put daily@main --session sess-hb --at 2026-11-11T11:30:32.322562+08:00 --as q.md $TEXT",
 		map[string]string{"TEXT": "问：ZEBRA"}, nil, Viewer{}, c)
 	if err != nil {
 		t.Fatalf("显式分支写入: %v", err)
@@ -96,7 +96,7 @@ func TestPutLandsOnRepoHeadBranch(t *testing.T) {
 		t.Errorf("写入报告应提到 main 分支：%s", out.Text)
 	}
 	// 隐式落点（不写分支）也必须落在 main，而不是服务端默认分支 zero。
-	out2, err := s.execTermVars("put daily/record --at 2026-11-11T11:31:32.322562+08:00 --as q.md $TEXT",
+	out2, err := s.execTermVars("put daily --session sess-hb2 --at 2026-11-11T11:31:32.322562+08:00 --as q.md $TEXT",
 		map[string]string{"TEXT": "问：隐式落点"}, nil, Viewer{}, c)
 	if err != nil {
 		t.Fatalf("隐式落点写入: %v", err)

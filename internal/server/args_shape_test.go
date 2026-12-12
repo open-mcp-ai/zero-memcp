@@ -50,31 +50,3 @@ func TestArgsArgRejectsPositionalNames(t *testing.T) {
 	}
 }
 
-// TestBagPayloadOnlyForRound 钉住「整张表即载荷」的边界。
-//
-// 猜错的代价不对称：猜对了省一次拼串，猜错了把参数当正文写进库。
-// 所以只有 round + 无引用 + 单句 + 对象这一种形状走这条路。
-func TestBagPayloadOnlyForRound(t *testing.T) {
-	obj := json.RawMessage(`{"q":"问"}`)
-	if _, ok := bagPayload("round", obj); !ok {
-		t.Fatal("cmd=round with an object bag must be taken as the payload")
-	}
-	if _, ok := bagPayload("round weft@main", obj); !ok {
-		t.Fatal("round <tree> with an object bag must also work")
-	}
-	if _, ok := bagPayload("round weft@main:record/ --session s1", obj); !ok {
-		t.Fatal("flags after round do not make the bag ambiguous")
-	}
-	for _, bad := range []string{"put", "round $1", "round; recall x", "recall", "recall round"} {
-		if _, ok := bagPayload(bad, obj); ok {
-			t.Fatalf("%q must not be treated as a bag payload", bad)
-		}
-	}
-	// 数组不走这条路：位置值的个数与含义只有动词知道。
-	if _, ok := bagPayload("round", json.RawMessage(`["q","a"]`)); ok {
-		t.Fatal("an array must not be taken as a bag payload")
-	}
-	if _, ok := bagPayload("round", json.RawMessage(`{}`)); ok {
-		t.Fatal("an empty object carries nothing")
-	}
-}

@@ -8,7 +8,7 @@ import (
 // putAs 落一片，返回它的地址（与 roundview_test 同一口径）。
 func putAs(t *testing.T, s *Server, c Caller, at, as, body string) string {
 	t.Helper()
-	res, err := s.execTermVars("put daily@main --at "+at+" --as "+as+" $TEXT",
+	res, err := s.execTermVars("put daily@main --session sess-test --at "+at+" --as "+as+" $TEXT",
 		map[string]string{"TEXT": body}, nil, Viewer{}, c)
 	if err != nil {
 		t.Fatalf("put %s: %v", as, err)

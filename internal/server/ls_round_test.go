@@ -41,7 +41,7 @@ func TestLsListsRoundAsOneLine(t *testing.T) {
 
 	put := func(as, body string) {
 		t.Helper()
-		if _, err := s.execTermVars("put daily@main:record --at "+at+" --as "+as+" $TEXT",
+		if _, err := s.execTermVars("put daily@main --session sess-test --at "+at+" --as "+as+" $TEXT",
 			map[string]string{"TEXT": body}, nil, Viewer{}, c); err != nil {
 			t.Fatalf("put %s: %v", as, err)
 		}
@@ -82,7 +82,7 @@ func TestLsWithoutDateUsesLatestDay(t *testing.T) {
 	c := Caller{User: "zero", Root: true}
 
 	for _, at := range []string{"2026-11-10T09:00:00.000000+08:00", "2026-11-12T09:00:00.000000+08:00"} {
-		if _, err := s.execTermVars("put daily@main:record --at "+at+" --as q.md $TEXT",
+		if _, err := s.execTermVars("put daily@main --session sess-test --at "+at+" --as q.md $TEXT",
 			map[string]string{"TEXT": "问：" + at}, nil, Viewer{}, c); err != nil {
 			t.Fatalf("put %s: %v", at, err)
 		}
@@ -110,7 +110,7 @@ func TestRecallRoleFilter(t *testing.T) {
 		"a.md":     "答：ZEBRA 先读配置",
 		"t/000.md": "推理：ZEBRA 这个名字是从哪来的",
 	} {
-		if _, err := s.execTermVars("put daily@main:record --at "+at+" --as "+as+" $TEXT",
+		if _, err := s.execTermVars("put daily@main --session sess-test --at "+at+" --as "+as+" $TEXT",
 			map[string]string{"TEXT": body}, nil, Viewer{}, c); err != nil {
 			t.Fatalf("put %s: %v", as, err)
 		}
@@ -158,7 +158,7 @@ func TestLsDateRange(t *testing.T) {
 		"2026-11-20T09:00:00.000000+08:00",
 		"2026-11-28T09:00:00.000000+08:00",
 	} {
-		if _, err := s.execTermVars("put daily@main:record --at "+at+" --as q.md $TEXT",
+		if _, err := s.execTermVars("put daily@main --session sess-test --at "+at+" --as q.md $TEXT",
 			map[string]string{"TEXT": "问：" + at}, nil, Viewer{}, c); err != nil {
 			t.Fatalf("put %s: %v", at, err)
 		}
@@ -200,7 +200,7 @@ func TestRecallGivesEachTurnOneSeat(t *testing.T) {
 		"t/000.md": "推理一：ZEBRA 这个名字哪来的",
 		"t/001.md": "推理二：ZEBRA 该放在哪",
 	} {
-		if _, err := s.execTermVars("put daily@main:record --at "+at1+" --as "+as+" $TEXT",
+		if _, err := s.execTermVars("put daily@main --session sess-test --at "+at1+" --as "+as+" $TEXT",
 			map[string]string{"TEXT": body}, nil, Viewer{}, c); err != nil {
 			t.Fatalf("put %s: %v", as, err)
 		}
@@ -211,7 +211,7 @@ func TestRecallGivesEachTurnOneSeat(t *testing.T) {
 		"q.md": "问：ZEBRA 和 GIRAFFE 什么关系",
 		"a.md": "答：ZEBRA 和 GIRAFFE 都是动物",
 	} {
-		if _, err := s.execTermVars("put daily@main:record --at "+at2+" --as "+as+" $TEXT",
+		if _, err := s.execTermVars("put daily@main --session sess-test --at "+at2+" --as "+as+" $TEXT",
 			map[string]string{"TEXT": body}, nil, Viewer{}, c); err != nil {
 			t.Fatalf("put %s: %v", as, err)
 		}

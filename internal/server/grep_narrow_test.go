@@ -26,7 +26,7 @@ func TestGrepNarrowMatchesFullScan(t *testing.T) {
 		"水位与迁移都涉及快照，快照是可重建的。",
 	}
 	for i, b := range bodies {
-		cmd := fmt.Sprintf("put daily@main --at 2026-11-0%dT09:00:00+08:00 --as n%d.md $TEXT", i+1, i)
+		cmd := fmt.Sprintf("put daily@main --session sess-test --at 2026-11-0%dT09:00:00+08:00 --as n%d.md $TEXT", i+1, i)
 		if _, err := s.execTermVars(cmd, map[string]string{"TEXT": b}, nil, Viewer{}, c); err != nil {
 			t.Fatalf("put %d: %v", i, err)
 		}
@@ -70,7 +70,7 @@ func TestGrepNarrowKinds(t *testing.T) {
 	s, _ := newTestServer(t, "")
 	c := Caller{User: "zero", Root: true}
 	for i, b := range []string{"termcp 与 term 不是一回事", "水位按 head 推进"} {
-		cmd := fmt.Sprintf("put daily@main --at 2026-11-0%dT09:00:00+08:00 --as n%d.md $TEXT", i+1, i)
+		cmd := fmt.Sprintf("put daily@main --session sess-test --at 2026-11-0%dT09:00:00+08:00 --as n%d.md $TEXT", i+1, i)
 		if _, err := s.execTermVars(cmd, map[string]string{"TEXT": b}, nil, Viewer{}, c); err != nil {
 			t.Fatal(err)
 		}

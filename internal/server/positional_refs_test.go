@@ -29,20 +29,19 @@ func TestPositionalWordsTakeReferences(t *testing.T) {
 	// 返回形如 `ok <addr> (default tree <tree>)`：取第一个词。
 	addr = strings.Fields(strings.TrimPrefix(strings.TrimSpace(addr), "ok "))[0]
 
-	rout, err := s.ExecLineVars(ctx, "round $1", nil, []string{`{"q":"位置词这一轮","a":"带链的问答"}`})
+	// 一轮 = 逐片 put，同一个 --session + 同一个 --at。
+	const at = "2026-12-11T22:00:00.000000+08:00"
+	qout, err := s.ExecLineVars(ctx, "put daily --session sess-pos --at "+at+" --as q.md $1", nil, []string{"位置词这一轮"})
 	if err != nil {
-		t.Fatalf("round $1 失败: %v", err)
+		t.Fatalf("put q.md 失败: %v", err)
 	}
-	roundAddr := ""
-	for _, f := range strings.Fields(strings.TrimPrefix(strings.TrimSpace(rout), "ok ")) {
-		f = strings.Trim(f, "(),")
-		if strings.HasPrefix(f, bucketQA+"/") {
-			roundAddr = f
-			break
-		}
+	if _, err := s.ExecLineVars(ctx, "put daily --session sess-pos --at "+at+" --as a.md $1", nil, []string{"带链的问答"}); err != nil {
+		t.Fatalf("put a.md 失败: %v", err)
 	}
+	qAddr := strings.Trim(strings.Fields(strings.TrimPrefix(strings.TrimSpace(qout), "ok "))[0], "(),")
+	roundAddr := roundDirOf(qAddr)
 	if roundAddr == "" {
-		t.Fatalf("round 没回 qa 路径: %s", rout)
+		t.Fatalf("put q.md 没落进轮次目录: %s", qout)
 	}
 
 	cases := []struct {

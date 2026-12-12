@@ -20,18 +20,25 @@ Probe destination without writing:
   cmd:  put --where [<tree>]
 
 Write one piece of a turn instead of a standalone entry:
-  cmd: put notes/todo --at 2026-11-11T11:30:32.322+08:00 --as q.md $TEXT
+  cmd: put notes/todo --session 01a243ea-6196-723a-8dec-7cf98b2440ae --at 2026-11-11T11:30:32.322+08:00 --as q.md $TEXT
 
+A turn is written one piece at a time: q.md, a.md, then the reasoning slices
+t/001.md, t/002.md, ... (numbered from 001). Every piece of one turn carries
+the same --at and the same --session, which is what puts them in one directory:
+
+  sessions/<session>/<date>/<slot>/<turn>/q.md  a.md  t/001.md  src.md
+
+--session <id> is required for a piece: a turn always belongs to a session, and
+the id becomes a path segment (letters, digits, '.', '_', '-'; at most 96 bytes).
 --at <RFC3339> names which turn this piece belongs to: the same --at always
 lands in the same turn directory, and does not consume a sequence number.
---as <name> is this piece's file name inside that turn directory (q.md, a.md,
-t/000.md). It must be a relative path inside the turn, and it requires --at.
+--as <name> is this piece's file name inside that turn directory. It must be a
+relative path inside the turn, and it requires --at.
 
-The point of both is that a turn's pieces must share one directory: read on
-that directory reassembles the whole turn, and recall uses it to say "same
-turn". Leaving the directory name to the caller would be a copy of the server's
-layout, and a copy drifts. round (see 'help round') writes a whole turn in one
-call and is usually what you want instead.
+The point is that a turn's pieces must share one directory: read on that
+directory reassembles the whole turn, and recall uses it to say "same turn".
+The server derives the date, the slot and the turn id from --at, so the caller
+never spells the layout out - a copy of the layout would drift.
 
 A successful write returns: ok <address> (<project>@<branch>:<path>; base <sha>)
 The FIRST token after "ok " is the address to read back; the parenthetical is context,
@@ -239,7 +246,7 @@ Three axes narrow a search, and they compose:
   --before / --after / --older-than    which stretch of time
 
 Addresses are per piece, and a turn lives in a directory holding all its pieces
-(q.md / a.md / t/000.md ...). Reading the directory gives the whole turn at once:
+(q.md / a.md / t/001.md ...). Reading the directory gives the whole turn at once:
 the question, the answer, every reasoning piece, and the provenance line.
 
 Example: read 记忆体@main:record/2026-11-25/062/102445.583660-1-hostA
@@ -272,14 +279,15 @@ read <addr> [<addr> ...]
 
 Read full entries. Multiple entries can be read at once to reduce round trips.
 
-A turn stores its pieces as separate files in one directory:
+A turn stores its pieces as separate files in one directory. The directory lives
+under its session, then the local date, then the 10-minute slot of that day:
 
-    record/2026-11-25/062/102445.583660-1-hostA/
+    sessions/6f1b0d2a-4c33-7a91-b2c8-0d5e1a9f3746/2026-11-25/062/102445.583660-1-hostA/
         q.md        the question
         a.md        the answer
-        t/000.md    reasoning, piece 1
+        t/001.md    reasoning, piece 1
+        t/002.md    reasoning, piece 2
         src.md      who wrote it
-        ses.md      which session
 
 Reading the directory gives the whole turn. Reading one piece gives only that piece,
 which is the right thing when you already know which part you want.
@@ -295,13 +303,13 @@ Sliding exists because the next question after finding one memory is almost alwa
 guess the neighbouring address.
 
 An address is what recall / log / ls return, e.g.
-BlackEggAI/weft@main:record/2026-11-25/062/102445.583660-1-hostA
+BlackEggAI/zero@main.chat:sessions/6f1b0d2a-4c33-7a91-b2c8-0d5e1a9f3746/2026-11-25/062/102445.583660-1-hostA
 
 Directories with recall: off cannot be read; if the declaration says "do not surface this," read must not return the full text,
 or the declaration is meaningless.
 
-Example: read BlackEggAI/weft@main:record/2026-11-25/062/102445.583660-1-hostA
-         read <that turn>/t/000.md      just the first reasoning piece
+Example: read BlackEggAI/zero@main.chat:sessions/6f1b0d2a-…/2026-11-25/062/102445.583660-1-hostA
+         read <that turn>/t/001.md      just the first reasoning piece
 
 Output shape:
   default      body first, then one provenance line: -- source=weft · endpoint=laptop · created=...
@@ -311,8 +319,8 @@ Output shape:
 
 Bodies are stored bare — not one byte of provenance inside them. That is what makes
 git's content addressing work: the same text written twice is the same blob, so
-repeating it costs nothing. Provenance lives beside the body (src.md / ses.md in the
-turn's directory), which is why it can be moved to the end of the output without loss.
+repeating it costs nothing. Provenance lives beside the body (src.md, one per turn
+directory), which is why it can be moved to the end of the output without loss.
 `
 
 const detail_grep = `
@@ -393,7 +401,7 @@ List memories, one line per memory, narrowed to a day or a date range and/or a s
 Without a date and without a range, lists the latest day that has data.
 
 A turn is one line, not 5-25 lines: a turn stores its pieces as separate files
-(q.md / a.md / t/000.md ...), and listing files turns one question into twenty rows.
+(q.md / a.md / t/001.md ...), and listing files turns one question into twenty rows.
 The line gives the turn's directory (read it to get the whole turn) and the question.
 
 What the line looks like:

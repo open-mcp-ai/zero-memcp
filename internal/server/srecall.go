@@ -46,20 +46,6 @@ const (
 	srecallLayerN = 8
 )
 
-// layerOrder 是参与分层 RRF 的层名，同时也是路径前缀。
-//
-// 与 semantic.go 的 isSemanticContent 保持同一套词：层是写在路径上的
-// （`record/YYYY-MM-DD/…`），不是写在正文里的——thought 切片正文里有
-// 一层 `layer: thought`，record 没有，只看正文会把 record 全归成空层。
-// layerOrder 是历史布局的层名，只在新结构判不出层时当兜底。
-//
-// 服务端曾经只能靠这几个词认层（写在路径上），于是**每加一种新布局就要改代码**，
-// 而改漏的后果是静默的：那一层的东西全部归为空层，在分层 RRF 里同台竞争。
-//
-// 现在主判据是结构而非词表（见 layerOfAddr）：磁盘上怎么摆，层就是什么。
-// 这里只留一层历史兼容，新布局不依赖它。
-var layerOrder = []string{"fact", "record", "review", "thought"}
-
 // layerOfAddr 从物理地址（project@branch/path）里判层。
 //
 // 「层」是分层 RRF 的维度：每层的第 1 名都拿 1/(k+1)，名次只在同层内比较。
@@ -72,7 +58,7 @@ var layerOrder = []string{"fact", "record", "review", "thought"}
 // 现在的判据只有一条规则：**轮次目录里的部件按文件名分，其余按第一段目录分。**
 //
 //	daily@zero/2026-11-11/069/113032.322562-local/q.md   -> "q"      （轮次部件）
-//	daily@zero/2026-11-11/069/113032.322562-local/t/000.md -> "t"    （轮次部件）
+//	daily@zero/2026-11-11/069/113032.322562-local/t/001.md -> "t"    （轮次部件）
 //	daily@zero/thought/2026-11-27/101500.1-2-x.md        -> "thought"（旧布局的桶）
 //	daily@zero/law/00-who-speaks.md                      -> "law"    （文档型）
 //	daily@zero/2026-11-27/a.md                           -> ""       （根级切片，独立层）
@@ -94,7 +80,7 @@ func layerOfAddr(addr string) string {
 	}
 	dir, base := pathDirBase(path)
 
-	// 轮次部件：父目录是轮次 id（q.md / a.md），或祖父目录是（t/000.md）。
+	// 轮次部件：父目录是轮次 id（q.md / a.md），或祖父目录是（t/001.md）。
 	if isRoundDirName(dirBaseName(dir)) {
 		return trimExt(base)
 	}

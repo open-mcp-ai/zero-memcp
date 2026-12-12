@@ -89,13 +89,14 @@ write:
 	if br == "" {
 		t.Fatal("分支不应为空")
 	}
-	// 路径必须永远是 桶/日期/槽/文件名 四级——分槽不是可选项，
-	// 桶也不能省：省了它就只能靠正文猜内容类型，猜错不会报错。
-	if got := strings.Count(path, "/"); got != 3 {
-		t.Fatalf("路径必须是 桶/日期/槽/文件名 四级（三个斜杠），实际 %d 级: %s", got+1, path)
+	// 路径必须永远是 日期/槽/文件名 三级——分槽不是可选项。
+	// 不带树名的裸写没有前缀，形状与树名写入相同，只是少了那一段。
+	parts := strings.Split(path, "/")
+	if len(parts) != 3 {
+		t.Fatalf("路径必须是 日期/槽/文件名 三级，实际 %d 级: %s", len(parts), path)
 	}
-	if !strings.HasPrefix(path, bucketDoc+"/") {
-		t.Fatalf("一句名言没有思维链/问答的特征行，应该进 doc 桶，实际: %s", path)
+	if len(parts[0]) != 10 || len(parts[1]) != 3 {
+		t.Fatalf("前两段该是日期与三位槽号，实际: %s", path)
 	}
 
 	// 2. 写未声明的分类 fact → 应该被策略拒绝

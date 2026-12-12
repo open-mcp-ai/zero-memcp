@@ -25,7 +25,7 @@ func TestRecallThoughtHitShowsRoundQuestion(t *testing.T) {
 
 	put := func(as, body string) {
 		t.Helper()
-		if _, err := s.execTermVars("put daily@main:record --at "+at+" --as "+as+" $TEXT",
+		if _, err := s.execTermVars("put daily@main --session sess-test --at "+at+" --as "+as+" $TEXT",
 			map[string]string{"TEXT": body}, nil, Viewer{}, c); err != nil {
 			t.Fatalf("put %s: %v", as, err)
 		}
@@ -60,7 +60,7 @@ func TestRoundQuestionFallsBackToAnswer(t *testing.T) {
 
 	put := func(as, body string) {
 		t.Helper()
-		if _, err := s.execTermVars("put daily@main:record --at "+at+" --as "+as+" $TEXT",
+		if _, err := s.execTermVars("put daily@main --session sess-test --at "+at+" --as "+as+" $TEXT",
 			map[string]string{"TEXT": body}, nil, Viewer{}, c); err != nil {
 			t.Fatalf("put %s: %v", as, err)
 		}

@@ -74,7 +74,7 @@ func TestReadRoundPieceStaysSingle(t *testing.T) {
 		{"a.md", "答：乙"},
 		{"t/000.md", "推理丙"},
 	} {
-		res, err := s.execTermVars("put daily@main --at "+at+" --as "+p.as+" $TEXT",
+		res, err := s.execTermVars("put daily@main --session sess-test --at "+at+" --as "+p.as+" $TEXT",
 			map[string]string{"TEXT": p.body}, nil, Viewer{}, c)
 		if err != nil {
 			t.Fatalf("put %s: %v", p.as, err)
@@ -149,30 +149,21 @@ func TestRoundProvenanceIsPerRoundNotPerPiece(t *testing.T) {
 	}
 }
 
-// 落点已经带日期时不再叠日期。
+// 树名不能已经带着日期：日期由服务端按写入时刻填，调用方只给树名。
 //
-// 无条件拼日期会把 `record/2026-12-05` 变成
-// `record/2026-12-05/2026-12-05/…`：同一层意思说两遍，而且只从地址
-// 才看得出不对劲——库里只是多了些怪路径，没有任何报错。
-func TestPutDoesNotDoubleDate(t *testing.T) {
+// 兼容「日期已给就不再叠」等于承认两种写法都对——于是同一棵树里
+// 会同时出现 `record/2026-12-05/…` 与 `record/2026-12-06/2026-12-06/…`
+// 两种深度，而读取侧要为两种各写一遍，漏掉的那一种不报错、只是查不到。
+func TestPutRejectsTreePathWithDate(t *testing.T) {
 	s, _ := newTestServer(t, "")
 	c := Caller{User: "zero", Root: true}
-	at := "2026-11-11T11:30:32.322562+08:00"
 
-	res, err := s.execTermVars("put daily@main:record/2026-11-11 --at "+at+" --as q.md $TEXT",
-		map[string]string{"TEXT": "问：日期只该出现一次"}, nil, Viewer{}, c)
-	if err != nil {
-		t.Fatalf("put: %v", err)
+	_, err := s.execTermVars("put daily@main:record/2026-11-11 $TEXT",
+		map[string]string{"TEXT": "一篇随笔"}, nil, Viewer{}, c)
+	if err == nil {
+		t.Fatal("树名带日期必须报错，而不是默默兼容")
 	}
-	// 只数落点路径那一段：响应里地址与虚拟地址各印一遍，与「双重日期」无关。
-	f := strings.Fields(strings.TrimPrefix(strings.TrimSpace(res.Text), "ok "))
-	if len(f) == 0 {
-		t.Fatalf("没返回地址: %s", res.Text)
-	}
-	if n := strings.Count(f[0], "2026-11-11"); n != 1 {
-		t.Fatalf("落点路径里日期应恰好一次，实际 %d 次: %s", n, f[0])
-	}
-	if !strings.HasPrefix(f[0], "daily/record/2026-11-11/") {
-		t.Fatalf("应落在 daily/record/2026-11-11/ 下: %s", f[0])
+	if !strings.Contains(err.Error(), "ends with a date") {
+		t.Fatalf("报错该说清是树名带了日期，实际: %v", err)
 	}
 }

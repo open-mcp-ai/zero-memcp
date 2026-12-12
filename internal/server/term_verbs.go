@@ -33,7 +33,7 @@ var zeroGrammar = term.NewGrammar(dataWordsAreTheCallers([]term.Op{
 		PayloadType:    term.PayloadVar,
 		Flags:          []string{"session", "where", "dry-run", "at", "as"},
 		Valueless:      []string{"where", "dry-run"},
-		Usage:          "put [<tree>] [--session <id>] [--where] $TEXT",
+		Usage:          "put [<tree>] [--session <id>] [--where] [--at <RFC3339>] [--as <name>] $TEXT",
 		// Detail 是 help put 的正文。它住在动词声明里而不是 help.go：
 		// 一个动词的用法和它的解释分开写，改一处忘一处是迟早的事。
 	},
@@ -287,16 +287,6 @@ var zeroGrammar = term.NewGrammar(dataWordsAreTheCallers([]term.Op{
 		Target:      true,
 		PayloadType: term.PayloadVar,
 		Usage:       "write <p>@<br>/<path> $TEXT",
-	},
-	{
-		Name:           "round",
-		Detail:         detail_round,
-		Kind:           term.KindPayload,
-		Target:         true,
-		TargetOptional: true,
-		PayloadType:    term.PayloadVar,
-		Flags:          []string{"at", "session"},
-		Usage:          "round [<tree>] [--at <RFC3339>] [--session <id>] $ROUND",
 	},
 	{
 		Name:        "apply",

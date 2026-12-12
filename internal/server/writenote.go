@@ -2,7 +2,7 @@ package server
 
 import (
 	"crypto/sha1"
-	"crypto/sha256"
+
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -31,46 +31,40 @@ import (
 // 各自用 Name 区分。服务端不知道 q/a/t 是什么，只负责拼路径。
 type roundAnchor struct {
 	At   time.Time
-	Name string // 轮次目录内的相对名，如 q.md / a.md / t/000.md
+	Name string // 轮次目录内的相对名，如 q.md / a.md / t/001.md
 }
 
 func (s *Server) writeNoteGit(kind, text, session, source string, c Caller, explicit, treePrefix string) (addr, project, branch string, newBranch bool, err error) {
 	return s.writeNoteGitAt(kind, text, session, source, c, explicit, treePrefix, nil)
 }
 
-// sanitizeSession 把一个自由文本的会话 id 变成安全的路径段。
+// sanitizeSession 检查会话 id 能不能当一个路径段。
 //
-// 会话 id 由调用方给（dsh 给的是 UUID，测试给的是任意串），它要当
-// 目录名就必须先过一遍：路径分隔符、`..`、控制字符、超长都得挡掉。
-// 不做这一步的后果不是报错，而是写到意料之外的位置——那是最难查的
-// 一类 bug，因为它看起来「写入成功」。
+// 只检查，不改写。曾经的写法是把非法字节按 %XX 编码、超长截断加哈希——
+// 那会让路径里出现调用方根本没给过的字符：写的是 `sub:01a1…`，
+// 落到的目录叫 `sub%3A01a1…`，于是「我写的是哪条会话」和「它落在哪」
+// 变成两件事，排查时只能猜。
 //
-// 允许的字符集故意收窄到 [A-Za-z0-9._-]：UUID、时间戳、常见的
-// `sess-1` / `dog9-0` 全部原样保留（路径可读，人能直接照着 ls）。
-// 其余字节按 %XX 编码，编码后可逆、不产生分隔符。
-// 超过 96 字节时改用前缀 + sha256 短码：长 id 会把路径顶到
-// Windows 的 260 字符上限，而截断不加哈希会撞车。
-func sanitizeSession(session string) string {
+// 会话 id 由客户端生成（dsh 给的是 UUID），它自己能保证格式。
+// 给不出合法 id 就是调用方的错，报错比静默改写强。
+// 96 字节的上限是 Windows 260 字符路径预算里留给会话段的那一份。
+func sanitizeSession(session string) (string, error) {
 	session = strings.TrimSpace(session)
 	if session == "" {
-		return ""
+		return "", nil
 	}
-	var b strings.Builder
+	if len(session) > 96 {
+		return "", fmt.Errorf("session id is %d bytes, longer than the 96-byte path segment limit", len(session))
+	}
 	for i := 0; i < len(session); i++ {
 		c := session[i]
 		switch {
 		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '.', c == '_', c == '-':
-			b.WriteByte(c)
 		default:
-			fmt.Fprintf(&b, "%%%02X", c)
+			return "", fmt.Errorf("session id %q contains %q, which cannot be a path segment (allowed: letters, digits, '.', '_', '-')", session, string(c))
 		}
 	}
-	out := b.String()
-	if len(out) <= 96 {
-		return out
-	}
-	sum := sha256.Sum256([]byte(session))
-	return out[:64] + "-" + hex.EncodeToString(sum[:8])
+	return session, nil
 }
 
 func (s *Server) writeNoteGitAt(kind, text, session, source string, c Caller, explicit, treePrefix string, anchor *roundAnchor) (addr, project, branch string, newBranch bool, err error) {
@@ -241,33 +235,49 @@ func (s *Server) writeNoteGitAt(kind, text, session, source string, c Caller, ex
 	//
 	// 为什么不把这几条也归到桶里：那会把「我让你写到这里」变成
 	// 「我猜你要写到这里」，而错位的写入比报错难查得多。
-	newLayout := strings.Trim(treePrefix, "/") == "" && (anchor == nil || anchor.Name == "")
-	if newLayout {
-		bucket := bucketOf(body)
-		path = blockPath(bucket, now, contentID(body))
-	} else if sess := sanitizeSession(session); sess != "" {
-		path = "sessions/" + sess + "/" + stampPath
-	} else {
-		// 非会话写入：路径与之前完全一致，存量一条都不用搬。
-		path = stampPath
-		if treePrefix = strings.Trim(treePrefix, "/"); treePrefix != "" {
-			// 前缀已经以日期结尾时不再叠日期：`record` 与 `record/2026-12-05`
-			// 都是合理写法，无条件拼日期会把后者变成
-			// `record/2026-12-05/2026-12-05/…`——同一层意思说两遍。
-			if looksLikeDate(pathBase(treePrefix)) {
-				path = treePrefix + "/" + fmt.Sprintf("%03d", slot) + "/" + stamp
-			} else {
-				path = treePrefix + "/" + path
-			}
-		}
-	}
-
-	// 轮次相对名接在**时间戳之后**：`<树>/<日期>/<槽>/<轮次id>/q.md`。
+	// 有且只有一种机器落盘形状：
 	//
-	// 位置不能反过来（`<树>/q.md/<日期>/…`）：轮次目录必须是第一层间隔，
-	// 否则一个目录里装的是「所有日期的 q.md」，而不是「这一轮的所有文件」。
+	//	sessions/<会话id>/<日期>/<槽>/<轮次id>/{q.md,a.md,t/001.md,…}
+	//
+	// 没有第二种。按内容分桶（qa/thought/msg/ref/doc + node/blob + node/chain）
+	// 那套已经删掉：同一份记忆只能有一个地址，两个地址就是两个都不对。
+	// 也没有裸落的 <日期>/<槽>/<stamp>.md——机器写的东西一定属于某一轮，
+	// 一定在某条会话下面。
+	sess, serr := sanitizeSession(session)
+	if serr != nil {
+		return "", "", "", false, serr
+	}
 	if anchor != nil && anchor.Name != "" {
-		path += "/" + strings.Trim(anchor.Name, "/")
+		// 轮次部件：必须有会话。给不出就报错，不造占位符——
+		// `sessions/_/…` 不是任何一条会话，它只是把「这条数据没有会话」
+		// 这个缺陷藏进一个看起来正常的目录名里。
+		//
+		// 相对名接在**时间戳之后**：`sessions/<会话>/<日期>/<槽>/<轮次id>/q.md`。
+		// 位置不能反过来：轮次目录必须是第一层间隔，否则一个目录里装的
+		// 是「所有日期的 q.md」，而不是「这一轮的所有文件」。
+		if sess == "" {
+			return "", "", "", false, fmt.Errorf("a round piece (--as %s) needs --session: every round belongs to a session", anchor.Name)
+		}
+		path = "sessions/" + sess + "/" + stampPath + "/" + strings.Trim(anchor.Name, "/")
+	} else if sess != "" {
+		// 不带 --as 的一整轮：同样在会话下面。
+		path = "sessions/" + sess + "/" + stampPath
+	} else if treePrefix = strings.Trim(treePrefix, "/"); treePrefix != "" {
+		// 随笔/文档：树名由调用方点名（me/、law/、notes/…），服务端不替它猜。
+		//
+		// 树名不能已经带着日期：`record/2026-12-05` 是「树名 + 日期」
+		// 两种写法混在一起——无条件拼日期会变成
+		// `record/2026-12-05/2026-12-05/…`（同一层意思说两遍），
+		// 而兼容它（日期已给就不再叠）就等于承认两种写法都对。
+		// 日期由服务端按写入时刻填，调用方只给树名。
+		if looksLikeDate(pathBase(treePrefix)) {
+			return "", "", "", false, fmt.Errorf("tree path %q ends with a date: give the tree name only (%q), the date comes from the write time",
+				treePrefix, strings.TrimSuffix(treePrefix, "/"+pathBase(treePrefix)))
+		}
+		path = treePrefix + "/" + stampPath
+	} else {
+		// 不带树名的裸写：前缀为空，形状不变。
+		path = stampPath
 	}
 
 	// 进程内判重：同一段正文刚刚已经写过，就别再写第二个路径了。
@@ -283,7 +293,7 @@ func (s *Server) writeNoteGitAt(kind, text, session, source string, c Caller, ex
 	//
 	// 只拿正文当指纹会把**不同的片**判成同一片：实测 round 写
 	// {"q":"同一段文字","a":"同一段文字","t":["同一段文字"]}，
-	// 回复说 3 片都写了，read 回来只剩问那一片——因为 a.md 与 t/000.md
+	// 回复说 3 片都写了，read 回来只剩问那一片——因为 a.md 与 t/001.md
 	// 命中 q.md 的指纹，两次写入被当作重复跳过了。中间没有任何一句报错。
 	//
 	// 带 path 之后三种情形都对：同一路径同一正文（重试）= 幂等跳过；
@@ -298,16 +308,8 @@ func (s *Server) writeNoteGitAt(kind, text, session, source string, c Caller, ex
 		if p, _ := prev.(string); p != "" {
 			switch _, rerr := repo.Read(writeBranch, strings.TrimPrefix(p, targetProject+"/")); rerr {
 			case nil:
-				// 同一份正文再写一次：正文不重复写，但**这次出现**要记下来。
-				// 进程内判重比内容哈希更早发现重复，所以出处也得在这里补，
-				// 否则「同一段话在不同的会话里各写了一次」会只剩第一次的出处。
-				if newLayout {
-					if _, err := addOccurrence(repo, writeBranch, contentID(body), path, bucketOf(body),
-						now.UTC().Format(time.RFC3339), source, endpoint, session,
-						targetProject+"@"+writeBranch+":"+path); err != nil {
-						s.logf("record occurrence for %s@%s:%s: %v", targetProject, writeBranch, path, err)
-					}
-				}
+				// 同一份正文再写一次：正文不重复写。出处那边也不重复写
+				// （轮次目录有 src.md、随笔有同名 .meta，都是「已存在就不动」）。
 				return targetProject + "/" + p, targetProject, writeBranch, false, nil
 			default:
 				s.dedup.Delete(dk)
@@ -318,46 +320,14 @@ func (s *Server) writeNoteGitAt(kind, text, session, source string, c Caller, ex
 	if err := repo.Write(writeBranch, path, []byte(body), gitstore.ModeContent); err != nil {
 		return "", "", "", false, err
 	}
-	// 新布局：出处进 node/blob/<id>.json，不再有 .meta。
+	// 出处旁挂：轮次目录里的 src.md，一轮一份。
 	//
-	// .meta 是老布局「元数据与内容焊在一个文件里」的残留：一篇一份，
-	// 同一份内容的 N 次出现就是 N 份重复的信封。新布局把它收进一个
-	// 按内容哈希分的文件里，重复的部分只有一条 occurrence。
-	if newLayout {
-		if _, err := addOccurrence(repo, writeBranch, contentID(body), path, bucketOf(body),
-			now.UTC().Format(time.RFC3339), source, endpoint, session,
-			targetProject+"@"+writeBranch+":"+path); err != nil {
-			// 出处写不进去不算写入失败：正文已经落盘了，而正文才是记忆本体。
-			s.logf("record occurrence for %s@%s:%s: %v", targetProject, writeBranch, path, err)
-		}
-	}
-	// 出处旁挂在同名 .meta 里。
-	//
-	// 为什么不写进正文：写进去就不是裸正文了，同一段内容会因为
-	// 写入时刻不同而算出不同的 sha1，git 又只能各存一份——
-	// 绕一圈回到原点。
-	//
-	// 为什么不写进文件名：源/端点/会话都是自由文本，用分隔符拼进名字
-	// 就得回答「名字里本来就有分隔符怎么办」。JSON 没有这个问题。
-	//
-	// 代价是每篇多一个 tree 条目（约 140 字节，轮次里则是一轮两个）。
-	// 相对于正文，这个开销小到可以忽略；而正文因为裸存，重复的部分
-	// 一个字节都不用再存。
-	// 摆放分两种，取决于这一篇是不是轮次的部件：
-	//
-	//	轮次部件（带 anchor）-> 目录级 src.md，一轮一份（会话在路径里）
-	//	其它（随笔、文档）   -> 同名 .meta，一篇一份
-	//
-	// 轮次为什么必须目录级：一轮有 N 个思维链片，每片一份 .meta 就是
-	// N 份完全相同的 session 字符串。而存量数据（迁移后）本来就是
-	// 目录级，运行时写 .meta 会让一个库里存在两套摆法。
-	//
-	// 为什么不在两个场景都统一成目录级：随笔没有「轮次目录」这个容器，
-	// 塞一份 src.md 进去会变成一篇不是记忆的文件。
-	if newLayout {
-		// 新布局的出处已经在 node/blob/<id>.json 里，没有 .meta / src.md。
-	} else if anchor != nil && anchor.Name != "" {
-		// 轮次目录可能是父目录，也可能是祖父——`t/000.md` 的父目录是 `t/`。
+	// 只有轮次有出处文件。随笔/文档没有：它的路径里已经带了日期、槽、
+	// 时刻、端点，唯一多出来的「谁写的」不值得为它多一个文件——那正是
+	// .meta 的形状（一篇一份、字段大半为空、时间与路径完全重复），
+	// 存量里 41,004 个 .meta 就是这笔账。
+	if anchor != nil && anchor.Name != "" {
+		// 轮次目录可能是父目录，也可能是祖父——`t/001.md` 的父目录是 `t/`。
 		// 早先用 LastIndex 取父目录，于是思维链片的出处写进了轮次目录下面的
 		// `t/`，一轮因此有两个 src.md，而读取时只会命中一个。
 		roundDir := roundDirOf(path)
@@ -383,13 +353,6 @@ func (s *Server) writeNoteGitAt(kind, text, session, source string, c Caller, ex
 		}
 		if source != "" {
 			writeIfAbsent(roundDir+"/src.md", source+"\n")
-		}
-	} else {
-		metaPath := strings.TrimSuffix(path, ".md") + ".meta"
-		meta := fmt.Sprintf("{\"at\":%q,\"source\":%q,\"endpoint\":%q,\"session\":%q}\n",
-			now.Format(time.RFC3339), source, endpoint, session)
-		if err := repo.Write(writeBranch, metaPath, []byte(meta), gitstore.ModeContent); err != nil {
-			s.logf("write provenance for %s@%s:%s: %v", targetProject, writeBranch, metaPath, err)
 		}
 	}
 
@@ -775,7 +738,11 @@ func (s *Server) writeTarget(c Caller, defaultBranch string) (project, branch st
 	}
 	if len(streams) == 1 {
 		pol, _ := s.policyOf(streams[0])
-		return streams[0], branchOf(pairs, streams[0], defaultBranch), pol, nil
+		br, err := branchOf(pairs, streams[0])
+		if err != nil {
+			return "", "", manifest.Policy{}, err
+		}
+		return streams[0], br, pol, nil
 	}
 	if len(streams) > 1 {
 		// 多个流水项目 = 意图不明。此时沉默地选一个，等于让
@@ -789,19 +756,31 @@ func (s *Server) writeTarget(c Caller, defaultBranch string) (project, branch st
 	for _, p := range cands {
 		if v, ok := s.policies.Load(p); ok {
 			pol := v.(manifest.Policy)
+			br, err := branchOf(pairs, p)
+			if err != nil {
+				return "", "", manifest.Policy{}, err
+			}
 			// SKILL.md 可以指向别的仓库，但目标必须同样可见且可写，
-			// 否则回落到它自己——规则不能把写入引到凭证看不见的地方。
-			br := branchOf(pairs, p, defaultBranch)
+			// 否则不跳——规则不能把写入引到凭证看不见的地方。
+			//
+			// 目标的分支取**目标自己**的可写分支，不拿声明者的分支顶上：
+			// 两个项目的分支名不同时，用声明者的分支去写目标项目就是
+			// 写错分支，而且不报错。
 			if pol.Target != p && pol.Target != "" {
-				if c.Mount.Visible(pol.Target, br) && s.allowed(c, pol.Target, br, configBitWrite) {
-					return pol.Target, branchOf(pairs, pol.Target, br), pol, nil
+				if tbr, terr := branchOf(pairs, pol.Target); terr == nil &&
+					c.Mount.Visible(pol.Target, tbr) && s.allowed(c, pol.Target, tbr, configBitWrite) {
+					return pol.Target, tbr, pol, nil
 				}
 				pol.Target = p
 			}
 			return p, br, pol, nil
 		}
 	}
-	return cands[0], branchOf(pairs, cands[0], defaultBranch), manifest.Default(cands[0]), nil
+	cbr, err := branchOf(pairs, cands[0])
+	if err != nil {
+		return "", "", manifest.Policy{}, err
+	}
+	return cands[0], cbr, manifest.Default(cands[0]), nil
 }
 
 // writeCand 是一个可写的 (项目, 分支) 组合。
@@ -815,13 +794,16 @@ type writeCand struct {
 // 不返回 Mount.DefaultBranch()：那是「默认分支」，与「这张凭证
 // 被授权写哪个分支」是两件事。受限凭证的默认分支是 zero，
 // 但它能写的只有挂载表里那条。
-func branchOf(pairs []writeCand, project, fallback string) string {
+//
+// 找不到就报错，不回退到 defaultBranch：回退会把「这个项目其实
+// 没挂载」变成「写到默认分支去了」，而调用方以为写的是它要的那个分支。
+func branchOf(pairs []writeCand, project string) (string, error) {
 	for _, p := range pairs {
 		if p.project == project {
-			return p.branch
+			return p.branch, nil
 		}
 	}
-	return fallback
+	return "", fmt.Errorf("no writable branch for %s under this credential", project)
 }
 
 // policyOf 取某项目已加载的策略，没有就用默认。

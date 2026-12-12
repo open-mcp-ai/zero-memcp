@@ -8,6 +8,11 @@ import "sync/atomic"
 type backgroundRun struct {
 	stop chan struct{}
 	kick chan struct{} // 容量 1：写入后请求尽快跑一次，满了就是已有待办
+	// done 在循环真正退出时关闭。stop 只表达「请停」，不表达「已经停了」：
+	// 循环可能正卡在一次 fetch/push 里，那还要几秒钟。关闭数据目录之前
+	// 必须等这个信号，否则清理会撞上仍在写的 git 进程——在 Windows 上
+	// 表现为 TempDir RemoveAll 报 "directory not empty"。
+	done chan struct{}
 }
 
 // backgroundRunner 表达「最多只有一个实例在跑」的后台循环。
@@ -32,6 +37,7 @@ func (r *backgroundRunner) start() (*backgroundRun, bool) {
 	run := &backgroundRun{
 		stop: make(chan struct{}),
 		kick: make(chan struct{}, 1),
+		done: make(chan struct{}),
 	}
 	if !r.cur.CompareAndSwap(nil, run) {
 		return nil, false
@@ -39,10 +45,16 @@ func (r *backgroundRunner) start() (*backgroundRun, bool) {
 	return run, true
 }
 
-// stopNow 停掉正在跑的循环（若有）。可重复调用。
+// stopNow 停掉正在跑的循环并等它真正退出（若有）。可重复调用。
+//
+// 等它退出是必须的：后台循环会做 I/O（git fetch/push、写索引快照），
+// 调用方紧接着就要关仓库、删数据目录。不等就是「一边删一边写」，
+// 在 Windows 上表现为 TempDir RemoveAll 报 "directory not empty"，
+// 在 Linux 上则是随机的一次 "cannot lock ref"。
 func (r *backgroundRunner) stopNow() {
 	if run := r.cur.Swap(nil); run != nil {
 		close(run.stop)
+		<-run.done
 	}
 }
 

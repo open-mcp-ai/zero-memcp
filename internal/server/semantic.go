@@ -904,7 +904,7 @@ func (s *Server) semanticSearch(query string, floor float64) []vecindex.Hit {
 // 一轮的各个部件就在同一个目录里：
 //
 //	record/2026-11-11/069/113032.322562-1-hostB/
-//	    q.md      a.md      t/000.md      t/001.md
+//	    q.md      a.md      t/001.md      t/002.md
 //
 // 所以「同轮」= 路径的轮次目录相同。这是**结构**，不是约定：
 // 写入时同一个 --at 决定轮次 id，它们必然同目录；反过来，不同轮不同目录。
@@ -955,7 +955,7 @@ func (s *Server) companionRecord(thoughtID string) (string, string) {
 //
 // 两种布局：
 //
-//	<轮次目录>/t/000.md      新布局：父目录就叫 t
+//	<轮次目录>/t/001.md      新布局：父目录就叫 t
 //	thought/<日期>/xxx.md    旧布局：前缀就叫 thought
 func isThoughtPiece(path string) bool {
 	dir, _ := pathDirBase(path)

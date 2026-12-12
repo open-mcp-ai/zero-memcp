@@ -74,7 +74,7 @@ func TestAllWriteVerbsRecordOpAndPublish(t *testing.T) {
 	putOut := run("put", map[string]any{
 		"name": "mem",
 		"arguments": map[string]any{
-			"cmd":  "put blackegg/me@zero $BODY",
+			"cmd":  "put blackegg/me@zero --session write-side-effects $BODY",
 			"vars": map[string]string{"BODY": "put 写的内容"},
 		},
 	})
@@ -85,7 +85,7 @@ func TestAllWriteVerbsRecordOpAndPublish(t *testing.T) {
 	run("ref", map[string]any{
 		"name": "mem",
 		"arguments": map[string]any{
-			"cmd": "ref blackegg/me@zero blackegg/me@zero/" + putAddr,
+			"cmd": "ref blackegg/me@zero blackegg/me@zero/" + putAddr + " --session write-side-effects",
 		},
 	})
 

@@ -6,14 +6,17 @@ import (
 	"testing"
 )
 
-// session 写进 frontmatter 当溯源，但不参与判重。
+// 会话 id 在**路径**里，不在正文、也不在旁挂文件里。
 //
-// 这两件事必须分开，而 2026-11-23 那次改动把它们绑在一起砍了：
-// 为了不让压缩分叉把同一段对话重写成 N 条，连 session 字段本身
-// 也不落盘了。结果是同一条分支上再也没法回答「这几条来自哪个会话」。
+// 三件事同时成立才叫对：
+//   - 正文是裸的（写进去的字节 = 读出来的字节）
+//   - 会话 id 出现在地址上（`sessions/<id>/…`），于是 log --session 是纯内存筛选
+//   - 同一段正文换一个会话再写，仍然只落一份（判重不看 session）
 //
-// 下面三条钉住边界：该留的留（溯源），该判的照判（内容判重）。
-func TestSessionRecordedInSidecarButNotDeduped(t *testing.T) {
+// 第三件与第一件是一对：2026-11-23 为了压掉压缩分叉的重复，把 session
+// 写进了正文——重复没了，但同一段内容因为写入时刻不同算出不同 blob，
+// 内容寻址当场失效。现在两者各归各位。
+func TestSessionRecordedInPathButNotDeduped(t *testing.T) {
 	s, _ := newTestServer(t, `
 [server]
 data = "."
@@ -32,8 +35,10 @@ root = true
 	if err != nil {
 		t.Fatalf("写入失败: %v", err)
 	}
-	addr1 := strings.TrimPrefix(strings.TrimSpace(res1), "ok ")
-	addr1 = strings.Fields(addr1)[0]
+	addr1 := strings.Fields(strings.TrimPrefix(strings.TrimSpace(res1), "ok "))[0]
+	if !strings.Contains(addr1, "sessions/sess-alpha/") {
+		t.Fatalf("会话 id 必须在路径里，实际地址 %q", addr1)
+	}
 
 	// --raw：断言的是落盘正文。裸存——正文里一个字节的元数据都没有，
 	// 这样同一段内容才算得出同一个 sha1。
@@ -44,13 +49,8 @@ root = true
 	if strings.Contains(raw, "session:") || strings.Contains(raw, "source:") {
 		t.Fatalf("落盘正文必须是裸的，实际带元数据: %s", raw)
 	}
-	// 出处没丢，它在新布局的出处节点里（node/blob/<id>.json）。
-	blob, err := s.ExecLine(context.Background(), "read "+nodeBlobAddrOf(addr1)+" --raw")
-	if err != nil {
-		t.Fatalf("读取出处失败: %v", err)
-	}
-	if !strings.Contains(blob, "sess-alpha") {
-		t.Fatalf("出处节点里没有 session: %s", blob)
+	if strings.TrimSpace(raw) != "同一个答案" {
+		t.Fatalf("正文该原样存取，实际 %q", raw)
 	}
 
 	// 同一段正文换一个会话再写一次：仍然是同一条记忆，返回已有地址。
@@ -60,18 +60,18 @@ root = true
 	if err != nil {
 		t.Fatalf("第二次写入失败: %v", err)
 	}
-	addr2 := strings.TrimPrefix(strings.TrimSpace(res2), "ok ")
-	addr2 = strings.Fields(addr2)[0]
+	addr2 := strings.Fields(strings.TrimPrefix(strings.TrimSpace(res2), "ok "))[0]
 	if addr2 != addr1 {
 		t.Fatalf("session 混进了判重键：同一段正文换会话后生成了新切片 %q（原 %q）", addr2, addr1)
 	}
 }
 
-// 没有会话的写入（write 动词、库调用方）不该留下空的 session 行。
+// 没有会话的写入（随笔、文档）不进 sessions/，也就没有会话段。
 //
-// 空行会让「按 session 过滤」变成一个大杂烩：所有无会话切片都命中
-// 同一个空值，看起来像一个真实会话。
-func TestSessionLineOmittedWhenEmpty(t *testing.T) {
+// 空会话不写成 `sessions//…`，也不造 `sessions/_/…` 占位：前者不是
+// 合法路径，后者把「这条数据没有会话」这个缺陷藏进一个看起来正常的
+// 目录名里——两者都会让「按会话列举」多出一个不存在的会话。
+func TestNoSessionWriteStaysOutOfSessions(t *testing.T) {
 	s, _ := newTestServer(t, `
 [server]
 data = "."
@@ -90,24 +90,17 @@ root = true
 	if err != nil {
 		t.Fatalf("写入失败: %v", err)
 	}
-	addr := strings.TrimPrefix(strings.TrimSpace(res), "ok ")
-	addr = strings.Fields(addr)[0]
-
-	raw, err := s.ExecLine(context.Background(), "read "+addr+" --raw")
-	if err != nil {
-		t.Fatalf("读回切片失败: %v", err)
-	}
-	if strings.Contains(raw, "session:") {
-		t.Fatalf("无会话的写入不该留下 session 行:\n%s", raw)
+	addr := strings.Fields(strings.TrimPrefix(strings.TrimSpace(res), "ok "))[0]
+	if strings.HasPrefix(addr, "sessions/") || strings.Contains(addr, "sessions/_/") {
+		t.Fatalf("无会话的写入不该进 sessions/，实际 %q", addr)
 	}
 }
 
-// session 必须能被检索到。
+// 会话 id 必须能当路径段：只检查，不改写。
 //
-// 写路径索引的是整份文件（含 frontmatter），重建路径也是——两边必须
-// 一致，否则同一份记忆的可检索性会随进程重启变化，BM25 的 docLen
-// 也跟着漂。这条测试就是钉住「写完立刻能按 session 查到」。
-func TestSessionSidecarNotIndexed(t *testing.T) {
+// 改写（`:` → `%3A`、超长截断加哈希）会让路径里出现调用方根本没给过
+// 的字符，于是「我写的是哪条会话」和「它落在哪」变成两件事。
+func TestSessionIDMustBeAPathSegment(t *testing.T) {
 	s, _ := newTestServer(t, `
 [server]
 data = "."
@@ -122,17 +115,15 @@ name = "alice"
 root = true
 `)
 
-	if _, err := s.ExecLineVars(context.Background(), "put --session 01a21b56-890b-759d $1", nil, []string{"可检索性"}); err != nil {
-		t.Fatalf("写入失败: %v", err)
+	for _, bad := range []string{"sub:01a1", "a/b", "..", "a b", strings.Repeat("x", 97)} {
+		if _, err := s.ExecLineVars(context.Background(), "put --session "+bad+" $1", nil, []string{"x"}); err == nil {
+			t.Fatalf("会话 id %q 不能当路径段，必须报错而不是改写", bad)
+		}
 	}
-
-	// 新契约：session **不进索引**。正文是裸的，出处是旁挂的 .meta，
-	// 而 .meta 不是一篇记忆，不进检索——它若进，搜一句话会同时命中
-	// 「正文」和「谁写的」，召回里一半命中是元数据。
-	//
-	// 这里断言「按 session 搜不到记忆」，不是「session 丢了」：
-	// 它仍能在 read 的出处行、recall 的出处标签里看到。
-	if hits := s.idxNow().Search("01a21b56-890b-759d", 5, 0); len(hits) != 0 {
-		t.Fatalf("出处旁挂不该进索引，却命中 %d 条", len(hits))
+	// 合法的那几种照旧：UUID、带点/下划线/短横的。
+	for _, good := range []string{"6f1c0a52-1111-2222-3333-444455556666", "sess_1.a-b"} {
+		if _, err := s.ExecLineVars(context.Background(), "put --session "+good+" $1", nil, []string{"x"}); err != nil {
+			t.Fatalf("会话 id %q 合法，不该被拒: %v", good, err)
+		}
 	}
 }

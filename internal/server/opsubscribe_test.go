@@ -172,7 +172,15 @@ func TestPeerSubscriptionWakesOnPeerChangeAndSkipsSelf(t *testing.T) {
 	var kicks atomic.Int64
 	hook := func() { kicks.Add(1) }
 	self.peerEventHook.Store(&hook)
-	self.syncState.runner.start()
+	// 这个用例只关心「kick 能叫醒订阅方」，不跑同步循环本身；
+	// 但 runner 的所有权必须有人交还（stopNow 会等 run.done），
+	// 否则 Close 卡在这条测试里 —— 所以配一个只等人的伴生 goroutine。
+	if run, ok := self.syncState.runner.start(); ok {
+		go func() {
+			defer close(run.done)
+			<-run.stop
+		}()
+	}
 
 	done := make(chan error, 1)
 	go func() {

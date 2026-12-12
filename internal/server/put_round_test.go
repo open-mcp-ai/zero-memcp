@@ -23,7 +23,7 @@ func TestPutAsSharesOneRoundDir(t *testing.T) {
 	at := "2026-11-11T11:30:32.322562+08:00"
 
 	put := func(as, body string) string {
-		target := "daily@main --at " + at + " --as " + as
+		target := "daily@main --session sess-test --at " + at + " --as " + as
 		res, err := s.execTermVars("put "+target+" $TEXT", map[string]string{"TEXT": body}, nil, Viewer{}, c)
 		if err != nil {
 			t.Fatalf("put %s: %v", as, err)

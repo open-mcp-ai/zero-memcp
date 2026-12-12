@@ -209,6 +209,10 @@ type Server struct {
 	// 造新快照再 Store。Index 自身也已无锁（见 internal/index）。
 	treesPtr atomic.Pointer[treeSet]
 
+	// branchGen 记录每条分支被写入侧发布过几次（见 publishWriteTrees）。
+	// 全量扫描用它判断扫描结果对某条分支是否已经过时。
+	branchGen sync.Map // key: project@branch → *atomic.Uint64
+
 	// roles 是收窄档案表（roles.json）。与 ACL 同包不同文件：
 	// ACL 回答「这格开没开」，role 回答「这一次只让它看多小」。
 	roles *acl.RoleStore
@@ -816,9 +820,7 @@ func (s *Server) startDataPlane() {
 					p.FinishedAt = time.Now()
 					s.setIndexProgress(p)
 					s.logf("background index build failed: %v", err)
-					return
 				}
-				s.reconcileAfterAsyncScan()
 			}()
 		} else {
 			startupStage("building initial index (reading every branch of every project)")
@@ -934,6 +936,19 @@ func (s *Server) Reload() error {
 
 	startupStage("reload: scanning repositories")
 
+	// 水位必须记「扫描开始时看到的那批 head」，不是扫描结束后重新读一遍的。
+	//
+	// 差别就是竞态本身：扫描要几十秒，期间一次 put / 外部 push 完全落得
+	// 进来。结尾重读会把那个新 head 记成「已看过」——而它的内容是从
+	// 旧快照建的树，根本没进内存树。于是下一轮比对看不出差异，那条分支
+	// 就一直隐形：read 读得到（走 git），ls / log / grep 看不见（走树），
+	// 且不报任何错。
+	//
+	// 记旧 head 的后果是下一轮 checkExternalUpdates 会看出推进并重刷它，
+	// 那正是它该做的事。
+	headsAtScanStart := s.treeHeadsSnapshot()
+	gensAtScanStart := s.branchGenSnapshot()
+
 	// 快速路径：先试索引快照。
 	//
 	// 冷启动实测 33 秒（扫描 23s + 分词 9s），而这两件事的结果是确定的：
@@ -952,7 +967,7 @@ func (s *Server) Reload() error {
 			Phase: "ready", Done: docs, Total: docs,
 			StartedAt: buildStart, FinishedAt: time.Now(),
 		})
-		s.rememberTreeHeads()
+		s.recordScannedHeads(headsAtScanStart, nil)
 		return nil
 	}
 
@@ -973,7 +988,7 @@ func (s *Server) Reload() error {
 	// scanning/building——调用方能区分「还没建完」和「确实没有」。
 	// 建完之后一次换成完整的盘上索引。
 	idx := index.New()
-	s.publishTrees(trees, idx)
+	s.publishScannedTrees(trees, idx, headsAtScanStart, gensAtScanStart)
 
 	// 待索引的块数：只数参与索引的分支（[index] include/exclude）。
 	// 这个数是进度的分母，也是「有多少内容没进检索」的唯一依据。
@@ -1239,7 +1254,7 @@ func (s *Server) Reload() error {
 		}
 	}
 
-	s.publishTrees(slim, idx)
+	s.publishScannedTrees(slim, idx, headsAtScanStart, gensAtScanStart)
 	s.setIndexProgress(indexProgress{
 		Phase: "ready", Done: indexed, Total: totalBlocks,
 		StartedAt: buildStart, FinishedAt: time.Now(),
@@ -1248,31 +1263,139 @@ func (s *Server) Reload() error {
 		readNS.Seconds(), tokenizeNS.Seconds(), indexed)
 
 	// 更新观察水位：让下一次 checkExternalUpdates 有比对基准。
-	s.rememberTreeHeads()
+	//
+	// 用的是扫描开始那一刻的 head（见上），所以扫描期间推进的分支会
+	// 在下一轮被看成「动过」并重刷——那是正确的补偿，不是多余的工作。
+	s.recordScannedHeads(headsAtScanStart, nil)
+
+	// 扫描期间的写入必须在这里补一遍：上面发布的树是 t0 的快照，
+	// 而 t0 之后写进来的内容已经发布过树、也被这行覆盖掉了。
+	s.reconcileAfterScan()
 	return nil
 }
 
-// reconcileAfterAsyncScan 补偿「扫描期间发生的写入」。
+// publishScannedTrees 发布一份「全量扫描的结果」，但**不动扫描期间被写过的分支**。
+//
+// 为什么需要：扫描要几十秒（96k 路径），而服务从第一秒就在接请求。
+// 期间的每一次 put 都已经由写路径发布过正确的树；扫描结果是 t0 的快照，
+// 直接整体替换等于把那些写入从树里抹掉——内容还在 git 里（read 读得到），
+// 但 ls / log / grep 看不见，且不报错。
+//
+// 判据是「扫描期间动过」，两份：
+//   - 写入侧发布代数变了（写路径每发布一次 +1）——这是**直接**判据，
+//     不依赖 git 状态在某一瞬间长什么样；
+//   - head 与扫描起点不同（外部 push）。
+//
+// 动过的分支保留已发布的那份，交给紧随其后的 reconcileAfterScan 重扫
+// 对齐；没动过的分支用扫描结果（它比内存里那份更权威）。
+//
+// 扫描结果里没有、但搞扫描期间新建的分支同样要留住——它只存在于写入侧
+// 发布的那份树里。
+func (s *Server) publishScannedTrees(scanned []*memory.Tree, idx *index.Index, headsAtStart map[string]branchHead, gensAtStart map[string]uint64) {
+	// 「判断谁被动过」与「替换树列表」必须原子：中间插进一次写入的发布，
+	// 这次替换就会带着旧基线把它盖掉——那正是要防的那种丢失。
+	s.mutateTrees("", "", func(cur *treeSet) *treeSet {
+		var curTrees []*memory.Tree
+		if cur != nil {
+			curTrees = cur.trees
+		}
+		touched := s.branchesTouchedSince(headsAtStart, gensAtStart)
+		if len(touched) == 0 {
+			return &treeSet{trees: scanned, idx: idx}
+		}
+		kept := make(map[string]*memory.Tree, len(curTrees))
+		for _, t := range curTrees {
+			kept[treeHeadKey(t.Project, t.Branch)] = t
+		}
+		out := make([]*memory.Tree, 0, len(scanned)+len(touched))
+		seen := make(map[string]bool, len(scanned))
+		for _, t := range scanned {
+			key := treeHeadKey(t.Project, t.Branch)
+			seen[key] = true
+			if touched[key] {
+				if live, ok := kept[key]; ok {
+					out = append(out, live)
+					continue
+				}
+			}
+			out = append(out, t)
+		}
+		for key, t := range kept {
+			if !seen[key] && touched[key] {
+				out = append(out, t)
+			}
+		}
+		return &treeSet{trees: out, idx: idx}
+	})
+}
+
+// branchesTouchedSince 列出「扫描期间被动过」的分支。
+func (s *Server) branchesTouchedSince(start map[string]branchHead, gensAtStart map[string]uint64) map[string]bool {
+	out := map[string]bool{}
+	for key, g := range s.branchGenSnapshot() {
+		if old, ok := gensAtStart[key]; !ok || old != g {
+			out[key] = true
+		}
+	}
+	for key, head := range s.treeHeadsSnapshot() {
+		if old, ok := start[key]; !ok || old.Commit != head.Commit {
+			out[key] = true
+		}
+	}
+	return out
+}
+
+// branchGen 是「写入侧发布过多少次这一条分支的树」的计数器。
+//
+// 存在的理由：全量扫描与写入并发，判断「扫描结果还能不能用」不能靠
+// 某一瞬间的 git 状态（待折叠改动的可见时机、head 的读取时机都在变），
+// 只能靠一个写入侧自己维护的事实。扫描开始记一次，发布前再记一次，
+// 变了就说明这条分支的树已经被写入侧改过——扫描结果对它已经过时。
+func (s *Server) bumpBranchGen(project, branch string) {
+	v, _ := s.branchGen.LoadOrStore(treeHeadKey(project, branch), new(atomic.Uint64))
+	v.(*atomic.Uint64).Add(1)
+}
+
+// branchGenSnapshot 取每条分支当前代数的副本。
+func (s *Server) branchGenSnapshot() map[string]uint64 {
+	out := map[string]uint64{}
+	s.branchGen.Range(func(k, v any) bool {
+		if key, ok := k.(string); ok {
+			out[key] = v.(*atomic.Uint64).Load()
+		}
+		return true
+	})
+	return out
+}
+
+// reconcileAfterScan 补偿「扫描期间发生的写入」。
 //
 // 后台构建有个新窗口：扫描从 t0 开始，而服务从 t0 就在接请求。若这期间
 // 有 put / sync 落到某条分支，发布出去的树是 t0 之前的快照——新内容会
 // 出现在索引里（写路径自己 AddWithTime）但不在树里，ls / log 就看不到它。
 //
 // 判据用工作层：有未折叠改动的分支才可能有这个偏差，重扫它一次即可。
+// 它适用于每一条全量路径（同步与异步都是同一个 Reload），不只是启动。
 // 已折叠的写入必然已经进了 git 头，而扫描读的就是 git 头——
 // 那种情况最多差一个 commit 的时间窗，且下一次 checkExternalUpdates
 // 会按 head movement 自动追平。
-func (s *Server) reconcileAfterAsyncScan() {
-	for _, tr := range s.treeList() {
-		repo, err := s.projects.Get(tr.Project)
+func (s *Server) reconcileAfterScan() {
+	// 判据取「仓库里哪条分支有待折叠改动」，而不是「已经发布的树里有
+	// 哪条分支」。早先遍历树列表，漏掉的是最该补的那种：
+	// 扫描期间**新建**的分支——比如扫描开始时那条分支还不存在，期间的
+	// 一次 put 建出了它，于是扫描快照里没有它的树，publishTrees 一并
+	// 把它盖掉，而这里又只看得见已发布的树，谁都不会再看它一眼。
+	// 症状是写成功、搜得到（写路径自己加过索引），但 ls / log / 树里
+	// 永远没有它，直到下一次整库重扫——静默，且只丢一部分内容。
+	for _, proj := range s.projects.Names() {
+		repo, err := s.projects.Get(proj)
 		if err != nil {
 			continue
 		}
-		if repo.Pending(tr.Branch) == 0 {
-			continue
-		}
-		if err := s.refreshBranch(tr.Project, tr.Branch); err != nil {
-			s.logf("post-scan reconcile %s@%s: %v", tr.Project, tr.Branch, err)
+		for _, br := range repo.PendingRefs() {
+			if err := s.refreshBranch(proj, br); err != nil {
+				s.logf("post-scan reconcile %s@%s: %v", proj, br, err)
+			}
 		}
 	}
 }
@@ -2214,21 +2337,6 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 	// "cmd never references $BODY"。两套替换机制并存必然打架，只留一套。
 	cmd := a.Cmd
 
-	// 一句里塞一整轮：cmd 不引用任何值，args 对象本身就是载荷。
-	//
-	// 这是 termcp 给 call 的同一条规则（internal/mcp/term.go 的
-	// framesFromTheBag）：一个不写引用的调用没有歧义可解，那张表
-	// 就是请求本身。这里只对 round 开这个口——别的动词的载荷是正文，
-	// 一张表不是正文，猜错会把参数当内容写进库，比报错难查得多。
-	//
-	// 表已变成载荷，readArgsArg 刚才并进 vars 的那些值就不能再留着：
-	// 同一个 key 同时是「载荷里的字段」和「一个命名变量」时，
-	// 后者的存在只会让 termcp 报一句「$q 没人引用」。
-	if bag, ok := bagPayload(cmd, a.Args); ok {
-		cmd += " $1"
-		posArgs, vars = []string{bag}, a.Vars
-	}
-
 	// 空 cmd 就是「给我指南」。
 	//
 	// 工具声明里写着「an empty command shows the overview」，而实测
@@ -2240,8 +2348,6 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 	// 就是那张动词表。
 	//
 	// 声明与行为不一致时改行为：这里把空命令换成 help。
-	// 放在 bagPayload 之后：那条路径用 args 对象当载荷，cmd 为空是
-	// 合法的（只要首词是 round），不能被当成「要指南」。
 	if strings.TrimSpace(cmd) == "" {
 		cmd = "help"
 	}
@@ -3449,12 +3555,8 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 				dir = roundDirOf(path)
 			}
 			if dir == "" {
-				// 新布局没有轮次目录，「这一轮」记在链上（node/chain）。
-				if txt, ok := s.readAroundChain(c, proj, br, path, around); ok {
-					return TermResult{Text: txt}, nil
-				}
 				return TermResult{}, invalidf(nil,
-					"read --around: %s is not part of a turn (no turn directory in its path, and no chain records it)",
+					"read --around: %s is not part of a turn (its path has no turn directory)",
 					fields[0])
 			}
 			anchor := &turn{dir: dir, rep: memory.Block{Project: proj, Branch: br, Path: dir}}
@@ -3636,9 +3738,6 @@ func (s *Server) execStatement(line string, v Viewer, c Caller) (TermResult, err
 
 	case "put":
 		return s.execPut(rest, c)
-
-	case "round":
-		return s.execRound(rest, c)
 
 	case "remind":
 		return s.execRemind(rest, c)

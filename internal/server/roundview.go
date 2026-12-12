@@ -121,12 +121,12 @@ func (s *Server) renderRound(repo *gitstore.Repo, branch, dir string, files []st
 	}
 
 	if !wrote {
-		// 目录里有东西，但一个部件都没有（比如只放了 .meta）。
+		// 目录里有东西，但一个部件都没有。
 		// 不返回空串：空串会被当成「未命中」，而这里的情况是「目录在、
 		// 内容不在」，两者的差别对调用方是「换个地址」和「这条路走不通」。
 		return "", fmt.Errorf("no readable pieces in %s", dir)
 	}
-	// 出处取自这一轮的部件（q.md 的 .meta，没有就退到 src.md / ses.md）。
+	// 出处取自这一轮的 src.md（一轮一份）。
 	if prov, ok := s.provFor(repo, branch, dir+"/q.md"); ok {
 		if line := provenanceLine(prov); line != "" {
 			sb.WriteString("\n" + line + "\n")

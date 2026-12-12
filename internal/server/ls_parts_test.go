@@ -25,7 +25,7 @@ func TestLsListsPartsWhenPointedInsideRound(t *testing.T) {
 
 	put := func(as, body string) {
 		t.Helper()
-		if _, err := s.execTermVars("put daily@main:record --at "+at+" --as "+as+" $TEXT",
+		if _, err := s.execTermVars("put daily@main --session sess-test --at "+at+" --as "+as+" $TEXT",
 			map[string]string{"TEXT": body}, nil, Viewer{}, c); err != nil {
 			t.Fatalf("put %s: %v", as, err)
 		}
@@ -36,7 +36,7 @@ func TestLsListsPartsWhenPointedInsideRound(t *testing.T) {
 	put("t/001.md", "第二片推理")
 
 	date, slot, stamp := roundSlotParts(t, at)
-	dir := "daily/record/" + date + "/" + slot + "/" + stamp + "-local"
+	dir := "sessions/sess-test/" + date + "/" + slot + "/" + stamp + "-local"
 
 	// 指向轮次目录：列出 q/a/t，各带首行摘要。
 	out, _, err := s.execLs(dir, c)
@@ -78,7 +78,7 @@ func TestLsDayStaysOneLinePerRoundEvenWithSingleRound(t *testing.T) {
 
 	put := func(as, body string) {
 		t.Helper()
-		if _, err := s.execTermVars("put daily@main:record --at "+at+" --as "+as+" $TEXT",
+		if _, err := s.execTermVars("put daily@main --session sess-test --at "+at+" --as "+as+" $TEXT",
 			map[string]string{"TEXT": body}, nil, Viewer{}, c); err != nil {
 			t.Fatalf("put %s: %v", as, err)
 		}

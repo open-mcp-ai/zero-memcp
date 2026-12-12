@@ -179,44 +179,49 @@ func (s *Server) addBlockLocked(project string, repo *gitstore.Repo, branch, pat
 		hash = e.Hash
 	}
 
-	cur := s.treeList()
-	next := cloneTreeList(cur)
-
-	// 已发布的树不可修改：先 clone 那一棵，改副本。
-	ti := findTree(next, project, branch)
-	var tree *memory.Tree
-	if ti < 0 {
-		tree = &memory.Tree{Project: project, Branch: branch}
-		next = append(next, tree)
-	} else {
-		tree = cloneTree(next[ti])
-		next[ti] = tree
-	}
-
-	// 同路径覆盖（同一毫秒内重写同一文件时不会产生重复条目）
-	replaced := false
-	for i := range tree.Blocks {
-		if tree.Blocks[i].Path == path {
-			tree.Blocks[i].Size = size
-			tree.Blocks[i].Time = mtime
-			tree.Blocks[i].Hash = hash
-			replaced = true
-			break
+	s.mutateTrees(project, branch, func(cur *treeSet) *treeSet {
+		var curTrees []*memory.Tree
+		if cur != nil {
+			curTrees = cur.trees
 		}
-	}
-	if !replaced {
-		tree.Blocks = append(tree.Blocks, memory.Block{
-			Project: project,
-			Branch:  branch,
-			Path:    path,
-			Size:    size,
-			Time:    mtime,
-			Hash:    hash,
-			Read:    read,
-		})
-		tree.Sort()
-	}
-	s.publishTrees(next, idx)
+		next := cloneTreeList(curTrees)
+
+		// 已发布的树不可修改：先 clone 那一棵，改副本。
+		ti := findTree(next, project, branch)
+		var tree *memory.Tree
+		if ti < 0 {
+			tree = &memory.Tree{Project: project, Branch: branch}
+			next = append(next, tree)
+		} else {
+			tree = cloneTree(next[ti])
+			next[ti] = tree
+		}
+
+		// 同路径覆盖（同一毫秒内重写同一文件时不会产生重复条目）
+		replaced := false
+		for i := range tree.Blocks {
+			if tree.Blocks[i].Path == path {
+				tree.Blocks[i].Size = size
+				tree.Blocks[i].Time = mtime
+				tree.Blocks[i].Hash = hash
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			tree.Blocks = append(tree.Blocks, memory.Block{
+				Project: project,
+				Branch:  branch,
+				Path:    path,
+				Size:    size,
+				Time:    mtime,
+				Hash:    hash,
+				Read:    read,
+			})
+			tree.Sort()
+		}
+		return treesWith(cur, next)
+	})
 }
 
 // indexedPaths 返回内存树里某条分支的全部路径（副本）。
@@ -355,7 +360,7 @@ func (s *Server) makeBlockKeep(project, branch string, e gitstore.Entry, read fu
 	// 同名的 meta.index 清单——
 	//
 	//	[2] BlackEggAI/weft/bge-m3/main/record/2026-12-05/101/165326...-312-hostB
-	//	    { "slices": { "record/2026-12-05/101/.../t/000.md": "2e8b5511..." } }
+	//	    { "slices": { "record/2026-12-05/101/.../t/001.md": "2e8b5511..." } }
 	//
 	// 于是「最近 5 条」实际只覆盖 3 轮，recall 里一半命中是索引自己。
 	// 而 semantic.go 早就有 isSemanticBlock / treeHasSemanticContent 两道
@@ -518,42 +523,53 @@ func (s *Server) refreshPath(project, branch, path string, exists bool) error {
 		}
 	}
 
-	// ② 树：不可变发布。先复制树列表，再克隆目标树并修改副本。
-	cur := s.treeList()
-	next := cloneTreeList(cur)
-	ti := findTree(next, project, branch)
-	var tree *memory.Tree
-	if ti < 0 {
-		if !exists {
-			return nil
+	// ② 树：不可变发布。读-改-发整段在 mutateTrees 里，否则并发的另一次
+	// 发布会带着它读到的旧树覆盖掉这一次（见 mutateTrees 的注释）。
+	missing := false
+	s.mutateTrees(project, branch, func(cur *treeSet) *treeSet {
+		var curTrees []*memory.Tree
+		if cur != nil {
+			curTrees = cur.trees
 		}
-		tree = &memory.Tree{Project: project, Branch: branch}
-		next = append(next, tree)
-	} else {
-		tree = cloneTree(next[ti])
-		next[ti] = tree
-	}
-
-	replaced := false
-	for i := range tree.Blocks {
-		if tree.Blocks[i].Path != path {
-			continue
-		}
-		if exists {
-			block.Body = nil // 只在这一轮有用，不留进长期树
-			tree.Blocks[i] = block
+		next := cloneTreeList(curTrees)
+		ti := findTree(next, project, branch)
+		var tree *memory.Tree
+		if ti < 0 {
+			if !exists {
+				missing = true
+				return nil
+			}
+			tree = &memory.Tree{Project: project, Branch: branch}
+			next = append(next, tree)
 		} else {
-			tree.Blocks = append(tree.Blocks[:i], tree.Blocks[i+1:]...)
+			tree = cloneTree(next[ti])
+			next[ti] = tree
 		}
-		replaced = true
-		break
+
+		replaced := false
+		for i := range tree.Blocks {
+			if tree.Blocks[i].Path != path {
+				continue
+			}
+			if exists {
+				block.Body = nil // 只在这一轮有用，不留进长期树
+				tree.Blocks[i] = block
+			} else {
+				tree.Blocks = append(tree.Blocks[:i], tree.Blocks[i+1:]...)
+			}
+			replaced = true
+			break
+		}
+		if !replaced && exists {
+			block.Body = nil
+			tree.Blocks = append(tree.Blocks, block)
+			tree.Sort()
+		}
+		return treesWith(cur, next)
+	})
+	if missing {
+		return nil
 	}
-	if !replaced && exists {
-		block.Body = nil
-		tree.Blocks = append(tree.Blocks, block)
-		tree.Sort()
-	}
-	s.publishTrees(next, idx)
 
 	// ③ SKILL.md 变了要重解析策略：它决定「谁能看见什么」。
 	if exists && (path == "SKILL.md" || strings.HasSuffix(path, "/SKILL.md")) {
@@ -702,14 +718,19 @@ func (s *Server) refreshBranch(project, branch string) error {
 		tree.Blocks[i].Body = nil
 	}
 
-	cur := s.treeList()
-	next := cloneTreeList(cur)
-	if ti := findTree(next, project, branch); ti < 0 {
-		next = append(next, tree)
-	} else {
-		next[ti] = tree
-	}
-	s.publishTrees(next, idx)
+	s.mutateTrees(project, branch, func(cur *treeSet) *treeSet {
+		var curTrees []*memory.Tree
+		if cur != nil {
+			curTrees = cur.trees
+		}
+		next := cloneTreeList(curTrees)
+		if ti := findTree(next, project, branch); ti < 0 {
+			next = append(next, tree)
+		} else {
+			next[ti] = tree
+		}
+		return treesWith(cur, next)
+	})
 	return nil
 }
 
@@ -747,24 +768,29 @@ func (s *Server) dropBranch(project, branch string) {
 	}
 	defer release()
 
-	cur := s.treeList()
-	ti := findTree(cur, project, branch)
-	if ti < 0 {
-		return
-	}
-	idx := s.idxNow()
-	if idx != nil {
-		// 批量撤：整条分支可能是几万篇，逐条 Remove 是 O(N²)。
-		var gone []string
-		for _, b := range cur[ti].Indexable() {
-			gone = append(gone, b.ID())
+	s.mutateTrees(project, branch, func(set *treeSet) *treeSet {
+		var cur []*memory.Tree
+		if set != nil {
+			cur = set.trees
 		}
-		idx.RemoveBatch(gone)
-	}
-	next := make([]*memory.Tree, 0, len(cur)-1)
-	next = append(next, cur[:ti]...)
-	next = append(next, cur[ti+1:]...)
-	s.publishTrees(next, idx)
+		ti := findTree(cur, project, branch)
+		if ti < 0 {
+			return nil
+		}
+		idx := s.idxNow()
+		if idx != nil {
+			// 批量撤：整条分支可能是几万篇，逐条 Remove 是 O(N²)。
+			var gone []string
+			for _, b := range cur[ti].Indexable() {
+				gone = append(gone, b.ID())
+			}
+			idx.RemoveBatch(gone)
+		}
+		next := make([]*memory.Tree, 0, len(cur)-1)
+		next = append(next, cur[:ti]...)
+		next = append(next, cur[ti+1:]...)
+		return treesWith(set, next)
+	})
 }
 
 // allIndexableBlocks 返回全库可索引块的副本（测试与诊断用）。

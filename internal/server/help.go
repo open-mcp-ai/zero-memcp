@@ -14,7 +14,7 @@ func helpOverview() string {
 zero-memcp: persistent memory. Writes are stored locally and remain available after restart.
 
 put [<tree>] $TEXT           write to a tree (put --where [<tree>] probes destination without writing)
-round [<tree>] $ROUND        write a whole turn at once: {"q":…,"a":…,"t":[…]} into one round directory
+put <tree> --session <id> --at <RFC3339> --as q.md $TEXT   write one piece of a turn (--as a.md, --as t/001.md, …)
 ref <tree> <addr>            add a reference to existing memory in a tree without copying its content
 recall <text> [--scope T] [--role q,a,t] [--has L]  search; --role picks a turn layer; --has keeps only entries containing that literal
 read <addr> [<addr>...]     read full text; a turn's directory gives the whole turn (q + a + reasoning)

@@ -30,7 +30,7 @@ func TestConcurrentWritesDoNotCollide(t *testing.T) {
 	for i := 0; i < n; i++ {
 		go func(idx int) {
 			defer wg.Done()
-			cmd := fmt.Sprintf("put blackegg/me@fact/2026-10-24 -- item-%d-unique-payload", idx)
+			cmd := fmt.Sprintf("put blackegg/me@fact -- item-%d-unique-payload", idx)
 			out, err := callMCP(t, srv, tok, cmd)
 			if err != nil {
 				errs[idx] = err

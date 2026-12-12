@@ -49,6 +49,7 @@ func (s *Server) startSemanticMaintainer(interval time.Duration) {
 	stop, kick := run.stop, run.kick
 
 	go func() {
+		defer close(run.done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {

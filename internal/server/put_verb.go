@@ -49,7 +49,7 @@ func (s *Server) execPut(rest string, c Caller) (TermResult, error) {
 	//
 	//	put q  -> 071/113032.322562-1-hostB/q.md
 	//	put a  -> 071/113032.401887-2-hostB/a.md   <- 不同目录，一轮被拆成两次
-	//	put t  -> 071/113032.512004-3-hostB/t/000.md
+	//	put t  -> 071/113032.512004-3-hostB/t/001.md
 	//
 	// 带上同一个 --at，三次写成同一个轮次 id、同一个目录，
 	// 而且**不再消耗序号**（由 --at 本身唯一定位），这才是「一轮」。
@@ -59,7 +59,7 @@ func (s *Server) execPut(rest string, c Caller) (TermResult, error) {
 		atRaw = v.val
 	}
 
-	// --as <相对路径>：这一片在轮次目录里的名字（q.md / a.md / t/000.md）。
+	// --as <相对路径>：这一片在轮次目录里的名字（q.md / a.md / t/001.md）。
 	//
 	// 为什么不直接用 head 里的 `<tree>/path`：那样路径会落在时间戳**之前**
 	// （tree/q.md/2026-11-11/071/...），而轮次目录必须是第一层隔间。
@@ -98,7 +98,7 @@ func (s *Server) execPut(rest string, c Caller) (TermResult, error) {
 		// 保留头部的目标路径（剥掉 @session 与 flag 后剩下的部分）。
 		var tgt []string
 		for _, tok := range strings.Fields(head) {
-			if strings.HasPrefix(tok, "@") && !strings.Contains(tok, "/") {
+			if strings.HasPrefix(tok, "@") {
 				continue
 			}
 			tgt = append(tgt, tok)
@@ -122,7 +122,12 @@ func (s *Server) execPut(rest string, c Caller) (TermResult, error) {
 	session := ""
 	kept := make([]string, 0, 2)
 	for _, tok := range strings.Fields(head) {
-		if strings.HasPrefix(tok, "@") && !strings.Contains(tok, "/") {
+		// 以 @ 开头的词**就是**会话，不再用「不含 /」当判据：
+		// 那条判据把 `--session a/b` 的 `@a/b` 当成目标，于是会话被
+		// 静默改写成「分支 a + 路径 b」，写进别的分支且不报错。
+		// 目标里的 `@` 在词中间（proj@branch/path），不会撞上这里。
+		// 非法会话 id 由 sanitizeSession 报错，不改写。
+		if strings.HasPrefix(tok, "@") {
 			session = strings.TrimPrefix(tok, "@")
 			continue
 		}
@@ -959,47 +964,7 @@ func addrUnderScope(addr, scope string) bool {
 	if spath == "" {
 		return true
 	}
-	if path == spath || strings.HasPrefix(path, spath+"/") {
-		return true
-	}
-	// 会话在独立的顶层命名空间里：
-	//   `sessions/<session>/<日期>/<槽>/<轮次id>/…`（当前）
-	//   `sessions/<session>/record/<日期>/…`     （2026-12-09 之前的存量）
-	//
-	// 不剥 `sessions/<session>/` 的后果是**静默清空**：persona 的
-	// recordScope 配的就是 `...@branch:record`，而 addrUnderScope 按
-	// 前缀匹配，path 一多出会话段就再也 HasPrefix 不上——写入还能成
-	// （走的是别的判定），但 recall/ls 按这个 scope 一条都取不到会话
-	// 内容，也不报任何错。
-	//
-	// 剥的是固定的两段（`sessions` + 会话名），不是「随便试试看」：
-	// 只在路径确实以 `sessions/` 开头时才剥，别的形状原样匹配。
-	//
-	// 两种形状都要判：老数据带着 `record/`，新写入的不带。只认一种的话，
-	// 同一棵树上的一半数据会对同一个 scope 隐形，而没有任何报错。
-	if rest, ok := strings.CutPrefix(path, "sessions/"); ok {
-		if i := strings.IndexByte(rest, '/'); i > 0 {
-			tail := rest[i+1:]
-			if tail == spath || strings.HasPrefix(tail, spath+"/") {
-				return true
-			}
-			// 当前形状里没有层名，「record」指的就是这一轮的存档：
-			// 把 `record` 当成「会话数据的根」而不是一个子目录。
-			if spath == "record" && isBucketish(tail) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// isBucketish 判断一段路径是不是从时间桶开始的（`2026-11-11/069/…`）。
-func isBucketish(p string) bool {
-	i := strings.IndexByte(p, '/')
-	if i <= 0 {
-		return false
-	}
-	return looksLikeDate(p[:i])
+	return path == spath || strings.HasPrefix(path, spath+"/")
 }
 
 // execSince 列出某棵子树自给定 commit 之后的增量变化。
@@ -1101,7 +1066,7 @@ func (s *Server) execRef(rest string, c Caller) (TermResult, error) {
 	var session string
 	var positional []string
 	for _, tok := range splitWords(rest) {
-		if strings.HasPrefix(tok, "@") && !strings.Contains(tok, "/") {
+		if strings.HasPrefix(tok, "@") {
 			session = strings.TrimPrefix(tok, "@")
 			continue
 		}

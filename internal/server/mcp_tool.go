@@ -16,8 +16,8 @@ func memTool() mcp.Tool {
 			"  recall <text> [--scope T] [--role q,a,t] [--has L] [--older-than 2h|3d]  search; --has keeps only entries whose text contains that literal (exact string lookup in one call)\n"+
 			"  read <addr> [<addr>...] [--around N]  read full text; a turn's directory gives the whole turn\n"+
 			"  grep [-i] [-c|-l] <regex> --in A,B  find a literal in the given entries (-i ignore case, -c count matching lines, -l files only); get the addresses from recall\n"+
-			"  round [<tree>] $ROUND   write a whole turn at once: {\"q\":…,\"a\":…,\"t\":[…]}\n"+
 			"  put [<tree>] $TEXT       append an entry (queued in the dirty layer; commit folds it into history)\n"+
+			"  put <tree> --session <id> --at <RFC3339> --as q.md $TEXT   write one piece of a turn (a.md, t/001.md, …)\n"+
 			"  ref <tree> <addr>        append a reference to existing memory without copying its content\n"+
 			"  log [N] [--scope T]      recent turns (default 5)\n"+
 			"  ls [date] [--since D --until D]  list entries for a day or a range\n"+
@@ -26,7 +26,7 @@ func memTool() mcp.Tool {
 			"  since <tree> <full 40-char SHA|empty>  changes since that commit (commit prints the full SHA)\n"+
 			"  status                   index and semantic readiness\n"+
 			"  help [<verb>]            usage for one verb; an empty command lists every verb\n"+
-			"Addresses are project@branch:path (e.g. BlackEggAI/zero@main:notes/01.md); put and round return a branch-relative path.\n"+
+			"Addresses are project@branch:path (e.g. BlackEggAI/zero@main:notes/01.md); put returns a branch-relative path.\n"+
 			"This is your persistent memory: a successful put is stored locally and remains available after a restart.\n"+
 			"Only the common verbs are listed above. An empty command or help gives the overview of the rest "+
 			"(srecall, cp, mv, delete, write, commit, diff, branch, role, config, …); help --all lists every verb with details.\n"+
@@ -39,7 +39,7 @@ func memTool() mcp.Tool {
 			"A pattern containing '|' MUST go through vars/args: '|' is a pipeline separator, so `grep a|b` is split before substitution. "+
 			"Write `grep $RE` with vars={\"RE\":\"a|b\"}, never `grep a|b` inline.")),
 		mcp.WithArray("args",
-			mcp.Description("Arguments referenced as $1, $2, etc. in cmd — or, for round, the whole turn itself: cmd:\"round\" with a turn object in args needs no reference at all. A reference must occupy a whole word. Values are not escaped or concatenated; pass content here instead of embedding it in cmd."),
+			mcp.Description("Arguments referenced as $1, $2, etc. in cmd. A reference must occupy a whole word. Values are not escaped or concatenated; pass content here instead of embedding it in cmd."),
 			mcp.Items(map[string]any{"type": "string"})),
 		mcp.WithObject("vars",
 			mcp.Description("Named arguments referenced as $NAME in cmd. The same rule as args applies: a reference must occupy a whole word, and every supplied value must be referenced."),

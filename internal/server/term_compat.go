@@ -39,7 +39,6 @@ import (
 // payloadVerbs 是 payload 动词：它们的正文只能是一个引用。
 var payloadVerbs = map[string]bool{
 	"put": true, "write": true, "apply": true, "replace": true,
-	"round":      true,
 	"remote-key": true, "remote-secret": true,
 }
 
@@ -120,41 +119,6 @@ func isPositionalKey(k string) bool {
 		return false
 	}
 	return true
-}
-
-// bagPayload 回答：这一调是不是「一个不带引用的动词 + 一整张表就是载荷」。
-//
-// 规则收得很紧，因为猜错的代价不对称：猜对了省一次拼串，猜错了
-// 就把参数当正文写进库。三条同时成立才算：
-//
-//  1. cmd 里没有任何 $（一旦有引用，调用方已经在说「这个值放哪里」）；
-//  2. cmd 是单句，首词是 round；
-//  3. args 是一个非空对象。
-//
-// 第 2 条只要求**首词**，不要求整行只有一个词：round 的载荷本来
-// 就是一张有字段的表，后面的 flag（--session、--at）不会让它变成
-// 别的东西——表在 round 这个位置上只有一个读法。
-//
-// 数组不走这条路：位置值的个数与含义由动词自己定义，一个三元素
-// 数组到底是 (q,a,t) 还是别的，只有动词知道，边界层不猜。
-func bagPayload(cmd string, raw json.RawMessage) (string, bool) {
-	trimmed := strings.TrimSpace(cmd)
-	if strings.ContainsRune(trimmed, '$') || strings.ContainsAny(trimmed, ";\n") {
-		return "", false
-	}
-	fields := strings.Fields(trimmed)
-	if len(fields) == 0 || fields[0] != "round" {
-		return "", false
-	}
-	body := strings.TrimSpace(string(raw))
-	if !strings.HasPrefix(body, "{") {
-		return "", false
-	}
-	var table map[string]any
-	if err := json.Unmarshal(raw, &table); err != nil || len(table) == 0 {
-		return "", false
-	}
-	return body, true
 }
 
 // normalizeTermInput 把一行的 vars/args 装配成 term.Subst，并做上面几件事。

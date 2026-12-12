@@ -209,7 +209,7 @@ func (s *Server) maintain(done chan struct{}) {
 			//      「index mem layer overgrown (9039 docs > 8000); compacting now」
 			//      ——一次全量压缩，而它压掉的东西本来就不该存在。
 			//
-			// 冷建结束后 reconcileAfterAsyncScan 会补「扫描期间发生的写入」，
+			// 冷建结束后 reconcileAfterScan 会补「扫描期间发生的写入」，
 			// 所以这里不查不会漏掉任何东西。
 			if p := s.indexProgressNow(); !p.Building() && p.Phase != "scanning" {
 				s.checkExternalUpdates()

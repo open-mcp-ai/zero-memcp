@@ -1,9 +1,8 @@
 package server
 
 import (
-	"encoding/json"
-	"os"
 	"strings"
+	"time"
 
 	"github.com/open-mcp-ai/zero-memcp/internal/gitstore"
 	"github.com/open-mcp-ai/zero-memcp/internal/memory"
@@ -261,29 +260,17 @@ func dateOf(ts string) string {
 	return d
 }
 
-// provSidecar 判断路径是不是正文的出处旁挂（与正文同名，后缀 .meta）。
+// provSidecar 判断路径是不是正文的出处文件（轮次目录里的 src.md）。
 //
-// 旁挂与正文一一对应，跟着正文走。它单独出现时没有任何意义，
-// 所以任何面向「有几条记忆」的计数都不该把它算进去。
+// 它单独出现时没有任何意义，所以任何面向「有几条记忆」的计数都不该
+// 把它算进去。
 func provSidecar(path string) bool {
-	if strings.HasSuffix(path, ".meta") {
-		return true
-	}
-	// 目录级出处：一个目录一份 src/ses，管这个轮次里的所有部件。
 	return provFolderSidecar(path)
 }
 
-// provFor 读出与正文旁挂的出处。
+// provFor 读出与正文同目录的出处。
 //
-// 两种摆法，先看 .meta、再看同目录的 src.md / ses.md：
-//
-//	q.md + q.md.meta              运行时写入（服务端自己产）
-//	q.md + src.md + ses.md        迁移后的存量（写入方产，内容寻址天然去重）
-//
-// 为什么两种都认：源/会话只有 21 / 849 种取值，把它们各存成一个文件，
-// 整个库只需 875 个 blob；而 .meta 每篇一份，重复几万份。前者适合存量，
-// 后者适合运行时（一次写入只有一个目录可写）。
-//
+// 只有一种摆法：轮次目录里的 src.md，一轮一份（内容就是 source）。
 // 正文是裸的，出处不在里面。取不到就当没有——缺失出处是常态
 // （早期数据、手工放进仓库的文件），绝不能因此让读取失败。
 func (s *Server) provFor(repo *gitstore.Repo, branch, path string) (noteFrontmatter, bool) {
@@ -293,128 +280,50 @@ func (s *Server) provFor(repo *gitstore.Repo, branch, path string) (noteFrontmat
 	// 出处文件自己不拿出处：否则 src.md 会读出「source=zero」这种废话，
 	// 而且递归调用没有终点。
 	switch pathBase(path) {
-	case "src.md", "ses.md":
+	case "src.md":
 		return noteFrontmatter{}, false
 	}
-	d, err := repo.Read(branch, strings.TrimSuffix(path, ".md")+".meta")
-	if err != nil {
-		// 没 .meta：看同目录的 src.md / ses.md（只在轮次目录里找）。
-		if !isRoundProvenancePath(path) {
-			return noteFrontmatter{}, false
-		}
+	// 出处有两种来源，都是**路径与目录本身**，没有第三份文件：
+	//
+	//	source    轮次目录里的 src.md（一轮一份）
+	//	created   路径里的日期与轮次 id（日期/槽/HHMMSS）
+	//	endpoint  轮次 id 的最后一段
+	//
+	// 曾经的 .meta 把这三样各存一遍：一篇一份、字段大半为空、时间与
+	// 路径完全重复（存量里 41,004 个）。那是把同一件事说两遍。
+	fm := noteFrontmatter{}
+	if isRoundProvenancePath(path) {
 		// 出处放在**轮次目录**上，不在部件自己的子目录里：
-		// 一轮只有一份出处，t/000.md 和 q.md 共用它。
-		dir := roundDirOf(path)
-		src, _ := repo.Read(branch, dir+"/src.md")
-		ses, _ := repo.Read(branch, dir+"/ses.md")
-		if len(src) == 0 && len(ses) == 0 {
-			return noteFrontmatter{}, false
+		// 一轮只有一份出处，t/001.md 和 q.md 共用它。
+		if d, err := repo.Read(branch, roundDirOf(path)+"/src.md"); err == nil {
+			fm.Source = strings.TrimSpace(string(d))
 		}
-		return noteFrontmatter{
-			Source:  strings.TrimSpace(string(src)),
-			Session: strings.TrimSpace(string(ses)),
-		}, true
+		fm.Endpoint = endpointInPath(path)
 	}
-	var m struct {
-		At       string `json:"at"`
-		Source   string `json:"source"`
-		Endpoint string `json:"endpoint"`
-		Session  string `json:"session"`
+	if t := roundTime(path); !t.IsZero() {
+		fm.Created = t.Format(time.RFC3339)
+	} else if d := dateInPathVirt(path); !d.IsZero() {
+		fm.Created = d.Format("2006-01-02")
 	}
-	if json.Unmarshal([]byte(strings.TrimSpace(string(d))), &m) != nil {
+	if fm.Source == "" && fm.Created == "" {
 		return noteFrontmatter{}, false
 	}
-	return noteFrontmatter{
-		Source:   m.Source,
-		Endpoint: m.Endpoint,
-		Created:  m.At,
-		Session:  m.Session,
-	}, true
+	return fm, true
 }
 
-// provForCached 是 provFor 的按-blob 记忆版本。
-//
-// # 为什么要它
-//
-// 出处内容是**内容寻址**的：`src.md` 全库只有几十种取值，`ses.md`
-// 几百种，`.meta` 里真正变动的字段也只有 at/session。同一份内容在
-// git 里是同一个 blob，解压一次就够。
-//
-// 按**路径**记忆没有用（每条路径都不同），按 blob 的 SHA 记忆才有用。
-// 实测（14 万块、3 万轮）：`log --session` 从 35–40 秒降到 2 秒级。
-//
-// 缓存只活一次调用（调用方传进来的 map），不跨请求——它不是索引，
-// 只是「这一遍别重复解压同一份内容」。
-//
-// hashOf 是 path -> blob hash（调用方用一次 repo.List() 建好）。
-// 逐路径去树里查 hash 是错的解法：每次都要从 commit 走到那条路径的
-// 树节点，14 万轮比不缓存还慢（35 秒 → 62 秒，实测）。
-func (s *Server) provForCached(repo *gitstore.Repo, branch, path string, hashOf map[string]string, cache map[string][]byte) (noteFrontmatter, bool) {
-	if !strings.HasSuffix(path, ".md") {
-		return noteFrontmatter{}, false
+// endpointInPath 从轮次目录名里取端点（`HHMMSS.微秒-序号-端点` 的最后一段）。
+func endpointInPath(path string) string {
+	dir := roundDirOf(path)
+	if dir == "" {
+		return ""
 	}
-	switch pathBase(path) {
-	case "src.md", "ses.md":
-		return noteFrontmatter{}, false
+	base := pathBase(dir)
+	if i := strings.LastIndex(base, "-"); i >= 0 && i+1 < len(base) {
+		return base[i+1:]
 	}
-	read := func(p string) ([]byte, error) {
-		if hashOf != nil {
-			sha := hashOf[p]
-			if sha == "" {
-				// 不在 path->hash 表里 = 这棵树里没有这个文件。
-				//
-				// 这里绝不能退回 repo.Read：那会走一遍「commit → 逐层
-				// 解压 tree 对象」去找一个不存在的路径，实测 1.15ms/次。
-				// 而调用方是逐轮判定的（14 万块），于是
-				// 56,000 次 × 1.15ms = 72 秒全花在找不存在的文件上
-				// （实测：候选 56,370 轮，命中 3 轮，不同出处 blob 只有 74 个）。
-				return nil, os.ErrNotExist
-			}
-			if b, hit := cache[sha]; hit {
-				return b, nil
-			}
-			b, berr := repo.ReadBlob(sha)
-			if berr == nil {
-				cache[sha] = b
-			}
-			return b, berr
-		}
-		return repo.Read(branch, p)
-	}
-	d, err := read(strings.TrimSuffix(path, ".md") + ".meta")
-	if err != nil {
-		if !isRoundProvenancePath(path) {
-			return noteFrontmatter{}, false
-		}
-		dir := roundDirOf(path)
-		src, _ := read(dir + "/src.md")
-		ses, _ := read(dir + "/ses.md")
-		if len(src) == 0 && len(ses) == 0 {
-			return noteFrontmatter{}, false
-		}
-		return noteFrontmatter{
-			Source:  strings.TrimSpace(string(src)),
-			Session: strings.TrimSpace(string(ses)),
-		}, true
-	}
-	var m struct {
-		At       string `json:"at"`
-		Source   string `json:"source"`
-		Endpoint string `json:"endpoint"`
-		Session  string `json:"session"`
-	}
-	if json.Unmarshal([]byte(strings.TrimSpace(string(d))), &m) != nil {
-		return noteFrontmatter{}, false
-	}
-	return noteFrontmatter{
-		Source:   m.Source,
-		Endpoint: m.Endpoint,
-		Created:  m.At,
-		Session:  m.Session,
-	}, true
+	return ""
 }
 
-// pathBase 取路径最后一段。
 func pathBase(p string) string {
 	if i := strings.LastIndex(p, "/"); i >= 0 {
 		return p[i+1:]
@@ -459,14 +368,7 @@ func renderNote(content string, prov noteFrontmatter, raw bool) string {
 // 与 provSidecar 的区别是作用域：.meta 管一个文件，src/ses 管整个目录。
 // 它们同样不是「一条记忆」，不该进任何记忆计数或索引。
 func provFolderSidecar(path string) bool {
-	if !isRoundProvenancePath(path) {
-		return false
-	}
-	switch pathBase(path) {
-	case "src.md", "ses.md":
-		return true
-	}
-	return false
+	return isRoundProvenancePath(path) && pathBase(path) == "src.md"
 }
 
 // isRoundProvenancePath 判断「这个路径所在的目录是不是一个轮次目录」。
@@ -502,7 +404,7 @@ func isRoundProvenancePath(path string) bool {
 	if isRoundDirName(pathBase(dir)) {
 		return true
 	}
-	// 再往上看一层：部件可以装在自己的子目录里（t/000.md），
+	// 再往上看一层：部件可以装在自己的子目录里（t/001.md），
 	// 那一层的父才是轮次目录。只看一层的话，思维链的出处全读不到。
 	if i := strings.LastIndex(dir, "/"); i >= 0 {
 		return isRoundDirName(pathBase(dir[:i]))

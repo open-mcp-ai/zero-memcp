@@ -2,8 +2,8 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/open-mcp-ai/termcp/term"
@@ -42,83 +42,44 @@ var payloadVerbs = map[string]bool{
 	"remote-key": true, "remote-secret": true,
 }
 
-// readArgsArg 把 MCP 层的 args 拆成位置值与命名值。
+// readBag 把 MCP 层的 vars / args 交给 termcp 读成一张替换表。
 //
-// 两种形状都收，因为调用方两种都写：
+// 为什么只是转一手：两张表的形状（列表是 $1、对象是 $NAME）、值的文本
+// 规则（字符串原样、其余取紧凑 JSON）、数字键的拒绝，全是 termcp 的
+// term.ReadBag 定的。这里曾经手写过一份完全一样的实现——多几行不是代价，
+// 「同一条规则有两个实现」才是：两份就会漂，而漂的那一刻调用方拿到的是
+// 同一份 payload 的两种文本，谁也查不出哪个对。
 //
-//	["first", "second"]        -> $1, $2
-//	{"q": "…", "a": "…"}     -> $q, $a（并进 vars）
-//
-// 为什么对象要并进 vars 而不是自己再建一张表：$NAME 的插入规则由引用本身
-// 决定，与值来自哪张表无关（termcp 的 Subst 就是这个语义）。两张表只是
-// 两种拼写，下游只认一张。
-//
-// 纯数字 key 必须拒：$1 是位置引用，一个叫 "1" 的名字没有任何引用能到达。
-// 静默接受它等于接受一个永远用不上的值，而调用方以为它生效了。
-func readArgsArg(raw json.RawMessage, vars map[string]string) ([]string, map[string]string, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return nil, vars, nil
-	}
-	var list []any
-	if err := json.Unmarshal(raw, &list); err == nil {
-		out := make([]string, len(list))
-		for i, v := range list {
-			s, verr := argValueText(v)
-			if verr != nil {
-				return nil, nil, fmt.Errorf("args[%d]: %w", i, verr)
-			}
-			out[i] = s
+// 返回值里 Pos 与 Named 是下游要的形态（normalizeTermInput / TakeFrame），
+// Bag 本身留着是因为 TakeFrame 要它。
+func readBag(rawArgs json.RawMessage, rawVars map[string]any) (term.Bag, []string, map[string]string, error) {
+	call := map[string]any{"vars": rawVars}
+	if len(rawArgs) > 0 && string(rawArgs) != "null" {
+		var v any
+		if err := json.Unmarshal(rawArgs, &v); err != nil {
+			return term.Bag{}, nil, nil, fmt.Errorf("args: %w", err)
 		}
-		return out, vars, nil
+		call["args"] = v
 	}
-	var table map[string]any
-	if err := json.Unmarshal(raw, &table); err != nil {
-		return nil, nil, fmt.Errorf("args must be a list (positional: $1, $2 …) or an object by name ($q, $a …), got %s", strings.TrimSpace(string(raw)))
+	bag, terr := term.ReadBag(call)
+	if terr != nil {
+		return term.Bag{}, nil, nil, errors.New(terr.Msg)
 	}
-	if vars == nil {
-		vars = make(map[string]string, len(table))
-	}
-	for k, v := range table {
-		if isPositionalKey(k) {
-			return nil, nil, fmt.Errorf("args key %q looks positional: $%s is the %sth value of a list, so this entry names nothing a reference can reach; write args: [\"first\", \"second\"] for positionals, or give it a non-numeric name", k, k, k)
-		}
-		if _, dup := vars[k]; dup {
-			return nil, nil, fmt.Errorf("args[%q] is already defined in vars; a name may appear in one table only", k)
-		}
-		s, verr := argValueText(v)
-		if verr != nil {
-			return nil, nil, fmt.Errorf("args[%q]: %w", k, verr)
-		}
-		vars[k] = s
-	}
-	return nil, vars, nil
+	return bag, bag.Pos, bag.Named, nil
 }
 
-// argValueText 把一个 JSON 值写成引用展开后的文本。
-//
-// 字符串原样（调用方写的字节，不加引号不转义）；其它值取紧凑 JSON。
-// 这个规则与 termcp 一致，两边不能有两套——同一份 payload 在两处
-// 得到不同文本，调用方永远查不出哪个是对的。
-func argValueText(v any) (string, error) {
-	if s, ok := v.(string); ok {
-		return s, nil
-	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return "", fmt.Errorf("value cannot be written as JSON: %w", err)
-	}
-	return string(b), nil
-}
-
-// isPositionalKey 判断一个 key 是否与位置引用撞名。
-func isPositionalKey(k string) bool {
-	if k == "" {
+// singlePutStatement 报告这一行是不是**恰好一条** put 语句。
+func singlePutStatement(cmd string) bool {
+	stmts := splitStatements(cmd)
+	if len(stmts) != 1 {
 		return false
 	}
-	if _, err := strconv.Atoi(k); err != nil {
+	fields := strings.Fields(stmts[0])
+	if len(fields) == 0 || fields[0] != "put" {
 		return false
 	}
-	return true
+	// 管道把一条语句变成两个程序，正文该给谁不清楚。
+	return !strings.Contains(stmts[0], "|")
 }
 
 // normalizeTermInput 把一行的 vars/args 装配成 term.Subst，并做上面几件事。

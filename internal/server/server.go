@@ -2284,8 +2284,13 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 		//
 		// 为什么不在服务端做「智能转义」：一旦允许正文和语法拼在同一行，
 		// 切分器迟早会把数据当成命令。分开之后，值里有什么字符都不影响语法。
-		Args json.RawMessage   `json:"args"`
-		Vars map[string]string `json:"vars"`
+		Args json.RawMessage `json:"args"`
+		// Vars 的值可以是任意 JSON：字符串按字节原样，其它值取紧凑 JSON。
+		//
+		// 只收 string 会让 `vars: {ROUND: {"q.md":"问"}}` 直接
+		// unmarshal 失败——而一张表正是多片写入的形状。规则与 args 的
+		// 值同一条（argValueText），两处不能有两套。
+		Vars map[string]any `json:"vars"`
 
 		// Role 是本次调用声明的收窄档案（见 role.go）。
 		//
@@ -2295,15 +2300,13 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 		// 客户端只能走参数。
 		Role string `json:"role"`
 
-		// For 是调用者的会话 UUID（分身身份）。
+		// Branch 是本行 DSL 的默认写入分支（project 或 project@branch）。
 		//
-		// 它刻意放在参数里而不是 cmd 里：身份是传输层的事实，
-		// 不是 DSL 的一部分。模型看不见它，也就不可能被诱导去冒充别人。
-		For string `json:"for"`
-
-		// Groups 是调用者能接的活（"qq"、"home"）。
-		// 同样是传输层事实：用来收 @group 的信，不参与 DSL。
-		Groups []string `json:"groups"`
+		// 调用方（扩展）知道自己这条线是哪个分身，让它每行都写
+		// `put --branch …` 是把部署事实抄进每条命令。
+		// 给了它，put 的位置参数就只剩**路径**一个含义——
+		// 不再需要在 `put daily` 里猜 daily 是项目还是目录。
+		Branch string `json:"branch"`
 		// Content 控制是否返回文本投影。默认 true。
 		//
 		// 关掉它是给程序消费者用的：它读 structuredContent，不读排版好的
@@ -2319,13 +2322,32 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 		return nil, fmt.Errorf("parse term arguments: %w", err)
 	}
 
-	// args 的形状在这里归一：数组是位置值，对象是命名值。
-	//
-	// 归一之后下游只看见 (vars, pos)，与调用方写的是哪一种无关——
-	// 插入位置由 cmd 里的引用决定，不由值的来源决定。
-	posArgs, vars, err := readArgsArg(a.Args, a.Vars)
+	cmd := a.Cmd
+
+	// vars / args 的读法住在 termcp（term.ReadBag）：两种形状、值的文本规则、
+	// 以及「重编码时不能从文本读回类型」都是它的，这里只是调用它。
+	// 手写一遍的代价不是多几行，而是同一条规则有了两份实现——两份就会漂。
+	bag, posArgs, vars, err := readBag(a.Args, a.Vars)
 	if err != nil {
 		return nil, err
+	}
+
+	// 短路 payload：这一行一个引用都没写，而表里就是那份文档。
+	//
+	// termcp 的规则（term/bag.go:135 `Bag.TakeFrame`）：verb 声明了
+	// TableIsPayload 时，不引用任何变量的调用把表本身当作 payload。
+	// 为一份只用一次的值现编名字（$ROUND）是「忘了引用」的高发步骤，
+	// 而漏掉的那个名字会被当成正文存进库。
+	//
+	// 两个前提是这里加的，termcp 没有：
+	//   - 只对**单条 put** 生效。TakeFrame 把 $__frame 追加到整行末尾，
+	//     多语句的行里那等于把表交给了最后一句——它在单语句的 `call` 上
+	//     没有这个问题，是因为 `call` 的行永远只有一句。
+	//   - 调用方没给 vars。给了 vars 就是选择了命名引用那条路，
+	//     这时不引用它的值必须报错（「传了没人用」），不能被表覆盖掉。
+	if len(a.Vars) == 0 && singlePutStatement(cmd) {
+		cmd = bag.TakeFrame(cmd, zeroGrammar)
+		posArgs, vars = bag.Pos, bag.Named
 	}
 
 	// 变量替换现在只发生在一处：termcp 的 Subst（execTermVars 内）。
@@ -2335,7 +2357,6 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 	// 消费掉了，termcp 只看到一个 base64 原子，于是把原子当内联正文
 	// 提升为 $1，调用方传的 vars 成了「传了但没人引用」，报
 	// "cmd never references $BODY"。两套替换机制并存必然打架，只留一套。
-	cmd := a.Cmd
 
 	// 空 cmd 就是「给我指南」。
 	//
@@ -2417,6 +2438,9 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 	_ = perr
 
 	// 本次调用的收窄档案：参数优先于头，但两者都只能减不能加。
+	if a.Branch != "" {
+		c.Branch = a.Branch
+	}
 	if a.Role != "" {
 		c.Role = a.Role
 	}
@@ -2604,7 +2628,7 @@ func (s *Server) execTermVars(line string, vars map[string]string, args []string
 	// 它不写任何东西：只回答「无前缀 put 会落到哪」。落点解析与真实写入
 	// 共用 planWrite，所以探测结果与实际落点不会漂移。
 	if tgt, ok := putWhereTarget(trimmed); ok {
-		res, err := s.execPutWhere(tgt, c)
+		res, err := s.execPutWhere(tgt, c.Branch, c)
 		if err != nil {
 			return TermResult{}, err
 		}

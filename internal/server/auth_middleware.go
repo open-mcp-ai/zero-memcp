@@ -36,6 +36,18 @@ type Caller struct {
 	// JTI 是这张凭证的编号，写审计用。
 	JTI string
 
+	// Branch 是调用方在**传输层**声明的写入分支（MCP 的 branch 参数 /
+	// HTTP 头 X-Memcp-Branch）。
+	//
+	// 为什么放在这里而不是 DSL 里：分支是「这次写入属于哪条版本线」，
+	// 是调用方的部署事实。让 DSL 去猜
+	// （`put daily` 里的 daily 是项目还是分支）就是把两个含义压进一个词，
+	// 猜错就写进另一条分支且不报错。显式给在参数里，DSL 只剩路径。
+	//
+	// 它**不是**鉴权输入：可见性仍由 Mount / cap 判定，这里给的分支
+	// 越界会在 planWrite 里被拒，与 --branch 完全同一条路径。
+	Branch string
+
 	// Session 是调用方声明的会话标识（HTTP 头 X-Memcp-Session）。
 	//
 	// 它不参与鉴权，只用于事件溯源：资源变更事件带上 origin.session，
@@ -80,6 +92,8 @@ func (s *Server) authenticate(r *http.Request) (Caller, error) {
 	// 客户端就无法判断「这次变更是不是我自己造成的」——自激循环的
 	// 第一道防线直接失效。实测就是这么漏的。
 	sess := strings.TrimSpace(r.Header.Get("X-Memcp-Session"))
+	// 写入分支同样是传输层事实：给了就落在这一条版本线上。
+	branchHdr := strings.TrimSpace(r.Header.Get("X-Memcp-Branch"))
 
 	// X-Memcp-Role 是「本次调用声明一个收窄档案」。
 	//
@@ -203,6 +217,7 @@ func (s *Server) authenticate(r *http.Request) (Caller, error) {
 			// 会话标识由客户端声明，只用于事件溯源，不参与鉴权。
 			// 它不在凭证里：会话是易变的，凭证是长期身份。
 			Session: sess,
+			Branch:  branchHdr,
 			// Role 同样由客户端声明，但它只能收窄（见 role.go 的不变式），
 			// 所以自报不构成提权通道。
 			Role:  reqRole,
@@ -224,6 +239,7 @@ func (s *Server) authenticate(r *http.Request) (Caller, error) {
 		// 单机未强制鉴权时，降级为配置里的真实 root 用户（全能力、全命名空间）。
 		c := s.rootCaller()
 		c.Session = sess
+		c.Branch = branchHdr
 		return c, nil
 	}
 

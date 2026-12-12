@@ -1,8 +1,11 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
+	"sort"
 	"strings"
 	"time"
 
@@ -59,6 +62,16 @@ func (s *Server) execPut(rest string, c Caller) (TermResult, error) {
 		atRaw = v.val
 	}
 
+	// --branch <proj>[@<branch>]：这一条语句写进哪条版本线。
+	//
+	// 单独成 flag 而不是靠位置参数猜（见 parsePutSpec 的注释）：
+	// 位置参数只剩「路径」一个含义。
+	branchFlag := ""
+	if v, ok := takeFlagValue(head, "--branch"); ok {
+		head = v.rest
+		branchFlag = strings.TrimSpace(v.val)
+	}
+
 	// --as <相对路径>：这一片在轮次目录里的名字（q.md / a.md / t/001.md）。
 	//
 	// 为什么不直接用 head 里的 `<tree>/path`：那样路径会落在时间戳**之前**
@@ -103,7 +116,7 @@ func (s *Server) execPut(rest string, c Caller) (TermResult, error) {
 			}
 			tgt = append(tgt, tok)
 		}
-		return s.execPutWhere(strings.Join(tgt, " "), c)
+		return s.execPutWhere(strings.Join(tgt, " "), branchFlag, c)
 	}
 	if isRef {
 		if refAddr == "" {
@@ -136,7 +149,7 @@ func (s *Server) execPut(rest string, c Caller) (TermResult, error) {
 	target := strings.Join(kept, " ")
 
 	if isRef {
-		return s.putRef(target, refAddr, session, c)
+		return s.putRef(target, refAddr, session, branchFlag, c)
 	}
 	if atRaw != "" {
 		at, perr := time.Parse(time.RFC3339Nano, atRaw)
@@ -149,12 +162,12 @@ func (s *Server) execPut(rest string, c Caller) (TermResult, error) {
 		// 转成本地时区再切片：轮次 id 与日期桶都是「当地几点」。
 		// 不转的后果：插件发 UTC（toISOString 默认就是 Z），
 		// 一条 11:30 的华东记忆会被切成 03:30，日期还可能跨天。
-		return s.putBodyAt(target, body, session, asPath, at.Local(), c)
+		return s.putBodyAt(target, body, session, asPath, branchFlag, at.Local(), c)
 	}
 	if asPath != "" {
 		return TermResult{}, errors.New("--as requires --at (a piece needs a round to live in)")
 	}
-	return s.putBody(target, body, session, c)
+	return s.putBody(target, body, session, branchFlag, c)
 }
 
 // execPutWhere 回答「一次无前缀 put 会落到哪里」，不写任何东西。
@@ -164,11 +177,17 @@ func (s *Server) execPut(rest string, c Caller) (TermResult, error) {
 // （planWrite），所以探测结果与实际落点不会漂移。
 //
 //	put --where [<tree>]
-func (s *Server) execPutWhere(target string, c Caller) (TermResult, error) {
+func (s *Server) execPutWhere(target, branch string, c Caller) (TermResult, error) {
 	if !c.canWrite() {
 		return TermResult{}, fmt.Errorf("credential lacks w capability")
 	}
 	spec := s.parsePutSpec(target, c)
+	if branch != "" {
+		spec.Explicit = branch
+	}
+	if spec.Err != "" {
+		return TermResult{}, errors.New(spec.Err)
+	}
 	plan, err := s.planWrite(c, spec.Explicit, spec.TreePath)
 	if err != nil {
 		return TermResult{}, err
@@ -207,19 +226,38 @@ type putSpec struct {
 	Explicit string
 	// TreePath 是树内前缀；正文会落在这棵子树下面。
 	TreePath string
+	// Err 非空表示目标写法不可接受——报错，不改写。
+	Err string
 }
 
-// parsePutSpec 把 "proj@branch/path"、"proj/path"、"path" 三种写法归一。
+// parsePutSpec 把 put 的位置参数解析成写入位置。
 //
-// 不猜：项目名必须是已声明的前缀，否则整串当作树路径。
-// 猜错的后果是内容落进另一个仓库，而且不报错——这类失败最难查。
+// # 一条规则：是分支就写 --branch，是路径就写位置参数
+//
+// 早先这里是猜的：`put daily` 里的 daily 被当成「已声明项目前缀」，
+// `put main.shared/x.md` 里的 main.shared 被当成分支名（如果 refs 里有）。
+// 三处匹配按顺序试，第一个命中算数。
+//
+// 猜的代价实测有两次：`--session a/b` 被解析成「分支 a + 路径 b」写进了
+// 别的分支；`put daily` 到底是「写进 daily 项目」还是「写进当前分支的
+// daily/ 目录」取决于配置里有没有 daily 这个项目——同一个命令两种含义，
+// 而两种都不报错。
+//
+// 现在：位置参数**只是路径**。分支从哪来？
+//
+//	--branch <proj>[@<branch>]   单条语句显式指定
+//	mem(branch: "<proj>[@<branch>]")  整个调用显式指定（传输层，与 for/groups 同级）
+//	都没给                        按凭证挂载表 / 项目 HEAD 决定（planWrite 现状）
+//
+// 于是「项目」与「路径」不再由一个词兼任：给了 --branch 就没有歧义，
+// 没给就明确表示「让服务端按凭证决定项目」。
 func (s *Server) parsePutSpec(target string, c Caller) putSpec {
 	target = strings.Trim(strings.TrimSpace(target), "/")
 	if target == "" {
-		return putSpec{}
+		return putSpec{Explicit: c.Branch}
 	}
 
-	// 显式分支：proj@branch[:path] 或旧 proj@branch[/path]
+	// 显式分支：proj@branch[:path] 或 proj@branch[/path]
 	if at := strings.Index(target, "@"); at >= 0 {
 		proj, br, p, err := s.parseBranchAddr(target)
 		if err == nil && proj != "" {
@@ -239,7 +277,7 @@ func (s *Server) parsePutSpec(target string, c Caller) putSpec {
 	// 已声明项目前缀：proj[/path]
 	for _, p := range s.declaredProjects() {
 		if target == p {
-			return putSpec{Explicit: p}
+			return putSpec{Explicit: p, TreePath: ""}
 		}
 		if strings.HasPrefix(target, p+"/") {
 			return putSpec{Explicit: p, TreePath: strings.TrimPrefix(target, p+"/")}
@@ -259,20 +297,165 @@ func (s *Server) parsePutSpec(target string, c Caller) putSpec {
 	}
 
 	// 其余情况：当作默认写入项目下的一棵子树。
+	//
+	// 调用级分支（mem 的 branch 参数 / X-Memcp-Branch）在这里只是**默认值**：
+	// 上面任何一条路径写明了分支，都以写明的为准。
+	if c.Branch != "" {
+		return putSpec{Explicit: c.Branch, TreePath: target}
+	}
 	return putSpec{TreePath: target}
 }
 
 // putBody 写入一条正文。
-func (s *Server) putBody(target, body, session string, c Caller) (TermResult, error) {
-	return s.putBodyAt(target, body, session, "", time.Time{}, c)
+func (s *Server) putBody(target, body, session, branch string, c Caller) (TermResult, error) {
+	return s.putBodyAt(target, body, session, "", branch, time.Time{}, c)
 }
 
 // putBodyAt 是带轮次坐标的写入：asPath 是轮次目录内的相对名，at 是这一轮的时间。
 //
 // asPath 为空时行为与 putBody 完全相同（一个独立切片，路径由服务端生成）。
-func (s *Server) putBodyAt(target, body, session, asPath string, at time.Time, c Caller) (TermResult, error) {
-	spec := s.parsePutSpec(target, c)
+func (s *Server) putBodyAt(target, body, session, asPath, branch string, at time.Time, c Caller) (TermResult, error) {
+	pieces, isTable, terr := putPieceTable(body)
+	if terr != nil {
+		return TermResult{}, terr
+	}
+	if isTable && asPath != "" {
+		return TermResult{}, errors.New("--as names one piece; the payload is a table of them. Give one or the other")
+	}
+	spec, err := s.putSpecOf(target, branch, c)
+	if err != nil {
+		return TermResult{}, err
+	}
+	if isTable {
+		return s.putPieces(spec, pieces, session, at, c)
+	}
+	path, proj, br, newBranch, err := s.writePiece(spec, body, session, asPath, at, c)
+	if err != nil {
+		return TermResult{}, err
+	}
+	return s.putResult(spec, []string{path}, proj, br, newBranch, c)
+}
 
+// putPieceTable 把一份 payload 读成「文件名 → 正文」。
+//
+// # 为什么用 JSON 对象当多片坐标
+//
+// 一轮记忆 = q.md + a.md + N 片思维链，是**一份数据**，只是分成几个文件。
+// 分 N 次 put 写它有 N 次解析、N 次落点解析，以及「写了 3 片中的 2 片」
+// 这种半成品状态——看起来成功，实际缺片。
+//
+// 表只走变量通道（`put <tree> --at … $BODY`，BODY 由 args/vars 给出）。
+// **语法行里不许出现 JSON 字面量**：正文与语法混在一行，切分器迟早会把
+// 数据当命令读，而那条边界一旦模糊就再也收不回来。
+//
+// # 为什么单个键也走这条路
+//
+// 一张表就是一张表。给它一个「只有一个键时当普通正文」的特例，等于让
+// 「这段是表还是正文」取决于键的数量——调用方改一个键，写法就得换。
+// 传一个也是名值对。
+//
+// # 三态，没有第四种
+//
+//   - 不是 JSON 对象（不以 { 开头）→ 不是表，调用方按单篇正文写；
+//   - 是 JSON 对象且每片都合法 → 是表，一次写多片；
+//   - **看起来像表但有一片不合法 → 报错**。
+//
+// 第三态是这里唯一值得写的部分：`{"../evil":"x"}` 若静默回落成「一整段
+// 正文」，调用方会以为三片都写了，实际库里躺着的是一段 JSON 文本。
+// 判成表之后又假装不是表，就是改写调用方的意思。
+func putPieceTable(body string) (map[string]string, bool, error) {
+	trimmed := strings.TrimSpace(body)
+	if !strings.HasPrefix(trimmed, "{") {
+		return nil, false, nil
+	}
+	var table map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &table); err != nil {
+		// 以 { 开头却不是合法 JSON 对象：这几乎总是「想传表但打错了」。
+		// 报出来，别把一段坏 JSON 当正文存进去。
+		return nil, false, fmt.Errorf("payload starts with { so it reads as a {name: text} piece table, but it is not valid JSON: %w (write it as one piece with --as <name> if the text itself is JSON)", err)
+	}
+	if len(table) == 0 {
+		return nil, false, errors.New("payload is an empty table: a piece table needs at least one {name: text} entry")
+	}
+	out := make(map[string]string, len(table))
+	for name, value := range table {
+		if err := validPieceName(name); err != nil {
+			return nil, false, err
+		}
+		text, ok := value.(string)
+		if !ok {
+			// 一片正文是文本。把嵌套结构写成它的 JSON 表示是替调用方猜，
+			// 而猜错的那一份会安静地躺进库里。
+			return nil, false, fmt.Errorf("piece %q must be a string (the text of that piece), got %T", name, value)
+		}
+		out[name] = text
+	}
+	return out, true, nil
+}
+
+// validPieceName 校验一片在轮次目录里的相对名。
+//
+// 与 --as 同一套规则：相对、不越界。分开写是因为两张入口都要用，
+// 而规则一旦有两份就会漂。
+func validPieceName(name string) error {
+	if name == "" {
+		return errors.New("piece name is empty")
+	}
+	if strings.HasPrefix(name, "/") {
+		return fmt.Errorf("piece %q must be relative (no leading /)", name)
+	}
+	clean := strings.Trim(name, "/")
+	if clean == "" || clean == ".." || strings.HasPrefix(clean, "../") ||
+		strings.Contains(clean, "/../") || strings.HasSuffix(clean, "/..") {
+		return fmt.Errorf("piece %q must stay inside the round dir", name)
+	}
+	return nil
+}
+
+// putPieces 一次写多片，共用同一个落点、会话与轮次时间。
+//
+// 片按名字排序后写：两个调用方给同一张表，落盘顺序就一样，
+// 出问题时比对的是同一份东西。
+func (s *Server) putPieces(spec putSpec, pieces map[string]string, session string, at time.Time, c Caller) (TermResult, error) {
+	names := make([]string, 0, len(pieces))
+	for name := range pieces {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	written := make([]string, 0, len(names))
+	proj, br := "", ""
+	newBranch := false
+	for _, name := range names {
+		path, p, b, nb, err := s.writePiece(spec, pieces[name], session, name, at, c)
+		if err != nil {
+			// 半成品必须说出来：已经写进去的那几片是真的，
+			// 报「失败」而不说写了什么，调用方会重试整轮。
+			return TermResult{}, fmt.Errorf("wrote %d of %d pieces (%v), then failed on %q: %w", len(written), len(names), written, name, err)
+		}
+		written = append(written, path)
+		proj, br = p, b
+		newBranch = newBranch || nb
+	}
+	return s.putResultMany(spec, written, proj, br, newBranch, c)
+}
+
+// putSpecOf 解析一次落点。多片写入共用这一次结果。
+func (s *Server) putSpecOf(target, branch string, c Caller) (putSpec, error) {
+	spec := s.parsePutSpec(target, c)
+	if branch != "" {
+		spec.Explicit = branch
+	}
+	if spec.Err != "" {
+		return putSpec{}, errors.New(spec.Err)
+	}
+	return spec, nil
+}
+
+// writePiece 写一片正文并等它真的落盘。返回绝对路径与它所在的分支。
+//
+// 只写、不渲染回复：多片写入时回复是**一条**，由 putResult 统一给。
+func (s *Server) writePiece(spec putSpec, body, session, asPath string, at time.Time, c Caller) (path, proj, branch string, newBranch bool, err error) {
 	// source 是审计标签：这条记忆从哪个设备/实例写进来。
 	// 它只是数据，不参与任何权限判定。
 	source := c.Identity
@@ -285,9 +468,9 @@ func (s *Server) putBodyAt(target, body, session, asPath string, at time.Time, c
 		anchor = &roundAnchor{At: at, Name: asPath}
 	}
 
-	path, proj, branch, newBranch, err := s.writeNoteGitAt("", body, session, source, c, spec.Explicit, spec.TreePath, anchor)
+	path, proj, branch, newBranch, err = s.writeNoteGitAt("", body, session, source, c, spec.Explicit, spec.TreePath, anchor)
 	if err != nil {
-		return TermResult{}, err
+		return "", "", "", false, err
 	}
 	rel := strings.TrimPrefix(path, proj+"/")
 
@@ -302,7 +485,7 @@ func (s *Server) putBodyAt(target, body, session, asPath string, at time.Time, c
 	// 下一次 barrier（read/recall/commit/status）带出来，不静默吞掉。
 	repo, err := s.projects.Get(proj)
 	if err != nil {
-		return TermResult{}, err
+		return "", "", "", false, err
 	}
 	// 屏障：等这一笔真的落进工作层，再决定回什么。
 	//
@@ -310,17 +493,14 @@ func (s *Server) putBodyAt(target, body, session, asPath string, at time.Time, c
 	// put 回 ok、路径也对，但文件在磁盘和 git 里都不存在，
 	// 随后 commit 回 "nothing pending" 的情况。丢写不报错是最贵的故障。
 	if err := repo.Barrier(); err != nil {
-		return TermResult{}, fmt.Errorf("write did not reach disk: %w", err)
+		return "", "", "", false, fmt.Errorf("write did not reach disk: %w", err)
 	}
 	// 回读校验：工作层能读到，才算真的在。
 	if _, rerr := repo.Read(branch, rel); rerr != nil {
-		return TermResult{}, fmt.Errorf(
+		return "", "", "", false, fmt.Errorf(
 			"write reported success but %s@%s:%s cannot be read back (%v); treating it as failed",
 			proj, branch, rel, rerr)
 	}
-
-	commitSHA, _ := repo.Resolve(branch)
-	virtPath := s.virtualPath(c, proj, branch, rel)
 
 	// 流式索引：这条已经落盘且回读成功，立刻投给索引 worker。
 	//
@@ -328,7 +508,20 @@ func (s *Server) putBodyAt(target, body, session, asPath string, at time.Time, c
 	// 丢了的那条会由下一次启动的增量比对补上（prints 里没有它）。
 	s.enqueueLive(proj + "@" + branch + ":" + rel)
 
-	// 登记命令流与广播已经由 writeNoteGit 做完，这里不再重复。
+	return path, proj, branch, newBranch, nil
+}
+
+// putResult 渲染一次写入的回复。
+//
+// paths 是全部落到盘上的路径：单片时一个元素，一次写多片时 N 个。
+func (s *Server) putResult(spec putSpec, paths []string, proj, branch string, newBranch bool, c Caller) (TermResult, error) {
+	rel := strings.TrimPrefix(paths[0], proj+"/")
+	repo, err := s.projects.Get(proj)
+	if err != nil {
+		return TermResult{}, err
+	}
+	commitSHA, _ := repo.Resolve(branch)
+	virtPath := s.virtualPath(c, proj, branch, rel)
 
 	// 落点必须看得见（issue #10）。
 	//
@@ -364,7 +557,7 @@ func (s *Server) putBodyAt(target, body, session, asPath string, at time.Time, c
 			"pending": repo.Pending(branch),
 			"path":    virtPath,
 			"addr":    fullAddr,
-			// defaulted 让程序也能判断「这次落点是服务端替我选的」，
+			// defaulted 让程序也能判断「这次落点是服务端替我的」，
 			// 而不是只靠解析人读的文本。
 			"defaulted": spec.Explicit == "" && spec.TreePath == "",
 			"tree":      spec.TreePath,
@@ -381,7 +574,7 @@ func (s *Server) putBodyAt(target, body, session, asPath string, at time.Time, c
 // 引用不复制正文：记忆只有一份，指针可以有很多条。
 // 但指针必须指向一份还活着的切片——悬空指针在 gc 之后就成了死链，
 // 而那时已经没人能解释它原本指向什么。
-func (s *Server) putRef(target, refAddr, session string, c Caller) (TermResult, error) {
+func (s *Server) putRef(target, refAddr, session, branch string, c Caller) (TermResult, error) {
 	// 相对地址按 <tree> 解析，不按调用方的默认分支。
 	//
 	// 2026-12-10 狗粮实测：`ref BlackEggAI/zero@dogfood.0 <刚 put 出来的
@@ -1081,5 +1274,63 @@ func (s *Server) execRef(rest string, c Caller) (TermResult, error) {
 	}
 	refAddr := positional[len(positional)-1]
 	tree := strings.Join(positional[:len(positional)-1], " ")
-	return s.putRef(tree, refAddr, session, c)
+	return s.putRef(tree, refAddr, session, c.Branch, c)
+}
+
+// putResultMany 把一次多片写入渲染成一条回复。
+//
+// 为什么是一条而不是 N 条：调用方写的是**一份**数据（一轮记忆），
+// 它要判断的也是「这一轮写完了没有」，逐片回 N 个 ok 只会让它自己拼。
+// 各片的路径仍在 structured 的 pieces 里，需要逐片对账的消费者拿得到。
+func (s *Server) putResultMany(spec putSpec, paths []string, proj, branch string, newBranch bool, c Caller) (TermResult, error) {
+	repo, err := s.projects.Get(proj)
+	if err != nil {
+		return TermResult{}, err
+	}
+	commitSHA, _ := repo.Resolve(branch)
+
+	rels := make([]string, 0, len(paths))
+	virt := make([]string, 0, len(paths))
+	lines := make([]string, 0, len(paths))
+	for _, p := range paths {
+		rel := strings.TrimPrefix(p, proj+"/")
+		rels = append(rels, rel)
+		v := s.virtualPath(c, proj, branch, rel)
+		virt = append(virt, v)
+		lines = append(lines, "ok "+v)
+	}
+
+	dir := ""
+	if len(rels) > 0 {
+		dir = path.Dir(rels[0])
+	}
+	head := fmt.Sprintf("ok %d pieces in %s@%s:%s", len(rels), proj, branch, dir)
+	if newBranch {
+		head += " (NEW branch, not in any sync list)"
+	}
+	if commitSHA != "" {
+		head += " (base " + shortSHA(commitSHA) + ")"
+	}
+	text := head + "\n" + strings.Join(lines, "\n")
+
+	return TermResult{
+		Text: text,
+		Structured: map[string]any{
+			"ok":      true,
+			"queued":  true,
+			"pending": repo.Pending(branch),
+			"pieces":  virt,
+			"paths":   rels,
+			"dir":     proj + "@" + branch + ":" + dir,
+			"count":   len(rels),
+			// defaulted 让程序也能判断「这次落点是服务端替我的」，
+			// 而不是只靠解析人读的文本。
+			"defaulted": spec.Explicit == "" && spec.TreePath == "",
+			"tree":      spec.TreePath,
+			"project":   proj,
+			"branch":    branch,
+			"base":      commitSHA,
+			"clock":     s.Clock(),
+		},
+	}, nil
 }

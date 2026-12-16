@@ -195,6 +195,23 @@ func (s *Server) writeNoteGitAt(kind, text, source string, c Caller, explicit, t
 		}
 		path = treePrefix + "/" + path
 	}
+	// 写路径的 role 收窄：put / ref / ledger 经过这里，判据是 x。
+	//
+	// put 不经过 resolveAddr（它自己算落点名），所以只在地址解析处拦
+	// 就等于「读被拦住、写没拦住」——收窄最不能留的就是写口子。
+	//
+	// 这里判 x 而不是 w，是因为本函数服务于 put/ref/ledger——落点由服务端
+	// 选时间桶。给调用方指定路径的 write 走 writeverb，判 w（见那里）。
+	//
+	// 判定必须在**第一个字节落盘之前**。早先它排在 repo.Write 与 src.md
+	// 之后，于是被拒的 put 已经把正文写进 git：实测 2026-12-15 一条
+	// `put other/ --at … --as q.md x`（zero-chat role 无权）回了
+	// -32003 outside_role_scope，而 other/2026-12-15/099/163604.000000-3060/
+	// q.md 就在 chat 树上，15 秒后随批提交进了库。
+	// 「拒绝」如果发生在写之后，它就只是一句台词。
+	if !s.roleAllowsPath(c, targetProject, writeBranch, path, configBitExecute) {
+		return "", "", "", false, s.roleDenyError(c, targetProject, writeBranch, path)
+	}
 	// 进程内判重：同一段正文刚刚已经写过，就别再写第二个路径了。
 	//
 	// 这不是为了省存储——正文重复存不了，git 自己会认（见上面裸正文的注释）。
@@ -305,14 +322,6 @@ func (s *Server) writeNoteGitAt(kind, text, source string, c Caller, explicit, t
 	// frontmatter），这里早先只索引 text，于是 source/endpoint/session
 	// 这些词在重启前搜不到、重启后才出现——同一份记忆的可检索性
 	// 随进程生命周期变化，docLen 也跟着变，BM25 分数跟着漂。
-	// 写路径的 role 收窄：put / ref / write 全都经过这里。
-	//
-	// put 不经过 resolveAddr（它自己算落点名），所以只在地址解析处拦
-	// 就等于「读被拦住、写没拦住」——收窄最不能留的就是写口子。
-	if !s.roleAllowsPath(c, targetProject, writeBranch, path, configBitExecute) {
-		return "", "", "", false, s.roleDenyError(c, targetProject, writeBranch, path)
-	}
-
 	blockID := memory.MakeID(targetProject, writeBranch, path)
 	indexed := s.branchIndexed(targetProject, writeBranch)
 	if indexed {

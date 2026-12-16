@@ -58,7 +58,7 @@ func (s *Server) execApply(rest string, c Caller, defaultBranch string) (string,
 		return "", fmt.Errorf("apply needs a branch address")
 	}
 
-	proj, branch, path, err := s.resolveAddr(addr, c)
+	proj, branch, path, err := s.resolveAddrBit(addr, c, configBitWrite)
 	if err != nil {
 		return "", err
 	}

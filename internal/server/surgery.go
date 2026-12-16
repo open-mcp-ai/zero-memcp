@@ -1101,7 +1101,7 @@ func (s *Server) execChmod(rest string, c Caller, defaultBranch string) (string,
 		return "", fmt.Errorf("mode must be rule or content, got %q", want)
 	}
 
-	proj, branch, path, err := s.resolveAddr(addr, c)
+	proj, branch, path, err := s.resolveAddrBit(addr, c, configBitWrite)
 	if err != nil {
 		return "", err
 	}

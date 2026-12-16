@@ -378,6 +378,24 @@ func TestRoleNarrowsPutLandingPath(t *testing.T) {
 	if _, e := rawTermWithRole(t, srv, tok, "put $B", "forum-rw", map[string]string{"B": "越界写入"}); e == "" {
 		t.Fatal("put 的落点落在 role 边界之外时必须被拒（只有写路径那层能拦）")
 	}
+	// 而且被拒之后树上真的不能有它：判定必须在第一个字节落盘之前。
+	//
+	// 这条断言是事故回放（2026-12-15）：一条越界的 `put other/ --at … --as
+	// q.md x` 回了 -32003 outside_role_scope，而 other/…/q.md 就在树上，
+	// 15 秒后随批提交进了库。被拒的写入留下字节，等于权限只收窄了回包。
+	repo, err := srv.projects.Get("BlackEggAI/zero")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, lerr := repo.List("main.record")
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	for _, en := range entries {
+		if !strings.HasPrefix(en.Path, "record/") {
+			t.Fatalf("被拒的写入不得落盘，树上却有 %s", en.Path)
+		}
+	}
 	// ② 落在 role 边界之内的 put 应当成功。
 	if _, e := rawTermWithRole(t, srv, tok, "put record/forum $B", "forum-rw", map[string]string{"B": "界内写入"}); e != "" {
 		t.Fatalf("role 边界内的 put 应放行: %s", e)

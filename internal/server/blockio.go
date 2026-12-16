@@ -116,6 +116,17 @@ func (s *Server) declaredProjects() []string {
 // 路径受限挂载（Path 子树收窄）的可见性检查也在这里做：
 // 返回的 (proj, br, path) 已经保证对这张凭证是**路径级可见**的。
 func (s *Server) resolveAddr(addr string, c Caller) (project, branch, path string, err error) {
+	return s.resolveAddrBit(addr, c, configBitRead)
+}
+
+// resolveAddrBit 是 resolveAddr 的带位版本：
+//
+// 地址解析本身只做「可见性」（挂载表 chroot + 显式分支的可见范围），
+// 而 role 的子树边界判据**取决于动词要干什么**——读动词查 r，写动词查 w。
+// 早先这里一律查 r，于是只给了 w 的 role 连地址都解析不出来：
+// `write <role 边界内的路径>` 报 “outside role …（this role allows: … w）”，
+// 允许的位和报错时宣称的位是同一个，自相矛盾。
+func (s *Server) resolveAddrBit(addr string, c Caller, bit uint8) (project, branch, path string, err error) {
 	// 地址里显式写了 @<branch> 时直接用它，绕过挂载表的默认分支。
 	//
 	// 为什么这条通道必须存在：要读「别人分支上的工作层流」，
@@ -149,7 +160,7 @@ func (s *Server) resolveAddr(addr string, c Caller) (project, branch, path strin
 			//
 			// 放在这里而不是各个动词里：read / write / grep / delete / cp…
 			// 全都经过 resolveAddr，一处收口就不可能漏掉某个动词。
-			if !s.roleAllowsPath(c, proj, br, p, configBitRead) {
+			if !s.roleAllowsPath(c, proj, br, p, bit) {
 				return "", "", "", s.roleDenyError(c, proj, br, p)
 			}
 			return proj, br, p, nil
@@ -169,7 +180,7 @@ func (s *Server) resolveAddr(addr string, c Caller) (project, branch, path strin
 				map[string]any{"addr": addr, "project": proj, "branch": br, "path": p},
 				"path %q is outside this mount's subtree", addr)
 		}
-		if !s.roleAllowsPath(c, proj, br, p, configBitRead) {
+		if !s.roleAllowsPath(c, proj, br, p, bit) {
 			return "", "", "", s.roleDenyError(c, proj, br, p)
 		}
 		return proj, br, p, nil
@@ -182,7 +193,7 @@ func (s *Server) resolveAddr(addr string, c Caller) (project, branch, path strin
 	// 全命名空间凭证（无挂载表）也照样受 role 约束：
 	// 这一条尤其重要——没有它，一张全量凭证声明 role 之后，
 	// 子树收窄只对「有挂载表」的凭证生效，等于默认放行。
-	if !s.roleAllowsPath(c, proj, br, p, configBitRead) {
+	if !s.roleAllowsPath(c, proj, br, p, bit) {
 		return "", "", "", s.roleDenyError(c, proj, br, p)
 	}
 	return proj, br, p, nil

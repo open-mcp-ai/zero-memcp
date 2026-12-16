@@ -105,8 +105,30 @@ func (r *Repo) applyCommand(cmd receiveCommand, allowRef func(ref string) bool) 
 	if allowRef != nil && !allowRef(cmd.Ref) {
 		return "this credential has no write access to that branch"
 	}
-	if !r.HasObject(cmd.New) {
-		return "the pack does not contain that commit object"
+	if err := validFullRef(cmd.Ref); err != nil {
+		return err.Error()
+	}
+	release, err := r.acquireCommitToken(normalizeRef(cmd.Ref))
+	if err != nil {
+		return err.Error()
+	}
+	defer release()
+	current, err := r.Resolve(cmd.Ref)
+	if err != nil {
+		return err.Error()
+	}
+	if current == "" {
+		current = zeroOID
+	}
+	if current != cmd.Old {
+		return "branch tip changed"
+	}
+	tree, _, err := r.CommitInfoAt(cmd.New)
+	if err != nil {
+		return "invalid new commit: " + err.Error()
+	}
+	if _, err := r.treeItems(tree); err != nil {
+		return "invalid commit tree: " + err.Error()
 	}
 	if cmd.Old != zeroOID {
 		if !r.HasObject(cmd.Old) {
@@ -128,14 +150,14 @@ func (r *Repo) applyCommand(cmd receiveCommand, allowRef func(ref string) bool) 
 
 // readReceiveCommands 读出 flush 之前的全部 ref 更新请求。
 func readReceiveCommands(body io.Reader) ([]receiveCommand, error) {
+	if body == nil {
+		return nil, errors.New("missing receive-pack body")
+	}
 	var cmds []receiveCommand
 	first := true
 	for {
 		line, err := ReadPktLine(body)
 		if err != nil {
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				break
-			}
 			return nil, err
 		}
 		if line == "" {
@@ -148,14 +170,8 @@ func readReceiveCommands(body io.Reader) ([]receiveCommand, error) {
 			}
 		}
 		fields := strings.Fields(line)
-		if len(fields) < 3 {
-			continue
-		}
-		if validSHA(fields[0]) != nil && fields[0] != zeroOID {
-			continue
-		}
-		if validSHA(fields[1]) != nil && fields[1] != zeroOID {
-			continue
+		if len(fields) != 3 || validSHA(fields[0]) != nil || validSHA(fields[1]) != nil {
+			return nil, errors.New("invalid ref update")
 		}
 		cmds = append(cmds, receiveCommand{Old: fields[0], New: fields[1], Ref: fields[2]})
 	}

@@ -221,7 +221,7 @@ func parseValue(s string, lineNo int) (Value, error) {
 	// 浮点（阈值这类字面量需要 0.025 这样的写法）。
 	// 只接受「带小数点」或「带指数」的形式，避免把 1e3 之外的东西
 	// 误判成浮点；ParseFloat 本身足够严格，这里靠它收口。
-	if f, err := strconv.ParseFloat(s, 64); err == nil {
+	if f, err := strconv.ParseFloat(s, 64); err == nil && strings.ContainsAny(s, ".eE") && !strings.ContainsAny(s, "xX") {
 		return Value{Float: f, Kind: KindFloat, Line: lineNo}, nil
 	}
 

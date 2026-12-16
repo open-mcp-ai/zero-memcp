@@ -4,6 +4,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
+	"path/filepath"
 	"sort"
 )
 
@@ -41,6 +42,10 @@ func (r *Repo) FlattenBranch(ref string) ([]FlatEntry, error) {
 	}
 	defer release()
 	normRef := normalizeRef(ref)
+	changes, err := r.dirtyChanges(normRef)
+	if err != nil {
+		return nil, err
+	}
 
 	// ① 历史层：已提交的整棵树。
 	//
@@ -49,7 +54,11 @@ func (r *Repo) FlattenBranch(ref string) ([]FlatEntry, error) {
 	// 那棵树是对端算差分的输入，也是本端内容树的指纹——错一次就等于
 	// 让两边对同一批内容各说一套。所以整段读都在同一个窗口里。
 	base := map[string]Entry{}
-	if c, err := r.commitOf(normRef); err == nil && c.Tree != "" {
+	c, err := r.commitOf(normRef)
+	if err != nil {
+		return nil, err
+	}
+	if c.Tree != "" {
 		if err := r.loadTree(c.Tree, "", base); err != nil {
 			return nil, err
 		}
@@ -59,10 +68,6 @@ func (r *Repo) FlattenBranch(ref string) ([]FlatEntry, error) {
 	//
 	// 复用 DirtyChanges（它已经处理了目录层级与排序），不另写一份
 	// 遍历逻辑——两份「工作层怎么读」迟早会分叉。
-	changes, err := r.DirtyChanges(normRef)
-	if err != nil {
-		return nil, err
-	}
 	for _, ch := range changes {
 		if ch.Deleted {
 			delete(base, ch.Path)
@@ -102,6 +107,7 @@ func (r *Repo) ReadPathSHA(ref, path string) (FlatEntry, bool, error) {
 	}
 	defer release()
 	normRef := normalizeRef(ref)
+	path = filepath.ToSlash(path)
 	dir, name := splitDirName(path)
 
 	n, err := r.loadDirtyNode(normRef, dir)
@@ -124,11 +130,11 @@ func (r *Repo) ReadPathSHA(ref, path string) (FlatEntry, bool, error) {
 	if c.Tree == "" {
 		return FlatEntry{}, false, nil
 	}
-	sha, err := r.findInTree(c.Tree, "", path)
-	if err != nil || sha == "" {
-		return FlatEntry{}, false, nil
+	item, err := r.findInTree(c.Tree, path)
+	if err != nil || item.sha == "" {
+		return FlatEntry{}, false, err
 	}
-	return FlatEntry{Path: path, Mode: ModeContent, SHA: sha}, true, nil
+	return FlatEntry{Path: path, Mode: Mode(item.mode), SHA: item.sha}, true, nil
 }
 
 // HashBlob 计算一段正文作为 Git blob 的内容寻址哈希。

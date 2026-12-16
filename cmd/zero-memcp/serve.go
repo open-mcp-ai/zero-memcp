@@ -3,7 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
-	"github.com/open-mcp-ai/zero-memcp/internal/index"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"github.com/open-mcp-ai/zero-memcp/internal/config"
+	"github.com/open-mcp-ai/zero-memcp/internal/index"
 	"github.com/open-mcp-ai/zero-memcp/internal/server"
 	"github.com/open-mcp-ai/zero-memcp/internal/weights"
 )
@@ -63,8 +64,11 @@ func parseBytes(s string) (int64, error) {
 			break
 		}
 	}
+	if n, err := strconv.ParseInt(lower, 10, 64); err == nil && n >= 0 && n <= math.MaxInt64/mult {
+		return n * mult, nil
+	}
 	n, err := strconv.ParseFloat(lower, 64)
-	if err != nil {
+	if err != nil || math.IsNaN(n) || n < 0 || n*float64(mult) >= 1<<63 {
 		return 0, fmt.Errorf("bad size %q", s)
 	}
 	return int64(n * float64(mult)), nil
@@ -85,7 +89,7 @@ func runServe(args []string) int {
 		embedVocab = fs.String("embed-vocab", "", "Path to BERT vocab.txt for the embedding model")
 		vecDir     = fs.String("vector-dir", "", "Vector cache directory (default: <data>/vectors)")
 	)
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 
 	tuneGC()
 

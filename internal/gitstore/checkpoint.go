@@ -58,6 +58,9 @@ func (r *Repo) checkpointPath(ref string) string {
 
 // ReadCheckpoint 读某条分支的 checkpoint。没有就返回 nil（不是错误）。
 func (r *Repo) ReadCheckpoint(ref string) (*checkpoint, error) {
+	if err := ValidateBranch(normalizeRef(ref)); err != nil {
+		return nil, err
+	}
 	data, err := r.FS().ReadFile(r.checkpointPath(ref))
 	if err != nil {
 		if isNotExist(err) {
@@ -74,7 +77,7 @@ func (r *Repo) ReadCheckpoint(ref string) (*checkpoint, error) {
 		return nil, nil
 	}
 	// 校验：它记录的那个 commit 必须还在。否则这份数据没有意义。
-	if _, _, err := r.readObject(cp.Commit); err != nil {
+	if _, _, err := r.CommitInfoAt(cp.Commit); err != nil {
 		return nil, nil
 	}
 	return &cp, nil
@@ -87,6 +90,12 @@ func (r *Repo) ReadCheckpoint(ref string) (*checkpoint, error) {
 func (r *Repo) WriteCheckpoint(ref, sha string, times map[string]int64) error {
 	if sha == "" || len(times) == 0 {
 		return nil
+	}
+	if err := ValidateBranch(normalizeRef(ref)); err != nil {
+		return err
+	}
+	if _, _, err := r.CommitInfoAt(sha); err != nil {
+		return err
 	}
 	cp := checkpoint{Commit: sha, When: time.Now(), Times: times}
 	data, err := json.Marshal(cp)
@@ -147,17 +156,9 @@ type TagObject struct {
 // 返回 ok=false 表示这不是 annotated tag（轻量 tag 只是一个 ref 文件，
 // 没有 tag 对象）。读取失败返回 error。
 func (r *Repo) ReadTagObject(name string) (TagObject, bool, error) {
-	path := filepath.Join(r.Path, "refs", "tags", filepath.FromSlash(name))
-	raw, err := r.FS().ReadFile(path)
-	if err != nil {
-		if isNotExist(err) {
-			return TagObject{}, false, nil
-		}
+	sha, err := r.Resolve("refs/tags/" + name)
+	if err != nil || sha == "" {
 		return TagObject{}, false, err
-	}
-	sha := strings.TrimSpace(string(raw))
-	if validSHA(sha) != nil {
-		return TagObject{}, false, nil
 	}
 	typ, body, err := r.readObject(sha)
 	if err != nil {
@@ -203,6 +204,9 @@ func DailyCheckpointTag(ref, date string) string {
 // 放 blob 则正文保持人类可读，git 还替我们压缩。
 func (r *Repo) WriteDailyCheckpoint(ref, date, summary string, times map[string]int64) error {
 	normRef := normalizeRef(ref)
+	if _, err := time.Parse(time.DateOnly, date); err != nil {
+		return err
+	}
 	sha, err := r.Resolve(normRef)
 	if err != nil || sha == "" {
 		return err
@@ -253,38 +257,32 @@ func (r *Repo) LatestDailyCheckpoint(ref string) (*checkpoint, error) {
 	prefix := "zmcp/" + normRef + "/"
 
 	// refs/tags 下找 zmcp/<branch>/<date>，取字典序最大的（日期天然可比）
-	tagsDir := filepath.Join(r.Path, "refs", "tags", "zmcp", filepath.FromSlash(normRef))
-	entries, err := r.FS().ReadDir(tagsDir)
+	refs, err := r.Refs("refs/tags/" + prefix)
 	if err != nil {
-		if isNotExist(err) {
-			return nil, nil
-		}
 		return nil, err
 	}
-	latest := ""
-	for _, e := range entries {
-		if e.IsDir() {
+	// Refs 同时覆盖 loose 与 packed refs，按日期从新到旧找可读锚点。
+	for i := len(refs) - 1; i >= 0; i-- {
+		date := strings.TrimPrefix(refs[i], "refs/tags/"+prefix)
+		if _, err := time.Parse(time.DateOnly, date); err != nil {
 			continue
 		}
-		name := e.Name()
-		if name > latest {
-			latest = name
+		cp, err := r.dailyCheckpoint(prefix + date)
+		if err == nil && cp != nil {
+			return cp, nil
 		}
 	}
-	if latest == "" {
-		return nil, nil
-	}
-
-	obj, ok, err := r.ReadTagObject(prefix + latest)
+	return nil, nil
+}
+func (r *Repo) dailyCheckpoint(name string) (*checkpoint, error) {
+	obj, ok, err := r.ReadTagObject(name)
 	if err != nil || !ok {
 		return nil, err
 	}
-	// 从正文里找 zmcp-checkpoint: <sha>
 	var blobSHA string
 	for _, line := range strings.Split(obj.Body, "\n") {
 		if v, found := strings.CutPrefix(line, "zmcp-checkpoint: "); found {
-			blobSHA = strings.TrimSpace(v)
-			break
+			blobSHA = strings.TrimSpace(v) // 正文也可能包含同名前缀，以末尾记录为准。
 		}
 	}
 	if blobSHA == "" || validSHA(blobSHA) != nil {
@@ -298,7 +296,10 @@ func (r *Repo) LatestDailyCheckpoint(ref string) (*checkpoint, error) {
 	if err := json.Unmarshal(body, &cp); err != nil {
 		return nil, nil
 	}
-	if cp.Commit == "" || len(cp.Times) == 0 {
+	if cp.Commit != obj.Target || len(cp.Times) == 0 {
+		return nil, nil
+	}
+	if _, _, err := r.CommitInfoAt(cp.Commit); err != nil {
 		return nil, nil
 	}
 	return &cp, nil
@@ -306,10 +307,9 @@ func (r *Repo) LatestDailyCheckpoint(ref string) (*checkpoint, error) {
 
 // HasDailyCheckpoint 报告某条分支今天（或指定的日期）是否已有锚点 tag。
 func (r *Repo) HasDailyCheckpoint(ref, date string) bool {
-	path := filepath.Join(r.Path, "refs", "tags",
-		filepath.FromSlash(DailyCheckpointTag(ref, date)))
-	if _, err := r.FS().ReadFile(path); err != nil {
+	if _, err := time.Parse(time.DateOnly, date); err != nil {
 		return false
 	}
-	return true
+	cp, err := r.dailyCheckpoint(DailyCheckpointTag(ref, date))
+	return err == nil && cp != nil
 }

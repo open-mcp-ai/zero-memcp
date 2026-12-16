@@ -54,6 +54,11 @@ func (r *Repo) MergeInto(branch, other string) (MergeResult, error) {
 	// 工作层的改动会以「未提交」的形态漂浮在一个新基线上。
 	// 判据是「还没折叠的改动」，不是「工作层非空」：折叠之后工作层文件
 	// 仍然在（书签不消费主体），那种状态是可以合并的。
+	leave, err := r.beginWorkLayerRead()
+	if err != nil {
+		return MergeResult{}, err
+	}
+	defer leave()
 	dirs, err := r.unsealedDirs(normRef)
 	if err != nil {
 		return MergeResult{}, err
@@ -71,6 +76,9 @@ func (r *Repo) MergeInto(branch, other string) (MergeResult, error) {
 	if err != nil {
 		return MergeResult{}, fmt.Errorf("resolve %s: %w", other, err)
 	}
+	if otherSHA == "" {
+		return MergeResult{}, fmt.Errorf("missing merge source %q", other)
+	}
 	if localSHA == otherSHA {
 		return MergeResult{Kind: "up-to-date", Commit: localSHA}, nil
 	}
@@ -78,7 +86,10 @@ func (r *Repo) MergeInto(branch, other string) (MergeResult, error) {
 	// 快进判定：本地是对方祖先 → 直接推进；对方是本地祖先 → 无事可做。
 	if localSHA != "" {
 		otherHasLocal, err := r.IsAncestor(localSHA, otherSHA)
-		if err == nil && otherHasLocal {
+		if err != nil {
+			return MergeResult{}, err
+		}
+		if otherHasLocal {
 			// other 包含 local：本地落后，可以快进
 			if err := r.updateRef("refs/heads/"+normRef, otherSHA); err != nil {
 				return MergeResult{}, fmt.Errorf("fast-forward ref: %w", err)
@@ -86,7 +97,10 @@ func (r *Repo) MergeInto(branch, other string) (MergeResult, error) {
 			return MergeResult{Kind: "fast-forward", Commit: otherSHA}, nil
 		}
 		localHasOther, err := r.IsAncestor(otherSHA, localSHA)
-		if err == nil && localHasOther {
+		if err != nil {
+			return MergeResult{}, err
+		}
+		if localHasOther {
 			return MergeResult{Kind: "ahead", Commit: localSHA}, nil
 		}
 	}
@@ -128,9 +142,12 @@ func (r *Repo) MergeInto(branch, other string) (MergeResult, error) {
 			merged[path] = oe
 			continue
 		}
-		if le.Hash != oe.Hash {
+		if le.Hash != oe.Hash || le.Mode != oe.Mode {
 			conflicts = append(conflicts, path)
 		}
+	}
+	for p := range treeCollisions(merged) {
+		conflicts = append(conflicts, p)
 	}
 	if len(conflicts) > 0 {
 		sort.Strings(conflicts)
@@ -198,7 +215,7 @@ func (r *Repo) MergeInto(branch, other string) (MergeResult, error) {
 	if err := r.updateRef("refs/heads/"+normRef, commitSHA); err != nil {
 		return MergeResult{}, fmt.Errorf("update ref: %w", err)
 	}
-	return MergeResult{Kind: "merged", Commit: commitSHA, Added: len(merged)}, nil
+	return MergeResult{Kind: "merged", Commit: commitSHA, Added: len(merged) - len(localTree)}, nil
 }
 
 // WriteTreeFromPaths 是 writeTreeFromPaths 的对外包装。
@@ -214,15 +231,38 @@ func (r *Repo) WriteTreeFromPaths(paths map[string]Entry) (string, error) {
 //
 // 做法：按目录分组，自底向上逐层写 tree。深度降序保证子目录先于父目录
 // 被写入，父目录写的时候能拿到子目录的新 SHA。
+// 同一名字不能同时指向文件和目录。
+func treeCollisions(paths map[string]Entry) map[string]bool {
+	conflicts := map[string]bool{}
+	for p := range paths {
+		for d, _ := splitDirName(p); d != ""; d, _ = splitDirName(d) {
+			if _, ok := paths[d]; ok {
+				conflicts[d] = true
+			}
+		}
+	}
+	return conflicts
+}
 func (r *Repo) writeTreeFromPaths(paths map[string]Entry) (string, error) {
 	// 按目录分桶：dir -> []treeItem
 	byDir := map[string][]treeItem{}
 	for path, e := range paths {
+		if validSHA(e.Hash) != nil || e.Hash == zeroOID || !validTreeMode(string(e.Mode)) || e.Mode == "40000" {
+			return "", fmt.Errorf("invalid tree entry %q", path)
+		}
+		for _, seg := range strings.Split(path, "/") {
+			if !validTreeName(seg) {
+				return "", fmt.Errorf("invalid tree path %q", path)
+			}
+		}
 		dir, name := splitDirName(path)
 		byDir[dir] = append(byDir[dir], treeItem{mode: string(e.Mode), name: name, sha: e.Hash})
 	}
 
 	// 收集所有目录（含因文件嵌套而隐含的中间目录）
+	for p := range treeCollisions(paths) {
+		return "", fmt.Errorf("file and directory conflict at %s", p)
+	}
 	allDirs := map[string]bool{"": true}
 	for path := range paths {
 		dir, _ := splitDirName(path)
@@ -241,39 +281,20 @@ func (r *Repo) writeTreeFromPaths(paths map[string]Entry) (string, error) {
 		dirs = append(dirs, d)
 	}
 	// 深度降序：先写最深目录
-	sort.Slice(dirs, func(i, j int) bool {
-		di, dj := strings.Count(dirs[i], "/"), strings.Count(dirs[j], "/")
-		if di != dj {
-			return di > dj
-		}
-		return dirs[i] > dirs[j]
-	})
-
-	subtreeSHA := map[string]string{}
+	sortDirtyDirsDeepFirst(dirs)
 	for _, dir := range dirs {
 		items := byDir[dir]
-		// 补上子目录条目：本层不直接包含它们（它们是 dir/child 这样的键）
-		prefix := ""
-		if dir != "" {
-			prefix = dir + "/"
-		}
-		for sub, sha := range subtreeSHA {
-			if !strings.HasPrefix(sub, prefix) || sub == dir {
-				continue
-			}
-			rest := strings.TrimPrefix(sub, prefix)
-			if strings.Contains(rest, "/") {
-				continue
-			}
-			items = append(items, treeItem{mode: "40000", name: rest, sha: sha})
-		}
 		sha, err := r.writeTreeItems(items)
 		if err != nil {
 			return "", err
 		}
-		subtreeSHA[dir] = sha
+		if dir == "" {
+			return sha, nil
+		}
+		parent, name := splitDirName(dir)
+		byDir[parent] = append(byDir[parent], treeItem{mode: "40000", name: name, sha: sha})
 	}
-	return subtreeSHA[""], nil
+	return "", fmt.Errorf("missing root directory")
 }
 
 // mergeTimestamp 给 merge 提交取一个只由输入决定的时间。
@@ -301,5 +322,5 @@ func (r *Repo) mergeTimestamp(parents []string) time.Time {
 	if newest.IsZero() {
 		return time.Now()
 	}
-	return newest
+	return newest.UTC()
 }

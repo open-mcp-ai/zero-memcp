@@ -92,7 +92,8 @@ func (r *Repo) writeObject(typ string, content []byte) (string, error) {
 }
 
 // readObject 读出一个对象，返回类型与内容。
-func (r *Repo) readObject(sha string) (string, []byte, error) {
+func (r *Repo) readObject(sha string) (string, []byte, error) { return r.readObjectDepth(sha, 0) }
+func (r *Repo) readObjectDepth(sha string, depth int) (string, []byte, error) {
 	if err := validSHA(sha); err != nil {
 		return "", nil, err
 	}
@@ -101,7 +102,7 @@ func (r *Repo) readObject(sha string) (string, []byte, error) {
 		if isNotExist(err) {
 			// 松散对象库没有：退回查 packfile。
 			// 任何跑过 gc 或刚 clone 的仓库，对象都在 pack 里。
-			return r.readPacked(sha)
+			return r.readPacked(sha, depth)
 		}
 		return "", nil, fmt.Errorf("open object %s: %w", sha, err)
 	}
@@ -127,12 +128,21 @@ func (r *Repo) readObject(sha string) (string, []byte, error) {
 		return "", nil, fmt.Errorf("object %s has a malformed header: %q", sha, head)
 	}
 	size, err := strconv.Atoi(sizeStr)
-	if err != nil {
+	if err != nil || strconv.Itoa(size) != sizeStr {
 		return "", nil, fmt.Errorf("object %s has a corrupt size field: %q", sha, sizeStr)
 	}
 	body := raw[nul+1:]
 	if len(body) != size {
 		return "", nil, fmt.Errorf("object %s length mismatch: declared %d, actual %d", sha, size, len(body))
+	}
+	switch typ {
+	case "blob", "tree", "commit", "tag":
+	default:
+		return "", nil, fmt.Errorf("unknown object type %q", typ)
+	}
+	sum := sha1.Sum(raw)
+	if hex.EncodeToString(sum[:]) != sha {
+		return "", nil, fmt.Errorf("object %s checksum mismatch", sha)
 	}
 	return typ, body, nil
 }
@@ -156,9 +166,21 @@ type treeItem struct {
 	sha  string
 }
 
+func validTreeName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\x00")
+}
+func validTreeMode(mode string) bool {
+	switch mode {
+	case "40000", "100644", "100755", "120000", "160000":
+		return true
+	}
+	return false
+}
+
 // parseTree 解析一个 tree 对象。
 func parseTree(body []byte) ([]treeItem, error) {
 	var items []treeItem
+	seen := map[string]bool{}
 	for len(body) > 0 {
 		sp := bytes.IndexByte(body, ' ')
 		if sp < 0 {
@@ -180,6 +202,10 @@ func parseTree(body []byte) ([]treeItem, error) {
 		sha := hex.EncodeToString(body[:20])
 		body = body[20:]
 
+		if !validTreeName(name) || seen[name] || !validTreeMode(mode) || sha == zeroOID {
+			return nil, fmt.Errorf("invalid or duplicate tree entry %q (mode %s)", name, mode)
+		}
+		seen[name] = true
 		items = append(items, treeItem{mode: mode, name: name, sha: sha})
 	}
 	return items, nil
@@ -243,10 +269,7 @@ func (r *Repo) loadTree(sha, prefix string, out map[string]Entry) error {
 			}
 			continue
 		}
-		mode := ModeContent
-		if it.mode == "100755" {
-			mode = ModeRule
-		}
+		mode := Mode(it.mode)
 		out[full] = Entry{Path: full, Mode: mode, Hash: it.sha}
 	}
 	return nil

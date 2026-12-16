@@ -27,14 +27,3 @@ func bytesAsUint64(raw []byte, n int) []uint64 {
 	}
 	return unsafe.Slice((*uint64)(unsafe.Pointer(&raw[0])), n)
 }
-
-// unsafeString 把一段映射区字节包成字符串，不复制。
-//
-// 前提：底层字节的生命周期长于返回的字符串。vecindex 里唯一的
-// 使用者是 vecBase.parse，而基座映射永不 unmap（见 vecBase.close）。
-func unsafeString(p *byte, n int) string {
-	if n == 0 {
-		return ""
-	}
-	return unsafe.String(p, n)
-}

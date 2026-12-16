@@ -43,14 +43,22 @@ type liveIndex struct {
 	dir  string
 	emb  embed.Embedder
 	// ix 是可被后台重建整体替换的原子槽。
-	ix atomic.Pointer[vecindex.Index]
+	ix      atomic.Pointer[vecindex.Index]
+	primary *semanticState
 }
 
-func (li *liveIndex) index() *vecindex.Index { return li.ix.Load() }
+func (li *liveIndex) index() *vecindex.Index {
+	if li.primary != nil {
+		if snap := li.primary.getActive(); snap != nil {
+			return snap.idx
+		}
+	}
+	return li.ix.Load()
+}
 
 func (li *liveIndex) store(ix *vecindex.Index) { li.ix.Store(ix) }
 
-func (li *liveIndex) ready() bool { return li != nil && li.ix.Load() != nil && li.emb != nil }
+func (li *liveIndex) ready() bool { return li != nil && li.index() != nil && li.emb != nil }
 
 // liveIndexes 是进程内的多索引表。
 //
@@ -61,12 +69,15 @@ type liveIndexes struct {
 }
 
 func (r *liveIndexes) put(li *liveIndex) {
-	if _, loaded := r.m.LoadOrStore(li.key, li); !loaded {
+	if _, loaded := r.m.Swap(li.key, li); !loaded {
 		r.n.Add(1)
 	}
 }
 
 func (r *liveIndexes) all() []*liveIndex {
+	if r == nil {
+		return nil
+	}
 	var out []*liveIndex
 	r.m.Range(func(_, v any) bool {
 		if li, ok := v.(*liveIndex); ok && li.ready() {
@@ -107,7 +118,8 @@ func (s *Server) loadLiveIndexes() {
 		seen[key] = true
 
 		var emb embed.Embedder
-		if primaryEmb != nil && primaryEmb.Name() == p.Model {
+		usePrimary := primaryEmb != nil && primaryEmb.Name() == p.Model && (p.ModelRev == embed.Revision(primaryEmb) || p.Kind == "static" && p.ModelRev == "")
+		if usePrimary {
 			emb = primaryEmb
 		} else {
 			// 门禁：磁盘上还没有这份索引就别急着开嵌入器。
@@ -157,23 +169,23 @@ func (s *Server) loadLiveIndexes() {
 		// 复用还有一个正确性好处：两处指向同一个 Index 时，增量写入
 		// （流式索引往 s.semantic 里 Add）对多路检索立即可见；
 		// 两份独立副本则会出现「主链搜得到、多路搜不到」的静默不一致。
-		if act := s.semantic.getActive(); act != nil && act.idx != nil &&
-			primaryEmb != nil && primaryEmb.Name() == emb.Name() &&
-			act.idx.Dim() == emb.Dim() && act.idx.Len() > 0 {
-			li := &liveIndex{key: vecindex.ModelKeyFor(emb.Name(), embed.Revision(emb)), model: emb.Name(), rev: embed.Revision(emb), lang: p.Lang, dir: dir, emb: emb}
-			li.store(act.idx)
+		if usePrimary {
+			// 首次构建也可能尚未发布。ready 在查询时检查最新快照。
+			li := &liveIndex{key: vecindex.ModelKeyFor(emb.Name(), embed.Revision(emb)), model: emb.Name(), rev: embed.Revision(emb), lang: p.Lang, dir: dir, emb: emb, primary: &s.semantic}
 			s.liveIdx.put(li)
-			s.logf("semantic: multi-index %s shares the primary index (%d vectors)", emb.Name(), act.idx.Len())
 			continue
 		}
 		ix, _, lerr := vecindex.LoadRev(dir, emb.Name(), embed.Revision(emb))
 		if lerr != nil {
+			_ = emb.Close()
 			// 出声：目录里没东西不是错误（首次运行必然如此），
 			// 但必须让人知道「这套索引现在查不到东西」。
 			s.logf("semantic: multi-index %s: no cache at %s yet (will be built on demand)", p.Model, dir)
 			continue
 		}
 		if ix.Dim() != emb.Dim() {
+			ix.Close()
+			_ = emb.Close()
 			s.logf("semantic: multi-index %s: cache dim %d != model dim %d, ignoring", p.Model, ix.Dim(), emb.Dim())
 			continue
 		}
@@ -209,7 +221,11 @@ func (s *Server) semanticSearchAll(query string, floor float64) []vecindex.Hit {
 			s.logf("semantic: index %s skipped this query: %v", li.model, err)
 			continue
 		}
-		hits := li.index().Search(qv, 30, float32(floor))
+		idx := li.index()
+		if idx == nil {
+			continue
+		}
+		hits := idx.Search(qv, 30, float32(floor))
 		if len(hits) > 0 {
 			lists = append(lists, hits)
 		}

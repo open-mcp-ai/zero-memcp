@@ -845,10 +845,10 @@ func ParseFile(raw []byte) (*File, error) {
 		} else {
 			f.Semantic.Vectors = v
 		}
-		if v, err := integer(sec, "semantic", "batch_size"); err != nil {
+		if v, err := intAt(sec, "semantic", "batch_size"); err != nil {
 			return nil, err
 		} else if v != 0 {
-			f.Semantic.BatchSize = int(v)
+			f.Semantic.BatchSize = v
 		}
 		if v, err := dur(sec, "semantic", "maintain_interval"); err != nil {
 			return nil, err
@@ -930,13 +930,13 @@ func ParseFile(raw []byte) (*File, error) {
 	if sec, ok := doc.Sections["commit"]; ok {
 		if v, err := dur(sec, "commit", "interval"); err != nil {
 			return nil, err
-		} else if v != 0 {
+		} else if hasKey(sec, "interval") {
 			f.Commit.Interval = v
 		}
-		if v, err := integer(sec, "commit", "count"); err != nil {
+		if v, err := intAt(sec, "commit", "count"); err != nil {
 			return nil, err
-		} else if v != 0 {
-			f.Commit.Count = int(v)
+		} else if hasKey(sec, "count") {
+			f.Commit.Count = v
 		}
 	}
 
@@ -1240,7 +1240,7 @@ func ParseFile(raw []byte) (*File, error) {
 	if sec, ok := doc.Sections["gc"]; ok {
 		if v, err := dur(sec, "gc", "interval"); err != nil {
 			return nil, err
-		} else if v >= 0 {
+		} else if hasKey(sec, "interval") {
 			f.GC.Interval = v
 		}
 	}
@@ -1365,6 +1365,12 @@ func ParseFile(raw []byte) (*File, error) {
 // 全部在启动前做完：配置错误在运行中才暴露出来时，表现往往是
 // 「某个身份忽然什么都没有权限」，而不是一条清晰的错误。
 func (f *File) Validate() error {
+	if f.Commit.Count < 0 {
+		return fmt.Errorf("[commit] count must not be negative")
+	}
+	if f.Semantic.BatchSize < 0 {
+		return fmt.Errorf("[semantic] batch_size must not be negative")
+	}
 	if len(f.Users) == 0 {
 		return fmt.Errorf("at least one [[user]] is required (otherwise nobody can hold a credential)")
 	}
@@ -1671,6 +1677,9 @@ func intAt(sec map[string]Value, section, key string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if int64(int(v)) != v {
+		return 0, fmt.Errorf("%s: %s exceeds int range", section, key)
+	}
 	return int(v), nil
 }
 
@@ -1784,7 +1793,7 @@ func boolean(sec map[string]Value, section, key string) (bool, error) {
 
 func dur(sec map[string]Value, section, key string) (time.Duration, error) {
 	s, err := str(sec, section, key)
-	if err != nil || s == "" {
+	if err != nil || !hasKey(sec, key) {
 		return 0, err
 	}
 	d, err := time.ParseDuration(s)

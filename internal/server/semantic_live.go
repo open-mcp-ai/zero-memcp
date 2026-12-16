@@ -167,7 +167,7 @@ func (s *Server) indexLiveOne(id string) {
 		return
 	}
 	// 单写者（本 worker 是单 goroutine）→ 复制-改-发布，不需要锁。
-	s.semantic.putPrint(id, fingerprint(text))
+	snap.putPrint(id, fingerprint(text))
 }
 
 // flushLive 把流式积累的向量落盘。

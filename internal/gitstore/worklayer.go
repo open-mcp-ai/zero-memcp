@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path/filepath"
 )
 
 // ErrBlobMissing 表示工作层要引用的 blob 在本仓库里不存在。
@@ -34,15 +35,21 @@ func (r *Repo) ApplyChange(ref string, path string, mode Mode, sha string, delet
 		if mode == "" {
 			mode = ModeContent
 		}
+		if mode != ModeContent && mode != ModeRule {
+			return fmt.Errorf("invalid file mode %q", mode)
+		}
 		if err := validSHA(sha); err != nil {
 			return fmt.Errorf("apply %s: %w", path, err)
 		}
 		if !r.HasObject(sha) {
 			return fmt.Errorf("apply %s: blob %s: %w", path, sha, ErrBlobMissing)
 		}
+		if _, err := r.BlobBody(sha); err != nil {
+			return err
+		}
 	}
 
-	dir, name := splitDirName(path)
+	dir, name := splitDirName(filepath.ToSlash(path))
 
 	unlock, lerr := r.lockDirtyFile(normRef, dir)
 	if lerr != nil {

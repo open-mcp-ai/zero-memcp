@@ -110,14 +110,7 @@ func isSemanticBlock(b memory.Block) bool {
 //
 // 它们必须同生共死：每次替换 idx 时一起换，读者 Load 一次就拿到
 // 匹配的一对，不会读到「索引是新的、指纹还是旧的」导致增量判定全部失效。
-// snapshotPrints 复制一份指纹表给调用方安全遍历。
-//
-// 为什么必须复制：prints 是普通 map，流式 worker 会往它里面写
-// （indexLiveOne 持 semanticState.mu）。而维护协程与构建路径拿到的是
-// **同一个 map** 并直接 range —— Go 对 map 的并发读写在运行时是
-// fatal error（concurrent map iteration and map write），整个进程直接
-// 退出，recover 不到。这不是「可能出错」：维护循环 60 秒一次、每次
-// range 几万条，期间任何一次 put 都可能撞上，属于稳态可达。
+// snapshotPrints 返回不可变指纹表。
 func (st *semanticState) snapshotPrints() map[string]string {
 	snap := st.active.Load()
 	if snap == nil {
@@ -178,7 +171,7 @@ type semanticState struct {
 	err        atomic.Pointer[string]
 	building   atomic.Bool
 	quarantine sync.Map // id -> quarantineEntry
-	blobHashes sync.Map // id -> git blob hash
+	blobHashes sync.Map // id -> verifiedBlob
 
 	// queue 是流式索引的投递队列。
 	//
@@ -227,20 +220,31 @@ func (st *semanticState) setActive(idx *vecindex.Index, prints map[string]string
 
 // putPrint 写入一条指纹：复制整张表、改一条、整体发布。
 //
-// 调用方必须是单写者（流式 worker 是单 goroutine）。代价是一次 map
+// 流式 worker 通常是唯一写者。代价是一次 map
 // 复制（本机 39,672 条约 3ms），换来读者零锁、零竞争。
 func (st *semanticState) putPrint(id, fp string) {
 	snap := st.active.Load()
 	if snap == nil {
 		return
 	}
-	old := snap.getPrints()
-	next := make(map[string]string, len(old)+1)
-	for k, v := range old {
-		next[k] = v
+	snap.putPrint(id, fp)
+}
+
+func (snap *semanticSnapshot) putPrint(id, fp string) {
+	for {
+		old := snap.prints.Load()
+		next := map[string]string{}
+		if old != nil {
+			next = make(map[string]string, len(*old)+1)
+			for k, v := range *old {
+				next[k] = v
+			}
+		}
+		next[id] = fp
+		if snap.prints.CompareAndSwap(old, &next) {
+			return
+		}
 	}
-	next[id] = fp
-	snap.prints.Store(&next)
 }
 
 func (st *semanticState) getErr() string {
@@ -347,6 +351,7 @@ func (s *Server) initSemantic() {
 			if ix.Dim() != emb.Dim() {
 				// 维度对不上说明缓存是别的模型遗留的。宁可重建，
 				// 也不能拿旧向量配新模型——那会静默返回错结果。
+				ix.Close()
 				s.logf("semantic: cache dim %d != model dim %d, rebuilding", ix.Dim(), emb.Dim())
 			} else {
 				cached = ix
@@ -357,7 +362,7 @@ func (s *Server) initSemantic() {
 				// 的记忆掉出索引——而这正是流式索引要解决的那件事。
 				// 把它们从旧索引搬过来（向量可直接复用，不必重算）。
 				if old := s.semantic.getActive(); old != nil && old.idx != nil && old.idx != ix {
-					oldPrints := s.semantic.snapshotPrints()
+					oldPrints := old.getPrints()
 					moved := 0
 					old.idx.RangeIDs(func(id string) bool {
 						if ix.Has(id) {
@@ -386,7 +391,7 @@ func (s *Server) initSemantic() {
 			// 旧版本把 vectors.bin 直接写在根目录。若那里恰好是本模型
 			// 且修订号为空（老 manifest 没有这个字段），继续沿用，
 			// 下次落盘时自动搬进模型子目录，不必手工搬文件。
-			if ix, prints, lerr := vecindex.Load(vecDir, emb.Name()); lerr == nil && ix.Dim() == emb.Dim() {
+			if ix, prints, lerr := vecindex.LoadRev(vecDir, emb.Name(), embed.Revision(emb)); lerr == nil && ix.Dim() == emb.Dim() {
 				cached = ix
 				s.semantic.setActive(ix, prints)
 				s.logf("semantic: adopting legacy cache at %s (%d vectors)", vecDir, ix.Len())
@@ -477,6 +482,12 @@ func (s *Server) buildSemanticIndex(vecDir string, heads map[string]string, cach
 		return fmt.Errorf("embedder not initialized")
 	}
 	dim := emb.Dim()
+	if dim <= 0 {
+		return fmt.Errorf("invalid embedding dimension %d", dim)
+	}
+	if cached != nil && cached.Dim() != dim {
+		cached, cachedPrints = nil, nil
+	}
 
 	// 收集待索引的块。只取 thought 分支，只取可读的普通内容块。
 	var jobs []job
@@ -693,39 +704,9 @@ func (s *Server) buildSemanticIndex(vecDir string, heads map[string]string, cach
 			end = len(toEmbed)
 		}
 		batch := toEmbed[i:end]
-		batchIn := make([]string, len(batch))
-		for k, j := range batch {
-			batchIn[k] = j.text
-		}
-		vs, berr := emb.EmbedBatch(batchIn)
-		if berr != nil && transientEmbedError(berr.Error()) {
-			// 后端整体不可用：整轮放弃，不做二分隔离。
-			//
-			// 为什么不能继续二分：二分会把「后端连不上」逐条判成
-			// 「这一片有问题」。一个 8,826 片的库会因此发出上万次
-			// 注定失败的请求，每次都要等超时——一轮维护能跑十几分钟，
-			// 而且把这些片全打进 quarantine。
-			//
-			// 正确做法是把这一轮当作「没跑过」：不记失败、不动退避，
-			// 下一轮（几十秒后）再试。后端恢复后自然就补上了。
-			return fmt.Errorf("embedding backend unavailable, aborting this round: %w", berr)
-		}
-		if berr != nil {
-			// 一整批失败不再等于整批报废。
-			//
-			// 实测的故障形态：后端对整批返回 413「input length exceeds
-			// the context length」，于是同批另外十几条一起被计成失败，
-			// 而它们单独送进去全部正常。真正的病根是「批」这个粒度：
-			// 请求总量超过了后端的上下文。
-			//
-			// 更糟的是下一轮增量重建会重试，同样的批再次整体失败，形成
-			// 「一批内容永远进不了索引」的稳态，而 status 只报数字。
-			//
-			// 所以整批失败后二分重试：先试一半，坏的那半继续二分，直到
-			// 定位到真的嵌不进的那一片。全批都是好的时候只需 2 次请求，
-			// 而不是逐条 16 次。
-			s.logf("semantic: batch %d-%d failed (%v); isolating by halves", i, end, berr)
-			vs = s.embedIsolate(emb, batch, &failed)
+		vs, err := s.embedIsolate(emb, batch, &failed)
+		if err != nil {
+			return fmt.Errorf("embedding backend unavailable, aborting this round: %w", err)
 		}
 		for k, v := range vs {
 			if v == nil {
@@ -733,7 +714,6 @@ func (s *Server) buildSemanticIndex(vecDir string, heads map[string]string, cach
 				// 这里不能把空向量塞进索引（那不是「零向量」而是没有）。
 				// 记进 protect：prune 时不能把它们当「已删除」清掉——
 				// 它们在库里还在，只是这一轮嵌不进去。
-				s.noteSemanticFailure(batch[k].id, "embedding failed")
 				protected[batch[k].id] = true
 				continue
 			}
@@ -1020,8 +1000,9 @@ func (s *Server) semanticStatus() string {
 
 // snapshotTrees 取当前树的快照（调用方已持有锁时不要用）。
 func (s *Server) snapshotTrees() []*memory.Tree {
-	out := make([]*memory.Tree, len(s.treeList()))
-	copy(out, s.treeList())
+	trees := s.treeList()
+	out := make([]*memory.Tree, len(trees))
+	copy(out, trees)
 	return out
 }
 
@@ -1141,57 +1122,83 @@ const embedChunkChars = 1500
 // 语义上不等于「零向量」——零向量是一个合法结果，nil 不是。
 func (s *Server) embedOneSlice(emb embed.Embedder, text, id string) ([]float32, error) {
 	runes := []rune(text)
-	direct := ""
+	if len(runes) == 0 {
+		return nil, errors.New("empty embedding input")
+	}
+	size := embedChunkChars
 	if len(runes) <= maxEmbedChars {
 		v, err := emb.Embed(text)
-		if err == nil && v != nil {
-			return v, nil
-		}
 		if err == nil {
-			err = fmt.Errorf("backend returned an empty vector")
+			return checkedVector(v, emb.Dim())
 		}
-		// 后端按 token 判长度，字符数只是估算：短文档也会 413。
-		// 这时**不能截断**——截断只留开头，后半段永不进向量且不报错。
-		// 掉到下面的切块路径，整篇照样进向量。
-		if transientEmbedError(err.Error()) {
+		if !tooLarge(err) || len(runes) == 1 {
 			return nil, err
 		}
-		direct = fmt.Sprintf(" (direct embed failed: %v)", err)
+		size = min(size, (len(runes)+1)/2)
 	}
-
-	// 长文档：切块、逐块嵌入、取均值。
-	chunks := splitRunes(runes, embedChunkChars)
-	s.logf("semantic: slice %s is %d chars, over the embedding window%s; embedding %d chunks of %d and averaging",
-		id, len(runes), direct, len(chunks), embedChunkChars)
-
-	vecs, err := emb.EmbedBatch(chunks)
-	if err != nil || len(vecs) != len(chunks) {
-		// 批量失败时逐块退让：只要还有块能嵌进去，就别丢掉整篇。
-		vecs = make([][]float32, len(chunks))
-		var firstErr error = err
-		ok := 0
-		for i, ch := range chunks {
-			v, verr := emb.Embed(ch)
-			if verr != nil || v == nil {
-				if firstErr == nil {
-					firstErr = verr
-				}
-				continue
-			}
-			vecs[i] = v
-			ok++
-		}
-		if ok == 0 {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("all %d chunks failed to embed", len(chunks))
-			}
-			return nil, firstErr
-		}
-	}
-	return meanVector(vecs), nil
+	return embedChunks(emb, runes, size, id)
 }
 
-// splitRunes 把 rune 序列切成不超过 n 的连续块。
+func embedChunks(emb embed.Embedder, runes []rune, size int, id string) ([]float32, error) {
+	chunks := splitRunes(runes, size)
+	vecs, err := emb.EmbedBatch(chunks)
+	if err != nil && transientEmbedError(err.Error()) {
+		return nil, err
+	}
+	if err != nil || !validBatch(vecs, len(chunks), emb.Dim()) {
+		// 批次总量或单块都可能超限。保留所有叶块，最后只归一化一次。
+		vecs = nil
+		var collect func([]rune) error
+		collect = func(chunk []rune) error {
+			v, e := emb.Embed(string(chunk))
+			if e != nil {
+				if !tooLarge(e) || len(chunk) <= 1 {
+					return e
+				}
+				half := len(chunk) / 2
+				if e := collect(chunk[:half]); e != nil {
+					return e
+				}
+				return collect(chunk[half:])
+			}
+			if _, e := checkedVector(v, emb.Dim()); e != nil {
+				return e
+			}
+			vecs = append(vecs, v)
+			return nil
+		}
+		for _, ch := range chunks {
+			if e := collect([]rune(ch)); e != nil {
+				return nil, fmt.Errorf("embedding chunk of %s: %w", id, e)
+			}
+		}
+	}
+	return checkedVector(meanVector(vecs), emb.Dim())
+}
+
+func tooLarge(err error) bool {
+	return errors.Is(err, embed.ErrInputTooLarge) || strings.HasPrefix(err.Error(), "413") || strings.Contains(err.Error(), " 413") || strings.Contains(strings.ToLower(err.Error()), "input length exceeds")
+}
+
+func checkedVector(v []float32, dim int) ([]float32, error) {
+	if dim <= 0 || len(v) != dim {
+		return nil, fmt.Errorf("invalid embedding dimension %d, want %d", len(v), dim)
+	}
+	return v, nil
+}
+
+func validBatch(vs [][]float32, n, dim int) bool {
+	if len(vs) != n {
+		return false
+	}
+	for _, v := range vs {
+		if _, err := checkedVector(v, dim); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 func splitRunes(r []rune, n int) []string {
 	if n <= 0 {
 		n = 1
@@ -1213,38 +1220,39 @@ func splitRunes(r []rune, n int) []string {
 // 不归一会让长文档在同一个阈值下被系统性压低或抬高——
 // 排序结果取决于文档长短，而不是内容相关度。
 func meanVector(vecs [][]float32) []float32 {
-	var acc []float32
-	n := 0
+	var acc []float64
 	for _, v := range vecs {
-		if v == nil {
+		if len(v) == 0 {
 			continue
 		}
 		if acc == nil {
-			acc = make([]float32, len(v))
+			acc = make([]float64, len(v))
 		}
 		if len(v) != len(acc) {
 			continue
 		}
 		for i, x := range v {
-			acc[i] += x
+			acc[i] += float64(x)
 		}
-		n++
 	}
-	if acc == nil || n == 0 {
+	if len(acc) == 0 {
 		return nil
 	}
+	// 归一化时均值的分母抵消。用 float64 累加，避免平方溢出或下溢。
 	var sum float64
-	for i := range acc {
-		acc[i] /= float32(n)
-		sum += float64(acc[i] * acc[i])
+	for _, x := range acc {
+		sum += x * x
 	}
-	if sum > 0 {
-		norm := float32(math.Sqrt(sum))
-		for i := range acc {
-			acc[i] /= norm
+	if math.IsInf(sum, 0) || math.IsNaN(sum) {
+		return nil
+	}
+	out := make([]float32, len(acc))
+	if norm := math.Sqrt(sum); norm > 0 {
+		for i, x := range acc {
+			out[i] = float32(x / norm)
 		}
 	}
-	return acc
+	return out
 }
 
 // embedIsolate 在整批失败后二分重试，把能嵌的救回来。
@@ -1253,38 +1261,54 @@ func meanVector(vecs [][]float32) []float32 {
 // 计失败）。为什么二分而不是逐条：整批失败最常见的原因是「请求总量
 // 超限」，此时绝大多数条目本身没问题，二分两三次就能把好的一半整体
 // 送进去；逐条重试会把 16 条好内容变成 16 次往返。
-func (s *Server) embedIsolate(emb embed.Embedder, jobs []job, failed *int) [][]float32 {
-	out := make([][]float32, len(jobs))
+func (s *Server) embedIsolate(emb embed.Embedder, jobs []job, failed *int) ([][]float32, error) {
 	if len(jobs) == 0 {
-		return out
+		return nil, nil
 	}
 	texts := make([]string, len(jobs))
-	for k := range jobs {
-		texts[k] = jobs[k].text
+	for i, j := range jobs {
+		texts[i] = j.text
 	}
 	vs, err := emb.EmbedBatch(texts)
-	if err == nil {
-		copy(out, vs)
-		return out
+	if err == nil && validBatch(vs, len(jobs), emb.Dim()) {
+		return vs, nil
+	}
+	if err != nil && transientEmbedError(err.Error()) {
+		return nil, err
 	}
 	if len(jobs) == 1 {
-		// 到单片了还失败：可能是这一片真的超长，先截断再试一次。
-		v, e := s.embedOneSlice(emb, jobs[0].text, jobs[0].id)
+		var v []float32
+		var e error
+		if err != nil && tooLarge(err) {
+			// 单片已被明确拒绝，直接拆分，避免重复提交同一请求。
+			runes := []rune(jobs[0].text)
+			if len(runes) < 2 {
+				e = err
+			} else {
+				v, e = embedChunks(emb, runes, min(embedChunkChars, (len(runes)+1)/2), jobs[0].id)
+			}
+		} else {
+			v, e = s.embedOneSlice(emb, jobs[0].text, jobs[0].id)
+		}
 		if e != nil {
+			if transientEmbedError(e.Error()) {
+				return nil, e
+			}
 			*failed++
 			s.noteSemanticFailure(jobs[0].id, e.Error())
-			s.logf("semantic: slice %s cannot be embedded (backing off): %v", jobs[0].id, e)
-			return out
 		}
-		out[0] = v
-		return out
+		return [][]float32{v}, nil
 	}
 	half := len(jobs) / 2
-	left := s.embedIsolate(emb, jobs[:half], failed)
-	right := s.embedIsolate(emb, jobs[half:], failed)
-	copy(out, left)
-	copy(out[half:], right)
-	return out
+	left, e := s.embedIsolate(emb, jobs[:half], failed)
+	if e != nil {
+		return nil, e
+	}
+	right, e := s.embedIsolate(emb, jobs[half:], failed)
+	if e != nil {
+		return nil, e
+	}
+	return append(left, right...), nil
 }
 
 // transientEmbedError 判断一次嵌入失败是「环境不可用」还是「这片内容有问题」。
@@ -1301,6 +1325,9 @@ func (s *Server) embedIsolate(emb embed.Embedder, jobs []job, failed *int) [][]f
 // 环境不可用时**不该**退避：它跟这片内容无关，下一轮就该重试。
 func transientEmbedError(reason string) bool {
 	r := strings.ToLower(reason)
+	if strings.Contains(r, "returned 413:") {
+		return false
+	}
 	for _, sig := range []string{
 		"all providers failed", // 整条降级链都连不上
 		"connection refused",   // 后端没起来
@@ -1308,6 +1335,7 @@ func transientEmbedError(reason string) bool {
 		"connectex",            // Windows dial 错误前缀
 		"no such host",         // DNS 解析不了
 		"network is unreachable",
+		"returned 408:", "returned 429:", "returned 5", "超时",
 		"service unavailable", // 503
 		"timeout",             // 超时（含 context deadline exceeded）
 		"deadline exceeded",

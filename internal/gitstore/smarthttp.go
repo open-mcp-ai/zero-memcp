@@ -9,6 +9,7 @@ import (
 	"hash"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -38,8 +39,8 @@ func ReadPktLine(r io.Reader) (string, error) {
 	if _, err := io.ReadFull(r, head[:]); err != nil {
 		return "", err
 	}
-	var n int
-	if _, err := fmt.Sscanf(string(head[:]), "%04x", &n); err != nil {
+	n, err := strconv.ParseUint(string(head[:]), 16, 16)
+	if err != nil {
 		return "", fmt.Errorf("invalid pkt-line length header %q", string(head[:]))
 	}
 	if n == 0 {
@@ -512,6 +513,13 @@ func (r *Repo) collectReachable(sha string, out map[string]bool) error {
 	out[sha] = true
 
 	switch typ {
+	case "tag":
+		line, _, _ := strings.Cut(string(body), "\n")
+		target, ok := strings.CutPrefix(line, "object ")
+		if !ok {
+			return fmt.Errorf("invalid tag %s", sha)
+		}
+		return r.collectReachable(target, out)
 	case "commit":
 		c := parseCommit(body)
 		if c.Tree != "" {
@@ -530,6 +538,9 @@ func (r *Repo) collectReachable(sha string, out map[string]bool) error {
 			return err
 		}
 		for _, it := range items {
+			if it.mode == "160000" {
+				continue
+			} // gitlink 指向另一个仓库。
 			if err := r.collectReachable(it.sha, out); err != nil {
 				return err
 			}

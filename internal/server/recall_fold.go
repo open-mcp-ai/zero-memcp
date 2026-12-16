@@ -37,10 +37,10 @@ import (
 // 实测（2026-12-14，狗粮）：同一问法的两轮答案，前 280 字节是同一段
 // 重复文字、结尾一个字不同，就被折成了一条——输出在说假话。
 //
-// 去空白仍然保留：同一段话被不同会话写入时，换行与缩进会差几个字符。
+// 连续空白归一为空格，保留词边界：同一段话被不同会话写入时，换行与缩进会差几个字符。
 // 归一之后取 sha256：键不再随窗口长度变化，也不再吃字符串比较的成本。
 func foldKey(body string) string {
-	norm := strings.Join(strings.Fields(body), "")
+	norm := strings.Join(strings.Fields(body), " ")
 	if norm == "" {
 		return ""
 	}

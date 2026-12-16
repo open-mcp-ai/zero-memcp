@@ -82,6 +82,9 @@ type shardEntry struct {
 // 所以这里复刻同一条规则，并由 TestShardKeyMatchesSplitID 锁住两者不漂移。
 func shardKeyFor(id string) (string, bool) {
 	at := strings.Index(id, "@")
+	if at < 0 && id != "" {
+		return "_bare/" + strconv.Itoa(shardBucketOf(id)), true
+	}
 	if at <= 0 {
 		return "", false
 	}
@@ -112,6 +115,9 @@ func shardKeyFor(id string) (string, bool) {
 	}
 	// 目录内固定分桶：同一个 id 永远落在同一个桶里，
 	// 与条目数、写入顺序、并发都无关。
+	if !filepath.IsLocal(filepath.FromSlash(key)) || strings.Contains(key, "\\") || filepath.ToSlash(filepath.Clean(key)) != key {
+		return "", false
+	}
 	return key + "/" + strconv.Itoa(shardBucketOf(id)), true
 }
 
@@ -138,11 +144,17 @@ func shardFile(root, key string) string {
 // 原子替换的代价只在这一个文件上，所以中途崩溃不会留下半个分片。
 // 每次整片重写（一个目录通常几十条），比打补丁简单也更快。
 func writeShard(path string, dim int, entries []shardEntry) error {
+	if dim <= 0 {
+		return errShardBad
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
 	size := 16
 	for _, e := range entries {
+		if len(e.vec) != dim || e.id == "" {
+			return errShardBad
+		}
 		size += 4 + len(e.id) + dim*4 + 4 + len(e.fp)
 	}
 	buf := make([]byte, size)
@@ -160,11 +172,7 @@ func writeShard(path string, dim int, entries []shardEntry) error {
 		off += 4
 		copy(buf[off:], e.id)
 		off += len(e.id)
-		for d := 0; d < dim; d++ {
-			var v float32
-			if d < len(e.vec) {
-				v = e.vec[d]
-			}
+		for _, v := range e.vec {
 			binary.LittleEndian.PutUint32(buf[off:], math.Float32bits(v))
 			off += 4
 		}
@@ -221,7 +229,7 @@ func readShard(path string) ([]shardEntry, error) {
 	off += 4
 	n := int(binary.LittleEndian.Uint32(raw[off:]))
 	off += 4
-	if dim <= 0 || n < 0 {
+	if dim <= 0 || dim > (math.MaxInt-8)/4 || n < 0 {
 		return nil, errShardBad
 	}
 	// n 必须在文件能容纳的范围内。
@@ -240,12 +248,12 @@ func readShard(path string) ([]shardEntry, error) {
 		}
 		idLen := int(binary.LittleEndian.Uint32(raw[off:]))
 		off += 4
-		if idLen < 0 || off+idLen > len(raw) {
+		if idLen <= 0 || idLen > len(raw)-off {
 			return nil, errShardBad
 		}
 		id := string(raw[off : off+idLen])
 		off += idLen
-		if off+dim*4 > len(raw) {
+		if dim > (len(raw)-off)/4 {
 			return nil, errShardBad
 		}
 		vec := make([]float32, dim)
@@ -258,12 +266,15 @@ func readShard(path string) ([]shardEntry, error) {
 		}
 		fpLen := int(binary.LittleEndian.Uint32(raw[off:]))
 		off += 4
-		if fpLen < 0 || off+fpLen > len(raw) {
+		if fpLen < 0 || fpLen > len(raw)-off {
 			return nil, errShardBad
 		}
 		fp := string(raw[off : off+fpLen])
 		off += fpLen
 		entries = append(entries, shardEntry{id: id, vec: vec, fp: fp})
+	}
+	if off != len(raw) {
+		return nil, errShardBad
 	}
 	return entries, nil
 }
@@ -295,9 +306,9 @@ func loadShards(root string) ([]shardEntry, int, error) {
 	var wg sync.WaitGroup
 	for i, p := range paths {
 		wg.Add(1)
+		sem <- struct{}{}
 		go func(i int, p string) {
 			defer wg.Done()
-			sem <- struct{}{}
 			defer func() { <-sem }()
 			entries, rerr := readShard(p)
 			if rerr != nil {

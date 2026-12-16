@@ -172,7 +172,7 @@ func isRoundDirName(s string) bool {
 func (s *Server) execSRecall(rest string, c Caller) (TermResult, error) {
 	// 计时起点：tookMs 要覆盖向量路 + 关键词路 + 融合去重全过程。
 	tStart := time.Now()
-	rest = restorePayload(rest)
+
 	// --json 先摘掉：它是返回形态，不是查询词。
 	rest, wantJSON := stripJSONFlag(rest)
 	// --role：只看问、只看答、或只看思维链。与 recall 同一套语义。
@@ -187,11 +187,11 @@ func (s *Server) execSRecall(rest string, c Caller) (TermResult, error) {
 	if bad, ok := unknownFlag(rest); ok {
 		return TermResult{}, fmt.Errorf("srecall: unknown flag %q (supported: --scope, --role, --json)", bad)
 	}
-	query, scope := splitScope(rest)
+	query, scopes := splitScopes(rest)
 	if query == "" {
 		return TermResult{}, fmt.Errorf("srecall syntax: srecall <text> [--scope <tree>]")
 	}
-	if scope != "" {
+	for _, scope := range scopes {
 		if err := s.excludedScopeError(scope, c); err != nil {
 			return TermResult{}, err
 		}
@@ -215,21 +215,20 @@ func (s *Server) execSRecall(rest string, c Caller) (TermResult, error) {
 
 	// 2) BM25 路：照常在当前凭证可见范围内跑
 	allowedHit := func(addr string) bool {
-		proj, br, _, ok := memory.SplitID(addr)
+		proj, br, p, ok := memory.SplitID(addr)
 		if !ok {
 			proj = s.projectOfAddr(addr)
 			br = s.defaultBranch
+			p = strings.TrimPrefix(addr, proj+"/")
 		}
 		if !s.branchVisible(c, proj, br) {
 			return false
 		}
-		return s.allowed(c, proj, br, configBitRead)
+		return (!c.Mount.Visible(proj, br) || c.Mount.PathVisible(proj, br, p)) &&
+			s.roleAllowsPath(c, proj, br, p, configBitRead) && s.allowed(c, proj, br, configBitRead)
 	}
 	scopeMatch := func(addr string) bool {
-		if scope == "" {
-			return true
-		}
-		return addrUnderScope(addr, scope)
+		return matchAnyScope(addr, scopes)
 	}
 	// 每层配额：配额用完就不再放行该层，让后面的层有自己的名额。
 	//
@@ -348,7 +347,10 @@ func (s *Server) execSRecall(rest string, c Caller) (TermResult, error) {
 		//
 		// 现在 blockExists 先问索引（O(1)），索引查不到才回落到树；
 		// 而且只对 top-N 的几条做。
-		_, comp := s.companionRecord(r.Key)
+		comp := ""
+		if id, _ := s.companionRecord(r.Key); id != "" && allowedHit(id) && scopeMatch(id) && (roleFilter == nil || roleFilter[roleOfAddr(id)]) {
+			comp = s.addrToVirtual(id, hbr, c)
+		}
 		result = append(result, finalHit{
 			addr:      r.Key,
 			virt:      virt,

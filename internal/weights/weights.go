@@ -88,8 +88,9 @@ type shardSlot struct {
 
 // Store 是全部项目的权重集合。dir 为空表示纯内存（测试用）。
 type Store struct {
-	dir    string
-	shards sync.Map // project -> *shardSlot
+	flushToken chan struct{}
+	dir        string
+	shards     sync.Map // project -> *shardSlot
 	// flushScheduled 去重防抖落盘：第一次写入时排一次 500ms 后的 Flush，
 	// 期间再多的写入不再重复排。用 CAS 表达「只有一个人排」，不需要锁。
 	flushScheduled atomic.Bool
@@ -97,7 +98,7 @@ type Store struct {
 
 // Open 打开权重存储。dir 为空时退化为纯内存状态（与旧版 path=="" 同语义）。
 func Open(dir string) (*Store, error) {
-	s := &Store{dir: dir}
+	s := &Store{dir: dir, flushToken: make(chan struct{}, 1)}
 	if dir == "" {
 		return s, nil
 	}
@@ -112,6 +113,9 @@ func Open(dir string) (*Store, error) {
 //
 // 读盘发生在**没有任何共享状态被保护**的情况下，且同一项目只读一次。
 func (s *Store) loadShard(project string) (*shard, error) {
+	if !filepath.IsLocal(filepath.FromSlash(project)) || strings.Contains(project, "\\") || filepath.ToSlash(filepath.Clean(project)) != project || project == "." {
+		return nil, fmt.Errorf("invalid weights project %q", project)
+	}
 	fresh := &shardSlot{done: make(chan struct{})}
 	v, loaded := s.shards.LoadOrStore(project, fresh)
 	sl := v.(*shardSlot)
@@ -355,18 +359,24 @@ func (s *Store) Flush() error {
 	if s.dir == "" {
 		return nil
 	}
+	select {
+	case s.flushToken <- struct{}{}:
+		defer func() { <-s.flushToken }()
+	case <-time.After(30 * time.Second):
+		return fmt.Errorf("weights flush timeout")
+	}
 	var firstErr error
 	s.rangeShards(func(project string, sh *shard) {
-		if !sh.dirty.Load() {
+		// 先领取本轮改动，落盘期间的新写入会再次置脏。
+		if !sh.dirty.Swap(false) {
 			return
 		}
 		if err := flushShard(s.dir, project, sh); err != nil {
+			sh.dirty.Store(true)
 			if firstErr == nil {
 				firstErr = err
 			}
-			return
 		}
-		sh.dirty.Store(false)
 	})
 	return firstErr
 }

@@ -36,6 +36,22 @@ func (s *Server) execPut(rest string, c Caller) (TermResult, error) {
 
 	head, body, hasBody := cutPayload(rest)
 	head = strings.TrimSpace(head)
+	toks := words(head)
+	for i, w := range toks {
+		if w.Quoted {
+			continue
+		}
+		key, val, eq := strings.Cut(w.Text, "=")
+		switch key {
+		case "--at", "--as", "--branch", "--ref":
+			if !eq && i+1 < len(toks) {
+				val = toks[i+1].Text
+			}
+			if strings.TrimSpace(val) == "" || strings.HasPrefix(val, "--") {
+				return TermResult{}, fmt.Errorf("%s needs a value", key)
+			}
+		}
+	}
 	body = restorePayload(strings.TrimSpace(body))
 
 	// --where / --dry-run：写前先问「我会落到哪」，不碰工作层与索引（issue #10）。
@@ -80,32 +96,18 @@ func (s *Server) execPut(rest string, c Caller) (TermResult, error) {
 	asPath := ""
 	if v, ok := takeFlagValue(head, "--as"); ok {
 		head = v.rest
-		// 必须以相对名给入：绝对路径会指到轮次目录之外，
-		// 「所有部件在同一目录」这条保证就被一个参数绕过去了。
-		// 不能靠 Trim 掉开头的 /——那只是静默接受。
-		if strings.HasPrefix(v.val, "/") {
-			return TermResult{}, fmt.Errorf("--as must be relative (no leading /), got %q", v.val)
+		if err := validPieceName(v.val); err != nil {
+			return TermResult{}, fmt.Errorf("--as: %w", err)
 		}
-		asPath = strings.Trim(v.val, "/")
-		if asPath == "" || strings.HasPrefix(asPath, "../") || strings.Contains(asPath, "/../") || strings.HasSuffix(asPath, "/..") || asPath == ".." {
-			return TermResult{}, fmt.Errorf("--as needs a relative path inside the round dir, got %q", v.val)
-		}
+		asPath = v.val
 	}
 
-	// --ref <addr> 可以出现在头部（put tree --ref addr 会被 Cut 成 head="tree "）。
-	isRef := false
-	refAddr := ""
-	if fields := strings.Fields(head); len(fields) >= 2 && fields[len(fields)-2] == "--ref" {
-		isRef = true
-		refAddr = fields[len(fields)-1]
-		head = strings.TrimSpace(strings.Join(fields[:len(fields)-2], " "))
-		body = ""
-	} else if strings.HasPrefix(body, "ref ") || strings.HasPrefix(body, "--ref ") {
-		isRef = true
-		body = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(body, "--"), "ref"))
-		refAddr = strings.TrimSpace(body)
-		body = ""
+	// 只有头部能声明引用。正文以 ref 或 --ref 开头也是普通数据。
+	ref, isRef := takeFlagValue(head, "--ref")
+	if isRef {
+		head = ref.rest
 	}
+	refAddr := ref.val
 
 	if isWhere {
 		// 保留头部的目标路径（剥掉 flag 后剩下的部分）。
@@ -243,7 +245,10 @@ func (s *Server) parsePutSpec(target string, c Caller) putSpec {
 	}
 
 	// 显式分支：proj@branch[:path] 或 proj@branch[/path]
-	if at := strings.Index(target, "@"); at >= 0 {
+	if s.hasBranchMarker(target) {
+		if _, br, _, ok := memory.SplitID(target); !ok || br == "" {
+			return putSpec{Err: "expected project@branch"}
+		}
 		proj, br, p, err := s.parseBranchAddr(target)
 		if err == nil && proj != "" {
 			return putSpec{Explicit: proj + "@" + br, TreePath: strings.Trim(p, "/")}
@@ -373,6 +378,9 @@ func putPieceTable(body string) (map[string]string, bool, error) {
 			// 而猜错的那一份会安静地躺进库里。
 			return nil, false, fmt.Errorf("piece %q must be a string (the text of that piece), got %T", name, value)
 		}
+		if strings.TrimSpace(text) == "" {
+			return nil, false, fmt.Errorf("piece %q is empty", name)
+		}
 		out[name] = text
 	}
 	return out, true, nil
@@ -383,16 +391,14 @@ func putPieceTable(body string) (map[string]string, bool, error) {
 // 与 --as 同一套规则：相对、不越界。分开写是因为两张入口都要用，
 // 而规则一旦有两份就会漂。
 func validPieceName(name string) error {
-	if name == "" {
+	if strings.TrimSpace(name) == "" {
 		return errors.New("piece name is empty")
 	}
 	if strings.HasPrefix(name, "/") {
 		return fmt.Errorf("piece %q must be relative (no leading /)", name)
 	}
-	clean := strings.Trim(name, "/")
-	if clean == "" || clean == ".." || strings.HasPrefix(clean, "../") ||
-		strings.Contains(clean, "/../") || strings.HasSuffix(clean, "/..") {
-		return fmt.Errorf("piece %q must stay inside the round dir", name)
+	if err := gitstore.ValidateName("piece", name, true); err != nil {
+		return fmt.Errorf("piece %q must stay inside the round dir: %w", name, err)
 	}
 	return nil
 }
@@ -591,7 +597,10 @@ func (s *Server) putRef(target, refAddr string, c Caller) (TermResult, error) {
 	}
 
 	body := fmt.Sprintf("ref: %s@%s/%s\n", srcProj, srcBranch, srcPath)
-	spec := s.parsePutSpec(target, c)
+	spec, err := s.putSpecOf(target, "", c)
+	if err != nil {
+		return TermResult{}, err
+	}
 	path, proj, branch, newBranch, err := s.writeNoteGit("", body, c.Identity, c, spec.Explicit, spec.TreePath)
 	if err != nil {
 		return TermResult{}, err
@@ -861,8 +870,8 @@ func (s *Server) execTrees(rest string, c Caller) (TermResult, error) {
 // 相对路径走当前身份的默认可写目标，而不是猜全局第一个仓库。
 func (s *Server) parseTreeAddress(addr string, c Caller) (project, branch, treePath string, err error) {
 	addr = strings.Trim(strings.TrimSpace(addr), "/")
-	if strings.Contains(addr, "@") {
-		return s.parseBranchAddr(addr)
+	if s.hasBranchMarker(addr) {
+		return s.resolveAddr(addr, c)
 	}
 	if !c.Mount.Empty() {
 		if p, b, path, e := c.Mount.ToReal(addr); e == nil {
@@ -993,22 +1002,18 @@ func matchAnyScope(addr string, scopes []string) bool {
 // hasFlag 报告 rest 里是否包含某个选项。
 // cutPayload 把「头部」与「正文」切开。
 //
-// 不能用 strings.Cut(rest, "--")（切第一个）：头部里的选项本身就以 -- 开头，
-// `put tree --at … --as q.md -- <正文>` 会切成 head="tree ",
-// body="at … --as q.md -- …"——选项全部跑进正文里，而写入看起来成功了。
-//
-// 也不能切最后一个 ` -- `：正文是 base64url 原子，字母表里带 `-`，
-// 编码后可能出现连续两个 `-`。
-//
-// 所以按**正文原子本身**定位：原子前缀（~ZMEMARG~）是唯一的，
-// 它前面最后一个 `--` 就是分隔符。没有原子时退回旧行为。
+// 只认独立的 --，保留路径和正文内部的双连字符。
+// TERM 重构后的正文是单个原子，优先取紧邻它的分隔符。
 func cutPayload(rest string) (head, body string, ok bool) {
-	if i := strings.Index(rest, payloadPrefix); i >= 0 {
-		if j := strings.LastIndex(rest[:i], "--"); j >= 0 {
-			return strings.TrimSpace(rest[:j]), strings.TrimSpace(rest[j+2:]), true
+	if i := strings.LastIndex(rest, " -- "); i >= 0 && isPayloadAtom(rest[i+4:]) {
+		return rest[:i], rest[i+3:], true
+	}
+	for i := 0; i+1 < len(rest); i++ {
+		if rest[i:i+2] == "--" && (i == 0 || strings.ContainsAny(rest[i-1:i], " \t\r\n")) && (i+2 == len(rest) || strings.ContainsAny(rest[i+2:i+3], " \t\r\n")) {
+			return rest[:i], rest[i+2:], true
 		}
 	}
-	return strings.Cut(rest, "--")
+	return rest, "", false
 }
 
 func hasFlag(rest string, flags ...string) bool {
@@ -1158,6 +1163,12 @@ func (s *Server) execSince(rest string, c Caller) (TermResult, error) {
 	proj, branch, treePath, err := s.parseTreeAddress(fields[0], c)
 	if err != nil {
 		return TermResult{}, err
+	}
+	if c.Mount.Visible(proj, branch) && !c.Mount.PathVisible(proj, branch, treePath) {
+		return TermResult{}, forbiddenf(nil, "path %q is outside this mount's subtree", treePath)
+	}
+	if !s.roleAllowsPath(c, proj, branch, treePath, configBitRead) {
+		return TermResult{}, s.roleDenyError(c, proj, branch, treePath)
 	}
 	oldCommit := strings.TrimSpace(fields[1])
 	if oldCommit == "empty" || oldCommit == "-" {

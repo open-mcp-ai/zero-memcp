@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+
 	"strings"
 
 	"github.com/open-mcp-ai/zero-memcp/internal/gitstore"
@@ -48,7 +49,7 @@ type applyPatch struct {
 //
 // 不做的事：不自动 commit。写与封箱是两件事，时机归调用方。
 func (s *Server) execApply(rest string, c Caller, defaultBranch string) (string, error) {
-	addr, payload, ok := strings.Cut(rest, "--")
+	addr, payload, ok := cutPayload(rest)
 	if !ok {
 		return "", fmt.Errorf(`usage: apply <project>[@<branch>] -- [{"op":"write","path":"...","content":"..."}]`)
 	}
@@ -95,6 +96,9 @@ func (s *Server) execApply(rest string, c Caller, defaultBranch string) (string,
 		if err := gitstore.ValidateBranch(pid); err != nil {
 			return "", fmt.Errorf("patch #%d: invalid path %q: %w", i+1, pid, err)
 		}
+		if !s.roleAllowsPath(c, proj, branch, pid, configBitWrite) {
+			return "", s.roleDenyError(c, proj, branch, pid)
+		}
 		if seen[pid] {
 			// 同一路径在一次 apply 里出现两次，后者会静默覆盖前者。
 			// 那不是调用方想要的——要么合并，要么分两次 apply。
@@ -109,6 +113,12 @@ func (s *Server) execApply(rest string, c Caller, defaultBranch string) (string,
 	}
 
 	// ── 第二阶段：串行落盘 ─────────────────────────────────────
+	// 所有批次按相同顺序排队，避免交叉等待。
+	paths := make([]string, 0, len(seen))
+	for p := range seen {
+		paths = append(paths, p)
+	}
+	defer s.queuePaths(proj, branch, paths)()
 	var written, deleted int
 	for i, p := range patches {
 		op := strings.ToLower(strings.TrimSpace(p.Op))

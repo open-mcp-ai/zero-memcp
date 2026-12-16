@@ -122,7 +122,11 @@ func (s *Server) resolveAddr(addr string, c Caller) (project, branch, path strin
 	// 清理者要读「冻结批次」，这些都不是它自己的默认分支。没有它，
 	// 跨分支协作就只能靠发一堆 token，而 token 是有过期的。
 	// 权限不收窄——下面仍然逐条走 allowed()。
-	if strings.Contains(addr, "@") {
+	addr = strings.TrimPrefix(strings.TrimSpace(addr), "/")
+	if s.hasBranchMarker(addr) {
+		if _, br, _, ok := memory.SplitID(addr); !ok || br == "" {
+			return "", "", "", errors.New("expected project@branch")
+		}
 		proj, br, p, perr := s.parseBranchAddr(addr)
 		if perr == nil {
 			// 显式分支必须先过可见性，否则等于绕过 chroot。
@@ -313,4 +317,22 @@ func (s *Server) addrToVirtual(addr, branch string, c Caller) string {
 	}
 	path := strings.TrimPrefix(addr, proj+"/")
 	return c.Mount.ToVirtual(proj, branch, path)
+}
+
+// @ 只有紧跟项目名才引出分支。已知项目下文件名里的 @ 属于路径。
+func (s *Server) hasBranchMarker(addr string) bool {
+	prefix, _, found := strings.Cut(addr, "@")
+	if !found || !strings.Contains(prefix, "/") {
+		return found
+	}
+	path := false
+	for _, name := range s.declaredProjects() {
+		if prefix == name {
+			return true
+		}
+		if strings.HasPrefix(prefix, name+"/") {
+			path = true
+		}
+	}
+	return !path
 }

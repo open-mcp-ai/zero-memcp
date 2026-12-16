@@ -218,7 +218,7 @@ func (s *Server) serveSubscription(w http.ResponseWriter, r *http.Request, id an
 
 	// 校验并规范化订阅 URI：越权/不存在的必须在这里拒绝，而不是
 	// 订阅成功之后永远收不到事件（那是最难排查的一种静默失败）。
-	var watches []string
+	watches := make([]string, 0, len(req.Notifications.ResourceSubscriptions))
 	for _, raw := range req.Notifications.ResourceSubscriptions {
 		project, branch, path, err := parseTreeURI(raw)
 		if err != nil {
@@ -237,8 +237,9 @@ func (s *Server) serveSubscription(w http.ResponseWriter, r *http.Request, id an
 		watches = append(watches, treeURI(project, branch, path))
 	}
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	_, canFlush := w.(http.Flusher)
+	_, canFlushError := w.(interface{ FlushError() error })
+	if !canFlush && !canFlushError {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
@@ -249,8 +250,7 @@ func (s *Server) serveSubscription(w http.ResponseWriter, r *http.Request, id an
 	h.Set("Connection", "keep-alive")
 	// 不让中间代理缓冲：一个被缓冲的事件流等于没有事件流。
 	h.Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
+	controller := http.NewResponseController(w)
 
 	sub := s.resources.add(c, watches)
 	defer s.resources.remove(sub)
@@ -264,8 +264,7 @@ func (s *Server) serveSubscription(w http.ResponseWriter, r *http.Request, id an
 		if _, err := fmt.Fprintf(w, "event: message\ndata: %s\n\n", b); err != nil {
 			return false
 		}
-		flusher.Flush()
-		return true
+		return controller.Flush() == nil
 	}
 
 	// 1. ack：回显被接受的 filter 子集。
@@ -317,7 +316,9 @@ func (s *Server) serveSubscription(w http.ResponseWriter, r *http.Request, id an
 			if _, err := fmt.Fprintf(w, ": keepalive\n\n"); err != nil {
 				return
 			}
-			flusher.Flush()
+			if controller.Flush() != nil {
+				return
+			}
 		}
 	}
 }

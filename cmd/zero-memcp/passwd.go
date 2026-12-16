@@ -47,7 +47,7 @@ The new password is read from the terminal (or from stdin when piped), never
 from an argument: an argument would land in shell history and in "ps" output.
 `)
 	}
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 
 	dir, err := passwdDataDir(*configFile, *dataDir)
 	if err != nil {

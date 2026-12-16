@@ -28,7 +28,7 @@ func runDaemon(args []string) {
 	healthURL := fs.String("health", "http://127.0.0.1:1729/health", "Health endpoint URL")
 	mcpURL := fs.String("url", "http://127.0.0.1:1729/mcp", "MCP endpoint URL (stdio bridge target)")
 	token := fs.String("token", "", "Bearer token for the MCP endpoint (defaults to $ZERO_MEMCP_TOKEN)")
-	_ = fs.Parse(rest)
+	parseFlags(fs, rest)
 
 	dir, err := resolveDataDir(*dataDir, *configPath)
 	if err != nil {
@@ -57,7 +57,7 @@ func runDaemon(args []string) {
 			fmt.Printf("实例已在运行（pid=%d）\n", st.Pid)
 			return
 		}
-		if err := spawnDaemon(*configPath, *dataDir, dir); err != nil {
+		if err := spawnDaemon(*configPath, dir); err != nil {
 			fmt.Fprintf(os.Stderr, "zero-memcp daemon start: %v\n", err)
 			os.Exit(1)
 		}
@@ -83,7 +83,7 @@ func runDaemon(args []string) {
 		// 两边都起不来，客户端只看到 20 秒超时。而 dsh 这类宿主
 		// 拉起的实例是谁起的完全看使用者，不能假定是 daemon start。
 		if !healthReachable(*healthURL) {
-			if err := spawnDaemon(*configPath, *dataDir, dir); err != nil {
+			if err := spawnDaemon(*configPath, dir); err != nil {
 				fmt.Fprintf(os.Stderr, "zero-memcp daemon stdio: %v\n", err)
 				os.Exit(1)
 			}
@@ -145,7 +145,7 @@ func daemonHelp() {
 
 func resolveDataDir(explicitData, configPath string) (string, error) {
 	if explicitData != "" {
-		return explicitData, nil
+		return expandHome(explicitData), nil
 	}
 	// 只给了 -config 时，数据目录必须从配置文件里读。
 	//
@@ -154,7 +154,7 @@ func resolveDataDir(explicitData, configPath string) (string, error) {
 	// 有语法错误时，daemon 却在 home 目录下起了个空服务，
 	// 症状是「配置改了但没生效」——排查极其痛苦。
 	if configPath != "" {
-		f, err := config.Load(configPath)
+		f, err := config.Load(expandHome(configPath))
 		if err != nil {
 			return "", fmt.Errorf("load config %s: %w", configPath, err)
 		}
@@ -173,26 +173,20 @@ func resolveDataDir(explicitData, configPath string) (string, error) {
 	return "data", nil
 }
 
-func spawnDaemon(configPath, explicitData, dataDir string) error {
+func daemonArgs(configPath, dataDir string) []string {
+	// The child must use the same directory as the pidfile, even when
+	// the config omits server.data and the parent chose a fallback.
+	args := []string{"serve", "-data", dataDir}
+	if configPath != "" {
+		args = append(args, "-config", expandHome(configPath))
+	}
+	return args
+}
+
+func spawnDaemon(configPath, dataDir string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("resolve self executable: %w", err)
-	}
-
-	var childArgs []string
-	childArgs = append(childArgs, "serve")
-	if configPath != "" {
-		childArgs = append(childArgs, "-config", configPath)
-	}
-	if explicitData != "" {
-		childArgs = append(childArgs, "-data", explicitData)
-	}
-	if configPath == "" && explicitData == "" {
-		// serve 至少要 -data 或 -config 之一，两个都不给就当场退出
-		// （"specify at least one of -data or -config"）。不兜底的话
-		// 后台子进程活不到一秒，而父进程只能看到「4 秒内未通过健康检查」
-		// ——`daemon stdio` 那条自动拉起路径就是这样永远起不来的。
-		childArgs = append(childArgs, "-data", dataDir)
 	}
 
 	logPath := filepath.Join(dataDir, "daemon.log")
@@ -204,7 +198,7 @@ func spawnDaemon(configPath, explicitData, dataDir string) error {
 		return fmt.Errorf("open daemon.log: %w", err)
 	}
 
-	cmd := exec.Command(exe, childArgs...)
+	cmd := exec.Command(exe, daemonArgs(configPath, dataDir)...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	daemon.Detach(cmd)

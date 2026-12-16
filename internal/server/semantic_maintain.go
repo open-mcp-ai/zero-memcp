@@ -182,23 +182,23 @@ func (s *Server) catchUpSemantic(reason string) {
 	// 增量比对的基准：当前缓存 + 它的指纹表。
 	var cached *vecindex.Index
 	var prints map[string]string
-	if vecDir != "" {
-		if ix, pr, err := vecindex.LoadRev(s.vectorDirFor(emb), emb.Name(), embed.Revision(emb)); err == nil && ix.Dim() == emb.Dim() {
-			cached, prints = ix, pr
+	if snap := s.semantic.getActive(); snap != nil && snap.idx != nil && snap.idx.Dim() == emb.Dim() {
+		cached, prints = snap.idx, snap.getPrints()
+	} else if vecDir != "" {
+		if ix, pr, err := vecindex.LoadRev(s.vectorDirFor(emb), emb.Name(), embed.Revision(emb)); err == nil {
+			if ix.Dim() == emb.Dim() {
+				cached, prints = ix, pr
+			} else {
+				ix.Close()
+			}
 		}
-	}
-
-	// 内存里挂着的索引可能比磁盘新（上一轮追平刚写完还没落盘），
-	// 用内存版做基准，别让刚算完的向量被重算。
-	if snap := s.semantic.getActive(); snap != nil && snap.idx != nil {
-		cached = snap.idx
-		// 必须复制：这张表会被流式 worker 并发写，直接 range 是
-		// fatal error（不是返回错误）。见 snapshotPrints 的注释。
-		prints = s.semantic.snapshotPrints()
 	}
 
 	delta := s.semanticDelta(cached, prints)
 	if delta.needsEmbed == 0 && delta.removed == 0 && cached != nil {
+		if s.semantic.getActive() == nil {
+			s.semantic.setActive(cached, prints)
+		}
 		// 无事可做。上次有错误的话清掉。
 		s.semantic.setErr("")
 		// 记一行：全靠 blob hash 短路的块数。没有这行，就无法判断
@@ -260,8 +260,8 @@ type semanticDeltaStats struct {
 func (s *Server) semanticDelta(cached *vecindex.Index, prints map[string]string) semanticDeltaStats {
 	var st semanticDeltaStats
 	seen := make(map[string]bool, len(prints)+64)
-	// 本轮观察到的 blob hash，用来更新旁路表。
-	observed := make(map[string]string, len(prints)+64)
+	// 只有验证过指纹的 hash 才能用于跳过下次读取。
+	type verifiedBlob struct{ hash, fp string }
 
 	skippedByHash := 0
 	for _, t := range s.snapshotTrees() {
@@ -284,14 +284,11 @@ func (s *Server) semanticDelta(cached *vecindex.Index, prints map[string]string)
 			// 「没变、可复用」，而它根本没有向量——症状是
 			// 「语义搜不到这条，但 status 显示一切正常」。
 			if b.Hash != "" {
-				prev, hadPrev := "", false
-				if v, ok := s.semantic.blobHashes.Load(id); ok {
-					prev, hadPrev = v.(string), true
-				}
-				if hadPrev && prev == b.Hash {
-					if _, hadPrint := prints[id]; hadPrint && cached != nil && cached.Has(id) {
+				v, _ := s.semantic.blobHashes.Load(id)
+				prev, ok := v.(verifiedBlob)
+				if ok && prev.hash == b.Hash {
+					if fp, had := prints[id]; had && fp == prev.fp && cached != nil && cached.Has(id) {
 						seen[id] = true
-						observed[id] = b.Hash
 						st.reusable++
 						skippedByHash++
 						return true
@@ -310,10 +307,11 @@ func (s *Server) semanticDelta(cached *vecindex.Index, prints map[string]string)
 				return true
 			}
 			seen[id] = true
-			if b.Hash != "" {
-				observed[id] = b.Hash
-			}
+
 			if old, ok := prints[id]; ok && old == fingerprint(text) && cached != nil && cached.Has(id) {
+				if b.Hash != "" {
+					s.semantic.blobHashes.Store(id, verifiedBlob{b.Hash, old})
+				}
 				st.reusable++
 			} else {
 				st.needsEmbed++
@@ -325,10 +323,6 @@ func (s *Server) semanticDelta(cached *vecindex.Index, prints map[string]string)
 		if !seen[id] {
 			st.removed++
 		}
-	}
-
-	for id, h := range observed {
-		s.semantic.blobHashes.Store(id, h)
 	}
 
 	st.skippedByHash = skippedByHash

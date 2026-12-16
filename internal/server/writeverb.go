@@ -42,7 +42,7 @@ import (
 //     而是靠 git 历史可回溯 + 规范化地址可核对 diff。
 func (s *Server) execWrite(rest string, c Caller, defaultBranch string) (string, error) {
 
-	addr, content, ok := strings.Cut(rest, "--")
+	addr, content, ok := cutPayload(rest)
 	if !ok {
 		return "", fmt.Errorf("usage: write <project>[@<branch>]/<path> -- <content>")
 	}
@@ -105,6 +105,7 @@ func (s *Server) execWrite(rest string, c Caller, defaultBranch string) (string,
 	}
 
 	// 内容原样写：不做 trim，保留下游可能依赖的排版
+	defer s.queueWrite(writeQueueKey{proj, branch, path, ""})()
 	if err := repo.Write(branch, path, []byte(content), gitstore.ModeContent); err != nil {
 		return "", err
 	}

@@ -39,7 +39,7 @@ func checkAuthPosture(listen string, enforceAuth bool, blocks []config.ListenBlo
 			"refusing to start: listening on %q (reachable over the network) while enforce_auth = false.\n"+
 				"  Any process on this host could reach 127.0.0.1 and act as root, and this host is not single-user anymore.\n"+
 				"  Fix: set enforce_auth = true in [server] (and give every local client its own credential).\n"+
-				"  See deploy notes: multi-machine setups must turn this on.",
+				"  See deploy notes: multi-machine setups must turn this on",
 			listen)
 	}
 	for _, b := range blocks {
@@ -52,7 +52,7 @@ func checkAuthPosture(listen string, enforceAuth bool, blocks []config.ListenBlo
 		return fmt.Errorf(
 			"refusing to start: [[listen]] addr = %q (reachable over the network) is not protected.\n"+
 				"  Fix one of: enforce_auth = true in [server], or require = \"bearer\" on this [[listen]] block.\n"+
-				"  Without it, any local process can act as root on this port without a credential.",
+				"  Without it, any local process can act as root on this port without a credential",
 			b.Addr)
 	}
 	return nil

@@ -56,12 +56,32 @@ func (r *Repo) EraseBlob(ref, targetSHA string, replacement []byte) (EraseReport
 		return EraseReport{}, err
 	}
 
+	release, err := r.acquireCommitToken(normRef)
+	if err != nil {
+		return EraseReport{}, err
+	}
+	defer release()
+	leave, err := r.beginWorkLayerRead()
+	if err != nil {
+		return EraseReport{}, err
+	}
+	defer leave()
+	typ, _, err := r.readObject(targetSHA)
+	if err != nil {
+		return EraseReport{}, err
+	}
+	if typ != "blob" {
+		return EraseReport{}, fmt.Errorf("erase target %s is %s", targetSHA, typ)
+	}
 	rep := EraseReport{
 		TargetBlob: targetSHA,
 		Branch:     normRef,
 		At:         time.Now(),
 	}
 
+	if replacement != nil && HashBlob(replacement) == targetSHA {
+		return rep, fmt.Errorf("replacement is identical to target")
+	}
 	var newBlobSHA string
 	if replacement != nil {
 		sha, err := r.writeObject("blob", replacement)
@@ -142,17 +162,78 @@ func (r *Repo) EraseBlob(ref, targetSHA string, replacement []byte) (EraseReport
 	sort.Strings(rep.TouchedPaths)
 
 	// ── 3. 物理销毁松散对象（如果在 pack 里则标记需要 repack 清盘）──
-	loose := r.objectPath(targetSHA)
-	if _, err := r.FS().Stat(loose); err == nil {
-		_ = os.Chmod(loose, 0o644)
-		if rerr := r.FS().Remove(loose); rerr == nil {
-			rep.LooseRemoved = true
+	// 仅清除本分支命中过、且其余引用及工作层都不再需要的对象。
+	if len(touchedSet) > 0 || dirtyCleared > 0 {
+		shared, err := r.blobReferenced(targetSHA)
+		if err != nil {
+			return rep, err
+		}
+		if !shared {
+			loose := r.objectPath(targetSHA)
+			if _, err := r.FS().Stat(loose); err == nil {
+				_ = os.Chmod(loose, 0o644)
+				if err := r.FS().Remove(loose); err != nil && !isNotExist(err) {
+					return rep, err
+				}
+				rep.LooseRemoved = true
+			} else if !isNotExist(err) {
+				return rep, err
+			}
 		}
 	}
-	if r.HasObject(targetSHA) {
-		rep.InPack = true
+	packs, err := r.loadPacks()
+	if err != nil {
+		return rep, err
+	}
+	raw, _ := decodeSHA(targetSHA)
+	for _, pack := range packs {
+		if _, ok := pack.find(raw); ok {
+			rep.InPack = true
+			break
+		}
 	}
 	return rep, nil
+}
+
+func (r *Repo) blobReferenced(target string) (bool, error) {
+	refs, err := r.Refs("refs/")
+	if err != nil {
+		return false, err
+	}
+	seen := map[string]bool{}
+	for _, ref := range refs {
+		sha, err := r.Resolve(ref)
+		if err != nil {
+			return false, err
+		}
+		if sha == "" {
+			continue
+		}
+		if err := r.collectReachable(sha, seen); err != nil {
+			return false, err
+		}
+		if seen[target] {
+			return true, nil
+		}
+	}
+	branches, err := r.workLayerBranches()
+	if err != nil {
+		return false, err
+	}
+	for _, branch := range branches {
+		nodes, err := r.unsealedNodes(branch)
+		if err != nil {
+			return false, err
+		}
+		for _, n := range nodes {
+			for _, entry := range n.set {
+				if entry.SHA == target {
+					return true, nil
+				}
+			}
+		}
+	}
+	return false, nil
 }
 
 // collectCommitChain 从 head 往回遍历所有可达 commit，返回从老到新的顺序。
@@ -228,12 +309,8 @@ func (r *Repo) rewriteTreeBlob(treeSHA, targetSHA, newBlobSHA string) (string, b
 func (r *Repo) rewriteDirtyBlob(ref, targetSHA, newBlobSHA string) (int, error) {
 	normRef := normalizeRef(ref)
 
-	// 走**全部**目录，不是「未折叠」的那些。
-	//
-	// 折叠之后工作层文件仍然在（书签不消费主体），而它们同样指向
-	// 即将被改写的 blob。只处理未折叠的会让残留条目指向一个已被抹除
-	// 的对象——读的时候才炸，而且爆在毫不相关的地方。
-	nodes, derr := r.listDirtyNodes(normRef)
+	// 已折叠的节点不参与读取，保留水位让回收处理；否则会重新激活旧版本。
+	nodes, derr := r.unsealedNodes(normRef)
 	if derr != nil {
 		return 0, derr
 	}
@@ -255,6 +332,9 @@ func (r *Repo) rewriteDirtyBlob(ref, targetSHA, newBlobSHA string) (int, error) 
 		}
 	}
 
+	if len(hits) == 0 {
+		return 0, nil
+	}
 	cleared := 0
 	for _, h := range hits {
 		if newBlobSHA == "" {
@@ -269,13 +349,6 @@ func (r *Repo) rewriteDirtyBlob(ref, targetSHA, newBlobSHA string) (int, error) 
 		cleared++
 	}
 
-	// base 马上要被重写，折叠水位记的是**旧** base 的内容，必须失效：
-	// 否则水位会把「内容已经不在 base 里」的条目误判成已折叠，
-	// 那些条目就再也不会被折进去。删掉水位只会让它们多折一次。
-	if err := r.FS().Remove(r.sealPath(normRef)); err != nil && !isNotExist(err) {
-		return cleared, err
-	}
-	r.dropDirtyCache(normRef)
 	return cleared, nil
 }
 

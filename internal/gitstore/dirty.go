@@ -1,7 +1,6 @@
 package gitstore
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -80,6 +79,7 @@ type dirtyNode struct {
 	disk *dirtySnapshot
 	// diskLines 是磁盘文件当前的行数，用来判断该不该压缩。
 	diskLines int
+	sealed    bool // 已进入历史的快照不再覆盖后续推进的 ref。
 }
 
 // dirtySnapshot 是一份「文件内容等价于什么」的判定依据。
@@ -272,29 +272,27 @@ func encodeEntries(op byte, m map[string]dirtyEntry) []string {
 // 工作层不可读，症状从「少一条记忆」变成「这个仓库打不开」。
 func decodeDirtyNode(data []byte) *dirtyNode {
 	n := newDirtyNode()
-	sc := bufio.NewScanner(strings.NewReader(string(data)))
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	first := true
-	for sc.Scan() {
-		line := strings.TrimRight(sc.Text(), "\r")
-		if first {
-			first = false
-			if strings.TrimSpace(line) == dirtyMagic {
-				continue
-			}
-			// 头都不对：整个文件不可信。当作空覆盖，历史层仍然是事实。
-			return newDirtyNode()
-		}
+	header, data, ok := bytes.Cut(data, []byte{'\n'})
+	if !ok || strings.TrimSpace(string(header)) != dirtyMagic {
+		return n
+	}
+	for len(data) > 0 {
+		raw, rest, complete := bytes.Cut(data, []byte{'\n'})
+		if !complete {
+			break
+		} // 未换行的尾部可能只是名字的前缀。
+		data = rest
+		line := strings.TrimSuffix(string(raw), "\r")
 		if line == "" {
 			continue
 		}
 		fields := strings.Split(line, "\t")
-		if len(fields) < 2 {
+		if len(fields) < 2 || len(fields[0]) != 1 {
 			continue
 		}
 		switch fields[0][0] {
 		case dirtyOpDelete:
-			if len(fields) != 2 || fields[1] == "" {
+			if len(fields) != 2 || !validTreeName(fields[1]) {
 				continue
 			}
 			n.del[fields[1]] = true
@@ -305,7 +303,7 @@ func decodeDirtyNode(data []byte) *dirtyNode {
 				continue
 			}
 			mode, sha, name := Mode(fields[1]), fields[2], fields[3]
-			if name == "" || string(mode) == "" || validSHA(sha) != nil {
+			if !validTreeName(name) || !validTreeMode(string(mode)) || validSHA(sha) != nil || sha == zeroOID || (fields[0][0] == dirtyOpSet && mode != ModeContent && mode != ModeRule) {
 				continue
 			}
 			e := dirtyEntry{Mode: mode, SHA: sha}
@@ -320,18 +318,45 @@ func decodeDirtyNode(data []byte) *dirtyNode {
 	return n
 }
 
-// loadDirtyNode 读一个目录的工作层覆盖。文件不存在返回 nil（不是错误）。
-// loadDirtyNode 读一个目录的工作层覆盖。文件不存在返回 nil（不是错误）。
-//
-// 命中进程内缓存就直接返回同一个指针：工作层的唯一写者是本进程，
-// 而同目录的写入由 lockDirtyFile 串行化，所以拿到指针后改它再 save
-// 是安全的。外部 git 工具不会碰 dirty/ 目录（见包注释）。
+// loadDirtyNode 返回不可变快照，写入前必须 clone。
 func (r *Repo) loadDirtyNode(ref, dir string) (*dirtyNode, error) {
+	n, err := r.loadDirtySnapshot(ref, dir, nil)
+	if n != nil && n.sealed {
+		return nil, nil
+	}
+	return n, err
+}
+
+// readDirtyFileWithRetry 读工作层文件，Windows 上撞到共享冲突时短暂重试。
+//
+// 为什么需要：Commit 拿的是分支提交令牌 + 工作层读闸门，两者都不排斥
+// 单目录写者（写者走 lockDirtyFile 的目录令牌）。Windows 上 os.ReadFile
+// 打开的句柄不允许写者同时 rename/append，撞上就是 ERROR_SHARING_VIOLATION
+// ——读侧立刻失败会把一次正常提交变成丢掉整条写者队列。冲突是微秒级的，
+// 重试几次就过去了。
+func (r *Repo) readDirtyFileWithRetry(path string) ([]byte, error) {
+	var lastErr error
+	for i := 0; i < 8; i++ {
+		data, err := r.FS().ReadFile(path)
+		if err == nil {
+			return data, nil
+		}
+		if !isTransientReadErr(err) {
+			return nil, err
+		}
+		lastErr = err
+		time.Sleep(time.Duration(i+1) * time.Millisecond)
+	}
+	return nil, lastErr
+}
+
+// 目录扫描共享一份水位，避免反复解析整张表。
+func (r *Repo) loadDirtySnapshot(ref, dir string, seal *sealRecord) (*dirtyNode, error) {
 	key := normalizeRef(ref) + "\x00" + dir
 	if v, ok := r.dirtyCache.Load(key); ok {
 		return v.(*dirtyNode), nil
 	}
-	data, err := r.FS().ReadFile(r.dirtyFilePath(ref, dir))
+	data, err := r.readDirtyFileWithRetry(r.dirtyFilePath(ref, dir))
 	if err != nil {
 		if isNotExist(err) {
 			return nil, nil
@@ -339,13 +364,18 @@ func (r *Repo) loadDirtyNode(ref, dir string) (*dirtyNode, error) {
 		return nil, err
 	}
 	n := decodeDirtyNode(data)
-	// 刚读回来的内容就是磁盘状态：标记之后后续写入可以只追加差量。
-	// 行数按换行统计（末尾没有换行时也算一行，宁可高估触发一次压缩）。
-	lines := bytes.Count(data, []byte{'\n'})
-	if lines == 0 && len(data) > 0 {
-		lines = 1
+	if seal == nil {
+		rec, _ := r.readSeal(ref)
+		seal = &rec
 	}
-	n.markPersisted(lines)
+	if want := seal.Files[r.sealKey(ref, dir)]; want != "" {
+		n.sealed = hashBytes(data) == want
+	}
+	// 坏头或截断尾行不能追加，否则下一条操作也无法回放。
+	header, _, ok := bytes.Cut(data, []byte{'\n'})
+	if ok && strings.TrimSpace(string(header)) == dirtyMagic && data[len(data)-1] == '\n' {
+		n.markPersisted(bytes.Count(data, []byte{'\n'}))
+	}
 	// LoadOrStore 而不是 Store：并发下可能有人已经发布了更新的版本
 	// （写者复制-改-发布的窗口里）。用旧值盖上去等于把刚写的改动丢掉，
 	// 而磁盘上已经有了——内存与磁盘从此不一致，直到重启。
@@ -376,6 +406,9 @@ func (r *Repo) saveDirtyNode(ref, dir string, n *dirtyNode) error {
 	// 无论写盘成功与否都要发布——在内存里，这条改动**已经发生**了
 	// （blob 已写、调用方会看到它）。写盘失败由调用方重试，
 	// 而不是让缓存倒退回去，那会让「刚写完就能读到」变成时有时无。
+	if err != nil {
+		n.disk = nil
+	} // append 可能只写了半行，重试须整体重写。
 	if n.count() > 0 {
 		r.putDirtyNode(ref, dir, n)
 	}
@@ -467,6 +500,7 @@ func (r *Repo) deleteDirtyNode(ref, dir string) error {
 func (r *Repo) listDirtyNodes(ref string) (map[string]*dirtyNode, error) {
 	root := r.dirtyDirPath(ref)
 	out := map[string]*dirtyNode{}
+	seal, _ := r.readSeal(ref)
 	err := r.FS().WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			if isNotExist(err) {
@@ -485,8 +519,11 @@ func (r *Repo) listDirtyNodes(ref string) (map[string]*dirtyNode, error) {
 		if !ok {
 			return nil
 		}
-		n, lerr := r.loadDirtyNode(ref, dir)
-		if lerr != nil || n == nil || n.count() == 0 {
+		n, lerr := r.loadDirtySnapshot(ref, dir, &seal)
+		if lerr != nil {
+			return lerr
+		}
+		if n == nil || n.count() == 0 {
 			return nil
 		}
 		out[dir] = n
@@ -524,12 +561,8 @@ func (r *Repo) unsealedNodes(ref string) (map[string]*dirtyNode, error) {
 	if err != nil || len(nodes) == 0 {
 		return nil, err
 	}
-	// 水位坏了或不存在都只会让回收不发生，读侧照旧 —— 全部算未折叠。
-	rec, _ := r.readSeal(ref)
-	root := r.dirtyDirPath(ref)
 	for dir := range nodes {
-		key := r.sealKey(ref, dir)
-		if _, sealed := r.workLayerFile(root, key, rec.Files[key]); sealed {
+		if r.isSealedOnDisk(ref, dir) {
 			delete(nodes, dir)
 		}
 	}
@@ -537,6 +570,27 @@ func (r *Repo) unsealedNodes(ref string) (map[string]*dirtyNode, error) {
 		return nil, nil
 	}
 	return nodes, nil
+}
+
+// isSealedOnDisk 按当前水位与盘上工作层文件判断该目录是否已折叠。
+//
+// 不能只看缓存节点上的 sealed 标记：同一数据目录可能被另一个 Repo
+// 实例提交并写水位（服务端自己持有一个、调用方又 Open 了一个），
+// 缓存里的 bool 看不见那次变化，Pending() 会永远报 1。
+func (r *Repo) isSealedOnDisk(ref, dir string) bool {
+	rec, err := r.readSeal(ref)
+	if err != nil {
+		return false
+	}
+	want := rec.Files[r.sealKey(ref, dir)]
+	if want == "" {
+		return false
+	}
+	raw, err := r.readDirtyFileWithRetry(r.dirtyFilePath(ref, dir))
+	if err != nil {
+		return false
+	}
+	return hashBytes(raw) == want
 }
 
 // unsealedDirs 是 unsealedNodes 的目录名视图（按深度升序）。
@@ -573,18 +627,36 @@ func (r *Repo) clearDirtyRef(ref string) error {
 // 分支的**存在**与「有没有待提交改动」是两件事：commit 之后工作层文件
 // 仍然在，所以任何以「目录存在」为判据的地方都必须再问一次水位。
 func (r *Repo) workLayerBranches() ([]string, error) {
-	entries, err := r.FS().ReadDir(filepath.Join(r.Path, dirtyDirName))
-	if err != nil {
-		if isNotExist(err) {
-			return nil, nil
+	root := filepath.Join(r.Path, dirtyDirName)
+	seen := map[string]bool{}
+	err := r.FS().WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			if isNotExist(err) {
+				return nil
+			}
+			return err
 		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if branch, ok := strings.CutSuffix(rel, "/"+sealFileName); ok {
+			seen[branch] = true
+		} else if branch, _, ok := strings.Cut(rel, "/"+dirtyPrefix); ok && strings.HasSuffix(rel, dirtySuffix) {
+			seen[branch] = true
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	out := make([]string, 0, len(entries))
-	for _, e := range entries {
-		if e.IsDir() {
-			out = append(out, e.Name())
-		}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
 	}
 	sort.Strings(out)
 	return out, nil
@@ -613,7 +685,16 @@ func (r *Repo) unsealedRefs() ([]string, error) {
 
 // lockDirtyFile 取得某个工作层目录的文件级令牌。
 func (r *Repo) lockDirtyFile(ref, dir string) (func(), error) {
-	return r.Locker().LockNode(ref, dir)
+	leave, err := r.reap.enter()
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := r.Locker().LockNode(ref, dir)
+	if err != nil {
+		leave()
+		return nil, err
+	}
+	return func() { unlock(); leave() }, nil
 }
 
 // startDirtyNode 新建一个目录的覆盖，并把历史层的原值记成基线。
@@ -686,16 +767,21 @@ func (r *Repo) DirtyChanges(ref string) ([]DirtyChange, error) {
 		return nil, err
 	}
 
-	dirs, err := r.unsealedDirs(normRef)
+	leave, err := r.beginWorkLayerRead()
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
+	return r.dirtyChanges(normRef)
+}
+
+func (r *Repo) dirtyChanges(normRef string) ([]DirtyChange, error) {
+	nodes, err := r.unsealedNodes(normRef)
 	if err != nil {
 		return nil, err
 	}
 	var out []DirtyChange
-	for _, dir := range dirs {
-		n, lerr := r.loadDirtyNode(normRef, dir)
-		if lerr != nil || n == nil {
-			continue
-		}
+	for dir, n := range nodes {
 		prefix := ""
 		if dir != "" {
 			prefix = dir + "/"
@@ -882,7 +968,18 @@ func (r *Repo) sealFolded(ref, baseCommit string, folded map[string]*dirtyNode) 
 		}
 		return nil
 	}
-	return r.writeSeal(ref, sealRecord{Base: baseCommit, Files: files})
+	if err := r.writeSeal(ref, sealRecord{Base: baseCommit, Files: files}); err != nil {
+		return err
+	}
+	// 只替换本次折叠实际用过的版本，不覆盖并发发布的新节点。
+	for dir, n := range folded {
+		if files[r.sealKey(ref, dir)] != "" {
+			sealed := *n
+			sealed.sealed = true
+			r.dirtyCache.CompareAndSwap(normalizeRef(ref)+"\x00"+dir, n, &sealed)
+		}
+	}
+	return nil
 }
 
 // ReapSealedWorkLayer 回收已折叠的工作层文件。
@@ -913,14 +1010,13 @@ func (r *Repo) ReapSealedWorkLayer() (int, error) {
 			continue
 		}
 		n, rerr := r.reapBranch(ref, rec)
+		removed += n
+		if n > 0 {
+			r.dropDirtyCache(ref)
+		}
 		if rerr != nil {
 			return removed, rerr
 		}
-		removed += n
-	}
-	if removed > 0 {
-		// 缓存里有已经被删掉的节点的引用：丢掉，下一次从盘上重读。
-		r.dropAllDirtyCache()
 	}
 	return removed, nil
 }
@@ -981,18 +1077,6 @@ func (r *Repo) pruneEmptyDirs(ref, dir string) error {
 	}
 }
 
-// dropAllDirtyCache 清掉全部缓存节点（回收之后用）。
-func (r *Repo) dropAllDirtyCache() {
-	var keys []any
-	r.dirtyCache.Range(func(k, _ any) bool {
-		keys = append(keys, k)
-		return true
-	})
-	for _, k := range keys {
-		r.dirtyCache.Delete(k)
-	}
-}
-
 // WorkLayerSealed 报告某分支的水位（供 status 与测试查看）。
 func (r *Repo) WorkLayerSealed(ref string) (base string, files int) {
 	rec, err := r.readSeal(normalizeRef(ref))
@@ -1021,7 +1105,7 @@ type reapGate struct {
 	reaping  atomic.Bool
 }
 
-// reapGateTimeout 是读者撞上回收时的等待上界，也是回收等安静窗口的上界。
+// reapGateTimeout 是读写者撞上回收时的等待上界。
 const reapGateTimeout = 2 * time.Second
 
 // enter 登记一次工作层读取。返回的 release 必须调用。
@@ -1050,13 +1134,10 @@ func (g *reapGate) beginReap() (func(), bool) {
 	if !g.reaping.CompareAndSwap(false, true) {
 		return nil, false
 	}
-	deadline := time.Now().Add(reapGateTimeout)
-	for g.inflight.Load() > 0 {
-		if time.Now().After(deadline) {
-			g.reaping.Store(false)
-			return nil, false
-		}
-		time.Sleep(time.Millisecond)
+	// 回收是可选操作，已有读写者时让路，避免嵌套读和写队列互等。
+	if g.inflight.Load() != 0 {
+		g.reaping.Store(false)
+		return nil, false
 	}
 	return func() { g.reaping.Store(false) }, true
 }

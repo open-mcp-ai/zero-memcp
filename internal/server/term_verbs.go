@@ -508,7 +508,14 @@ func (h *termHandler) Handle(ctx context.Context, st directive.Statement) []enve
 	// 这里正文用 base64 原子传递，保持内部安全。
 	cmdLine := reconstructCmd(st)
 
-	res, err := h.server.execStatement(cmdLine, h.viewer, h.caller)
+	var res TermResult
+	var err error
+	// 空值在拍平后会吞掉后一个参数，空 scope 甚至会变成全库查询。
+	if v, ok := st.Flags["scope"]; ok && (v == nil || strings.Trim(*v, " /,|\t\r\n") == "") {
+		err = invalidf(nil, "--scope needs a non-empty tree")
+	} else {
+		res, err = h.server.execStatement(cmdLine, h.viewer, h.caller)
+	}
 	h.lastStructured = res.Structured
 	h.lastEmptyReason = res.EmptyReason
 	h.lastRefusal = asRefusal(err)

@@ -62,6 +62,12 @@ func (r *Repo) Repack() (RepackResult, error) {
 		if total > maxRepackBytes {
 			return RepackResult{}, fmt.Errorf("total object size exceeds the %d byte limit", maxRepackBytes)
 		}
+		h := sha1.New()
+		fmt.Fprintf(h, "%s %d\x00", typ, len(body))
+		h.Write(body)
+		if hex.EncodeToString(h.Sum(nil)) != sha {
+			return RepackResult{}, fmt.Errorf("object %s checksum mismatch", sha)
+		}
 		start := pack.Len()
 		if err := writePackObject(&pack, typ, body); err != nil {
 			return RepackResult{}, err
@@ -91,11 +97,11 @@ func (r *Repo) Repack() (RepackResult, error) {
 
 	idx, err := buildIdxV2(entries, packSum)
 	if err != nil {
-		_ = r.FS().Remove(packPath)
+		// 同名 pack 可能已被旧索引使用，失败时保留。
 		return RepackResult{}, err
 	}
 	if err := r.FS().WriteDurable(filepath.Join(packDir, packName+".idx"), idx, 0o444); err != nil {
-		_ = r.FS().Remove(packPath)
+		// 同名 pack 可能已被旧索引使用，失败时保留。
 		return RepackResult{}, err
 	}
 	r.InvalidatePackCache()
@@ -145,13 +151,15 @@ func (r *Repo) allObjectSHAs() ([]string, error) {
 		}
 		files, err := r.FS().ReadDir(filepath.Join(objDir, fan.Name()))
 		if err != nil {
-			continue
+			return nil, err
 		}
 		for _, f := range files {
 			if f.IsDir() || len(f.Name()) != 38 {
 				continue
 			}
-			seen[fan.Name()+f.Name()] = true
+			if sha := fan.Name() + f.Name(); validSHA(sha) == nil {
+				seen[sha] = true
+			}
 		}
 	}
 

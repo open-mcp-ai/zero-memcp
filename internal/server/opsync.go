@@ -231,6 +231,18 @@ func (s *Server) exportOpsFromPeer(project, branch string, after int64, baseTree
 		batch.Rebase = true
 		batch.Ops = s.explicitDeletesFrom(l, project, branch)
 		batch.To = l.Last()
+		// ContentTree 必须清空：这批命令**不可能**让接收端变成空树。
+		//
+		// 它只带显式删除，对端独有的内容按「拉取不推断删除」原样保留
+		// （snapshot_converge_test.go 的安全阀语义）。若仍声明
+		// EmptyTreeSHA，接收端 verifyBatchContent 拿「基准树 + 这批命令」
+		// 自算的期望树与空树比对——只要对端还有任何一条不在删除清单里的
+		// 路径，就永远对不上：ingestOps 每轮 500，推送永久卡死。
+		//
+		// 清空之后接收端 want="" → rebaseLocalToContent 回落到「用接收端
+		// 自己的内容树」重设命令流原点，verifyBatchContent 因
+		// ContentTree=="" 跳过——两边都拿到诚实的答案。
+		batch.ContentTree = ""
 		s.logf("op-sync: export %s@%s: local content tree is empty while peer has %s; "+
 			"sending %d explicit delete(s) as a rebase batch, not a snapshot",
 			project, branch, shortSHA(from), len(batch.Ops))
@@ -368,8 +380,21 @@ func (s *Server) exportOpsTail(batch opBatch, l *opLog, after int64, cur string)
 	if after > l.Last() {
 		after = 0
 	}
-	batch.Ops = l.Since(after)
-	batch.To = l.Last()
+	// Ops 与 To 必须来自**同一份快照**。
+	//
+	// l.Since(after) 与 l.Last() 是两次独立读：两者之间本端再写一笔时，
+	// 那一笔进了 To 却不在 Ops 里——接收端记下「对端已到 To」，下一轮
+	// Since(after=To) 把它永久跳过，命令流上留下一个谁也补不上的洞。
+	// 位点增量路径没有树差分兜底（基准相同就只走位点），洞就是静默丢内容。
+	st := l.snapshot()
+	ops := make([]treeOp, 0, len(st.ops))
+	for i := range st.ops {
+		if st.ops[i].Seq > after {
+			ops = append(ops, st.ops[i])
+		}
+	}
+	batch.Ops = ops
+	batch.To = st.last
 	return batch, nil
 }
 
@@ -1395,11 +1420,10 @@ func (s *Server) pushOpsToPeer(client *http.Client, baseURL, token, peerName, pr
 			// 键必须是属主名（peerKey）而不是配置别名：见 resolvePeer 的说明，
 			// 同一台机器换别名之后别名键就废了，水位会从头重来。
 			s.workSync.noteOutOps(project, branch, peerKey, 0)
-			if s.opLogs != nil {
-				if l, lerr := s.opLogs.For(project, branch); lerr == nil {
-					s.workSync.noteOut(project, branch, peerKey, l.Last())
-				}
-			}
+			// 水位记 batch.To（导出时刻的位点），不是此刻的 l.Last()：
+			// 导出与这里之间本端可能又写了一笔，那笔命令不在这批里，
+			// 记它等于谎报「对端已确认」——下一轮 Since(after) 会把它跳过。
+			s.workSync.noteOut(project, branch, peerKey, batch.To)
 		}
 		return zero, nil
 	}
@@ -1483,7 +1507,15 @@ func (s *Server) pushOpsToPeer(client *http.Client, baseURL, token, peerName, pr
 	}
 	// 只有对端确认之后才推进本地水位，并记下这个水位属于哪段流。
 	sentOK = true
-	s.workSync.noteOut(project, branch, peerKey, l.Last())
+	// 水位记 batch.To（这批命令覆盖到的位点），不是此刻的 l.Last()。
+	//
+	// l.Last() 是一次**新的**快照读：推送在途期间本端又写的命令不在
+	// 这批里，却会被 l.Last() 一起算进「对端已确认」。下一轮
+	// exportOpsFromPeer 按 after=peerOutSeq 过滤 l.Since(after)，
+	// 那几笔 seq ≤ Last 的命令被永久跳过——而且因为基准对得上、
+	// 树差分也不再介入，静默丢内容（实测：推送途中落地的一笔
+	// mid-flight.md 对端永远收不到）。
+	s.workSync.noteOut(project, branch, peerKey, batch.To)
 	// 两者只在一直有东西传时才一起前进；内容一致时传 0 条，status
 	// 只看水位就会把「一致」和「刚推过」混起来。
 	s.workSync.noteOutOps(project, branch, peerKey, len(batch.Ops))
@@ -1590,19 +1622,36 @@ func firstRejectedSeq(res opApplyResult) int64 {
 // firstBlockedSeq 返回「缺正文的命令」里最小的那个 seq。
 //
 // 水位要钉在它之前：水位是「到这儿为止都落地了」的声明，而这条没落地。
+//
+// opTree 的正文藏在 Batch 条目里（op.SHA 为空），只看 op.SHA 会把
+// 整树快照/差分里缺正文的命令全部漏掉——pin=0 表示「不钉」，水位就
+// 停在 ingestOps 已经推进过的 batch.To 上，下一轮 Since(after) 把
+// 整批跳过：缺的那几条正文永远补不回来。
 func firstBlockedSeq(ops []treeOp, missing []string) int64 {
 	want := make(map[string]bool, len(missing))
 	for _, sha := range missing {
 		want[sha] = true
 	}
 	var first int64
+	blocked := func(seq int64) {
+		if first == 0 || seq < first {
+			first = seq
+		}
+	}
 	for _, op := range ops {
+		if op.Kind == opTree {
+			for _, e := range op.Batch {
+				if want[e.SHA] {
+					blocked(op.Seq)
+					break
+				}
+			}
+			continue
+		}
 		if op.SHA == "" || !want[op.SHA] {
 			continue
 		}
-		if first == 0 || op.Seq < first {
-			first = op.Seq
-		}
+		blocked(op.Seq)
 	}
 	return first
 }
@@ -1610,6 +1659,14 @@ func firstBlockedSeq(ops []treeOp, missing []string) int64 {
 // seqOfSHA 找出某份正文对应的命令位点（留证要能点名「卡在哪一条」）。
 func seqOfSHA(ops []treeOp, sha string) int64 {
 	for _, op := range ops {
+		if op.Kind == opTree {
+			for _, e := range op.Batch {
+				if e.SHA == sha && op.Seq != 0 {
+					return op.Seq
+				}
+			}
+			continue
+		}
 		if op.SHA == sha && op.Seq != 0 {
 			return op.Seq
 		}
@@ -1620,6 +1677,14 @@ func seqOfSHA(ops []treeOp, sha string) int64 {
 // pathOfSHA 找出某份正文对应的路径（留证要能点名「哪个文件没取回来」）。
 func pathOfSHA(ops []treeOp, sha string) string {
 	for _, op := range ops {
+		if op.Kind == opTree {
+			for _, e := range op.Batch {
+				if e.SHA == sha && e.Path != "" {
+					return e.Path
+				}
+			}
+			continue
+		}
 		if op.SHA == sha && op.Path != "" {
 			return op.Path
 		}

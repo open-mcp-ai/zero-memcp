@@ -195,40 +195,54 @@ func (s *Server) writeNoteGitAt(kind, text, source string, c Caller, explicit, t
 		}
 		path = treePrefix + "/" + path
 	}
-	// 进程内判重：同一段正文刚刚已经写过，就别再写第二个路径了。
-	//
-	// 这不是为了省存储——正文重复存不了，git 自己会认（见上面裸正文的注释）。
-	// 是为了不让同一段思考在 ls 里长出十几个同内容不同名条目。
-	//
-	// 表里的路径可能已经不存在了（刚被 delete 掉），此时穿透去真写。
-	// 没这一步的话，删除后重写会返回一个不存在的地址，紧接着的回读校验
-	// 报 "write reported success but … cannot be read back"。
-	//
-	// 锚定写入（--at/--as）的指纹里必须带上 path。
-	//
-	// 只拿正文当指纹会把**不同的片**判成同一片：实测 round 写
-	// {"q":"同一段文字","a":"同一段文字","t":["同一段文字"]}，
-	// 回复说 3 片都写了，read 回来只剩问那一片——因为 a.md 与 t/001.md
-	// 命中 q.md 的指纹，两次写入被当作重复跳过了。中间没有任何一句报错。
-	//
-	// 带 path 之后三种情形都对：同一路径同一正文（重试）= 幂等跳过；
-	// 同一路径不同正文（改稿）= 真写；不同路径同一正文（片名不同）
-	// = 真写。第三条正是上面的 bug。
-	dkText := body
-	if anchor != nil {
-		dkText = path + "\x00" + body
+	if c.Mount.Visible(targetProject, writeBranch) && !c.Mount.PathVisible(targetProject, writeBranch, path) {
+		return "", "", "", false, forbiddenf(nil, "path %q is outside this mount's subtree", path)
 	}
-	dk := s.dedupKey(targetProject, writeBranch, treePrefix, dkText)
-	if prev, ok := s.dedup.Load(dk); ok {
-		if p, _ := prev.(string); p != "" {
-			switch _, rerr := repo.Read(writeBranch, strings.TrimPrefix(p, targetProject+"/")); rerr {
-			case nil:
-				// 同一份正文再写一次：正文不重复写。出处那边也不重复写
-				// （轮次目录有 src.md、随笔有同名 .meta，都是「已存在就不动」）。
-				return targetProject + "/" + p, targetProject, writeBranch, false, nil
-			default:
-				s.dedup.Delete(dk)
+	if !s.roleAllowsPath(c, targetProject, writeBranch, path, configBitExecute) {
+		return "", "", "", false, s.roleDenyError(c, targetProject, writeBranch, path)
+	}
+
+	// 固定路径直接核对当前正文，避免 A → B → A 命中过期指纹。
+	// 自动命名先按指纹排队，再与 write/apply 按实际路径串行到索引更新结束。
+	var dk string
+	if anchor == nil {
+		dk = s.dedupKey(targetProject, writeBranch, treePrefix, body)
+		defer s.queueWrite(writeQueueKey{fingerprint: dk})()
+		if prev, ok := s.dedup.Load(dk); ok {
+			p := prev.(string)
+			if s.roleAllowsPath(c, targetProject, writeBranch, p, configBitExecute) {
+				release := s.queueWrite(writeQueueKey{targetProject, writeBranch, p, ""})
+				current, rerr := repo.Read(writeBranch, p)
+				release()
+				if rerr == nil && dedupText(string(current)) == dedupText(body) {
+					return targetProject + "/" + p, targetProject, writeBranch, false, nil
+				}
 			}
+			s.dedup.Delete(dk)
+		}
+	}
+	// 同一轮的不同部件共享 src.md，和批量写一样按路径排序排队。
+	paths := []string{path}
+	var srcPath string
+	if anchor != nil && anchor.Name != "" && source != "" {
+		roundDir := roundDirOf(path)
+		if roundDir == "" {
+			roundDir = path
+			if i := strings.LastIndex(path, "/"); i > 0 {
+				roundDir = path[:i]
+			}
+		}
+
+		p := roundDir + "/src.md"
+		if p != path && (!c.Mount.Visible(targetProject, writeBranch) || c.Mount.PathVisible(targetProject, writeBranch, p)) && s.roleAllowsPath(c, targetProject, writeBranch, p, configBitExecute) {
+			srcPath = p
+			paths = append(paths, p)
+		}
+	}
+	defer s.queuePaths(targetProject, writeBranch, paths)()
+	if anchor != nil {
+		if current, rerr := repo.Read(writeBranch, path); rerr == nil && string(current) == body {
+			return targetProject + "/" + path, targetProject, writeBranch, false, nil
 		}
 	}
 
@@ -241,17 +255,7 @@ func (s *Server) writeNoteGitAt(kind, text, source string, c Caller, explicit, t
 	// 时刻、端点，唯一多出来的「谁写的」不值得为它多一个文件——那正是
 	// .meta 的形状（一篇一份、字段大半为空、时间与路径完全重复），
 	// 存量里 41,004 个 .meta 就是这笔账。
-	if anchor != nil && anchor.Name != "" {
-		// 轮次目录可能是父目录，也可能是祖父——`t/001.md` 的父目录是 `t/`。
-		// 早先用 LastIndex 取父目录，于是思维链片的出处写进了轮次目录下面的
-		// `t/`，一轮因此有两个 src.md，而读取时只会命中一个。
-		roundDir := roundDirOf(path)
-		if roundDir == "" {
-			roundDir = path
-			if i := strings.LastIndex(path, "/"); i > 0 {
-				roundDir = path[:i]
-			}
-		}
+	if srcPath != "" {
 		// 「已存在就不动」不是省事，是必须：同一轮的每个部件都会进来一次，
 		// 无条件覆盖就是把同一份内容按新的 tree 条目重写 N 遍。更要紧的是
 		// 重放：断网后重放用的是历史时间，覆盖会让一次重放改写这一轮的出处，
@@ -266,9 +270,7 @@ func (s *Server) writeNoteGitAt(kind, text, source string, c Caller, explicit, t
 				s.logf("write provenance for %s@%s:%s: %v", targetProject, writeBranch, p, err)
 			}
 		}
-		if source != "" {
-			writeIfAbsent(roundDir+"/src.md", source+"\n")
-		}
+		writeIfAbsent(srcPath, source+"\n")
 	}
 
 	// 写入即通知 + 登记命令流：两件事必须在同一个地方做完。
@@ -292,7 +294,9 @@ func (s *Server) writeNoteGitAt(kind, text, source string, c Caller, explicit, t
 	}
 
 	addr = targetProject + "/" + path
-	s.dedup.Store(dk, path)
+	if dk != "" {
+		s.dedup.Store(dk, path)
+	}
 
 	// 内存索引立刻更新：毫秒级可搜，不必等后台批提交。
 	//
@@ -305,14 +309,6 @@ func (s *Server) writeNoteGitAt(kind, text, source string, c Caller, explicit, t
 	// frontmatter），这里早先只索引 text，于是 source/endpoint/session
 	// 这些词在重启前搜不到、重启后才出现——同一份记忆的可检索性
 	// 随进程生命周期变化，docLen 也跟着变，BM25 分数跟着漂。
-	// 写路径的 role 收窄：put / ref / write 全都经过这里。
-	//
-	// put 不经过 resolveAddr（它自己算落点名），所以只在地址解析处拦
-	// 就等于「读被拦住、写没拦住」——收窄最不能留的就是写口子。
-	if !s.roleAllowsPath(c, targetProject, writeBranch, path, configBitExecute) {
-		return "", "", "", false, s.roleDenyError(c, targetProject, writeBranch, path)
-	}
-
 	blockID := memory.MakeID(targetProject, writeBranch, path)
 	indexed := s.branchIndexed(targetProject, writeBranch)
 	if indexed {
@@ -459,23 +455,19 @@ func (s *Server) planWrite(c Caller, explicit, treePrefix string) (writePlan, er
 	// 解析时会把「写到哪条分支」这个明确意图覆盖掉（实测：
 	// put proj@chat 写进了挂载表的分支，chat 根本没建）。
 	explicitBranch := ""
-	if explicit != "" {
-		if at := strings.Index(explicit, "@"); at >= 0 {
-			proj := explicit[:at]
-			rest := explicit[at+1:]
-			br, _, _ := strings.Cut(rest, "/")
-			if br != "" {
-				explicitBranch = br
-				if !s.branchVisible(c, proj, br) {
-					return writePlan{}, fmt.Errorf("project %s@%s is outside this credential's visible scope", proj, br)
-				}
-				if !s.allowed(c, proj, br, configBitExecute) {
-					return writePlan{}, errors.New(s.denyReason(c, proj, br, configBitExecute))
-				}
-				writeBranch = br
-				explicit = proj
-			}
+	if proj, br, ok := strings.Cut(explicit, "@"); ok {
+		if proj == "" || br == "" {
+			return writePlan{}, errors.New("expected project@branch")
 		}
+		if !s.branchVisible(c, proj, br) {
+			return writePlan{}, fmt.Errorf("project %s@%s is outside this credential's visible scope", proj, br)
+		}
+		if !s.allowed(c, proj, br, configBitExecute) {
+			return writePlan{}, errors.New(s.denyReason(c, proj, br, configBitExecute))
+		}
+		explicitBranch = br
+		writeBranch = br
+		explicit = proj
 	}
 
 	// 隐式落点的分支取**目标项目自己的 HEAD**，不是服务端全局默认值。
@@ -869,4 +861,32 @@ func dedupText(text string) string {
 	}
 	// 用 \x00 分隔，避免 layer="a"+part="b" 与 layer="ab"+part="" 撞车。
 	return fm.Layer + "\x00" + fm.Part + "\x00" + strings.TrimSpace(body)
+}
+
+// 用独立键类型区分短期写队列和长期指纹。每个写者只等待自己的前驱。
+type writeQueueKey struct{ project, branch, path, fingerprint string }
+
+func (s *Server) queueWrite(key writeQueueKey) func() {
+	done := make(chan struct{})
+	if prev, loaded := s.dedup.Swap(key, done); loaded {
+		<-prev.(chan struct{})
+	}
+	return func() {
+		close(done)
+		s.dedup.CompareAndDelete(key, done)
+	}
+}
+
+// paths 由调用者去重，所有多路径操作使用同一顺序。
+func (s *Server) queuePaths(project, branch string, paths []string) func() {
+	sort.Strings(paths)
+	releases := make([]func(), 0, len(paths))
+	for _, p := range paths {
+		releases = append(releases, s.queueWrite(writeQueueKey{project, branch, p, ""}))
+	}
+	return func() {
+		for _, release := range releases {
+			release()
+		}
+	}
 }

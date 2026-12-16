@@ -7,7 +7,7 @@ import "os"
 // syncDir 让目录项落盘（保证刚 rename 进来的文件名断电后还在）。
 //
 // 只有 Unix 需要也支持这一步：目录本身是一个 fd，fsync 它会同步目录内容。
-// Windows 走 syncDirWindows（见 syncdir_windows.go）。
+// Windows 走独立实现（见 syncdir_windows.go）。
 func syncDir(dir string) error {
 	f, err := os.Open(dir)
 	if err != nil {

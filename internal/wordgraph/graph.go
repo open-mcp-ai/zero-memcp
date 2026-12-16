@@ -488,10 +488,7 @@ func eligibleWord(tok Token) bool {
 			break
 		}
 	}
-	if allDigit {
-		return false
-	}
-	return true
+	return !allDigit
 }
 
 // semanticEligible 判断一个词能否参与语义连边。

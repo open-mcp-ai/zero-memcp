@@ -265,24 +265,39 @@ func TestSubscriptionPrefixMatch(t *testing.T) {
 	}
 }
 
-// TestInitializeDeclaresModernProtocol 锁定版本与能力声明不再是假的。
 func TestInitializeDeclaresModernProtocol(t *testing.T) {
-	srv, _, _ := startListenServer(t)
-	res, err := srv.dispatchMCP(t.Context(), "initialize", json.RawMessage(`{}`), srv.rootCaller())
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := res.(map[string]any)
-	if m["protocolVersion"] != "2026-07-28" {
-		t.Fatalf("协议版本应为 2026-07-28（subscriptions/listen 所在修订版），实际 %v", m["protocolVersion"])
-	}
-	caps, _ := m["capabilities"].(map[string]any)
-	if _, ok := caps["resources"]; !ok {
-		t.Fatal("必须声明 resources 能力")
-	}
-	info, _ := m["serverInfo"].(map[string]any)
-	if _, bad := info["transport"]; bad {
-		t.Fatal("serverInfo.transport 不该再出现（早先它谎称 streamable-http）")
+	srv := &Server{}
+	for _, tc := range []struct{ name, params, want string }{
+		{"latest", `{"protocolVersion":"2025-11-25"}`, "2025-11-25"},
+		{"june", `{"protocolVersion":"2025-06-18"}`, "2025-06-18"},
+		{"march", `{"protocolVersion":"2025-03-26"}`, "2025-03-26"},
+		{"november", `{"protocolVersion":"2024-11-05"}`, "2024-11-05"},
+		{"october", `{"protocolVersion":"2024-10-07"}`, "2024-10-07"},
+		{"unsupported", `{"protocolVersion":"2026-07-28"}`, "2025-11-25"},
+		{"empty version", `{"protocolVersion":""}`, "2025-11-25"},
+		{"wrong type", `{"protocolVersion":1}`, "2025-11-25"},
+		{"empty object", `{}`, "2025-11-25"},
+		{"null", `null`, "2025-11-25"},
+		{"omitted", "", "2025-11-25"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := srv.dispatchMCP(t.Context(), "initialize", json.RawMessage(tc.params), srv.rootCaller())
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := res.(map[string]any)
+			if got := m["protocolVersion"]; got != tc.want {
+				t.Fatalf("protocolVersion = %v, want %s", got, tc.want)
+			}
+			caps := m["capabilities"].(map[string]any)
+			if _, ok := caps["resources"]; !ok {
+				t.Fatal("必须声明 resources 能力")
+			}
+			info := m["serverInfo"].(map[string]any)
+			if _, bad := info["transport"]; bad {
+				t.Fatal("serverInfo.transport 不该再出现")
+			}
+		})
 	}
 }
 

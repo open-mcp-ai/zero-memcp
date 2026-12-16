@@ -19,7 +19,7 @@ import "syscall"
 func syncDir(dir string) error {
 	p, err := syscall.UTF16PtrFromString(dir)
 	if err != nil {
-		return nil
+		return err
 	}
 	h, err := syscall.CreateFile(
 		p,
@@ -31,13 +31,18 @@ func syncDir(dir string) error {
 		0,
 	)
 	if err != nil {
-		// 目录不存在、或该文件系统不提供可写目录句柄：都不是刷盘失败。
-		return nil
+		if err == syscall.ERROR_FILE_NOT_FOUND || err == syscall.ERROR_PATH_NOT_FOUND || err == syscall.ERROR_ACCESS_DENIED {
+			return nil
+		}
+		return err
 	}
 	defer syscall.CloseHandle(h)
-
-	// 某些文件系统对目录句柄的 FlushFileBuffers 返回
-	// ERROR_INVALID_FUNCTION / ERROR_ACCESS_DENIED。原因见上面的 NTFS 说明。
-	_ = syscall.FlushFileBuffers(h)
-	return nil
+	err = syscall.FlushFileBuffers(h)
+	// 不支持目录刷盘的文件系统，保留尽力而为的语义。
+	const invalidFunction syscall.Errno = 1
+	const notSupported syscall.Errno = 50
+	if err == invalidFunction || err == notSupported || err == syscall.ERROR_ACCESS_DENIED {
+		return nil
+	}
+	return err
 }

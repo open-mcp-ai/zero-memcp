@@ -169,12 +169,13 @@ func parsePack(data []byte) ([]*packObj, error) {
 		return nil, errors.New("pack checksum mismatch (truncated or corrupted in transit)")
 	}
 	count := int(be32(data[8:12]))
-	if count < 0 || count > maxIngestBytes/16 {
+	if count < 0 || count > maxIngestBytes/16 || count > (len(body)-12)/9 {
 		return nil, fmt.Errorf("implausible pack object count: %d", count)
 	}
 
 	objs := make([]*packObj, 0, count)
 	pos := 12
+	var total int64
 	for i := 0; i < count; i++ {
 		if pos >= len(body) {
 			return nil, fmt.Errorf("pack ended early at object %d", i+1)
@@ -194,12 +195,15 @@ func parsePack(data []byte) ([]*packObj, error) {
 			size |= int64(b&0x7f) << shift
 			shift += 7
 		}
-		if size < 0 || size > maxIngestBytes {
+		total += size
+		if size < 0 || total > maxIngestBytes {
 			return nil, fmt.Errorf("object %d declares an implausible size: %d", i+1, size)
 		}
 		cur := &packObj{offset: start, typ: typ}
 
 		switch typ {
+		case 0, 5:
+			return nil, errors.New("invalid pack object type")
 		case 6:
 			if pos >= len(body) {
 				return nil, errors.New("delta header is truncated")
@@ -208,14 +212,14 @@ func parsePack(data []byte) ([]*packObj, error) {
 			pos++
 			off := c & 0x7f
 			for c&0x80 != 0 {
-				if pos >= len(body) {
-					return nil, errors.New("delta offset is truncated")
+				if pos >= len(body) || off > uint64(start) {
+					return nil, errors.New("invalid delta offset")
 				}
 				c = uint64(body[pos])
 				pos++
 				off = ((off + 1) << 7) | (c & 0x7f)
 			}
-			if off > uint64(start) {
+			if off == 0 || off > uint64(start-12) {
 				return nil, errors.New("delta base offset out of range")
 			}
 			cur.baseOff = start - int(off)

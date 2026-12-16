@@ -42,6 +42,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 const (
@@ -54,7 +55,8 @@ const (
 
 // vecBase 是 mmap 出来的只读向量基座。
 type vecBase struct {
-	ids []string
+	unmap func()
+	ids   []string
 	// prints 是 id -> 内容指纹。
 	//
 	// 它曾经被改成「偏移数组 + 按需查」想省 13 MB，但那没净收益：
@@ -91,7 +93,7 @@ func tryLoadBase(dir string, dim int, model, rev string) *vecBase {
 	if err != nil {
 		return nil
 	}
-	b := &vecBase{buf: buf}
+	b := &vecBase{buf: buf, unmap: sync.OnceFunc(unmap)}
 	if !b.parse(dim, model, rev) {
 		// 解析失败：此时还没有任何字符串指向映射区，可以安全 unmap。
 		unmap()
@@ -126,29 +128,24 @@ func (b *vecBase) parse(dim int, model, rev string) bool {
 	revOff := int(binary.LittleEndian.Uint64(buf[52:]))
 	revLen := int(binary.LittleEndian.Uint32(buf[60:]))
 
-	if n < 0 || dim <= 0 || idsLen < 0 || printsLen < 0 {
+	// 逐段验证，再相加或相乘，避免损坏的长度溢出后通过检查。
+	if dim <= 0 || n <= 0 || modelOff != vecBaseHeader || modelLen != len(model) || revLen != len(rev) ||
+		modelLen > len(buf)-modelOff || revOff != modelOff+modelLen || revLen > len(buf)-revOff {
 		return false
 	}
 	idsOff := revOff + revLen
+	if string(buf[modelOff:revOff]) != model || string(buf[revOff:idsOff]) != rev || idsLen < 0 || idsLen > len(buf)-idsOff {
+		return false
+	}
 	printsOff := idsOff + idsLen
+	if printsLen < 0 || printsLen > len(buf)-printsOff {
+		return false
+	}
 	vecOff := (printsOff + printsLen + 7) &^ 7
+	if vecOff < 0 || n > (len(buf)-vecOff)/4/dim {
+		return false
+	}
 	sigOff := (vecOff + n*dim*4 + 7) &^ 7
-	if idsOff < 0 || printsOff < 0 || vecOff < 0 ||
-		vecOff+int(int64(n)*int64(dim)*4) > len(buf) {
-		return false
-	}
-	inRange := func(off, l int) bool { return l == 0 || (off >= 0 && off+l <= len(buf)) }
-	if !inRange(modelOff, modelLen) || !inRange(revOff, revLen) {
-		return false
-	}
-	// 模型对不上：换了 embedding 后端，向量空间不同，必须重建。
-	if modelLen > 0 && string(buf[modelOff:modelOff+modelLen]) != model {
-		return false
-	}
-	if revLen > 0 && string(buf[revOff:revOff+revLen]) != rev {
-		return false
-	}
-
 	ids, ok := readLenStrings(buf, idsOff, idsLen, n)
 	if !ok {
 		return false
@@ -173,7 +170,7 @@ func (b *vecBase) parse(dim int, model, rev string) bool {
 	// 把一个可恢复的小问题变成一次 573 MB 重建。
 	if ver >= 2 {
 		w := sigWords(dim)
-		if sigOff+n*w*8 <= len(buf) {
+		if sigOff >= 0 && n <= (len(buf)-sigOff)/8/w {
 			b.sigs = bytesAsUint64(buf[sigOff:], n*w)
 		}
 	}
@@ -184,16 +181,11 @@ func (b *vecBase) parse(dim int, model, rev string) bool {
 
 // readLenStrings 读 [u32 len][bytes]... 序列。want 是期望条数。
 //
-// # 为什么用 unsafe.String 而不是 string(buf[a:b])（省 20 MB）
-//
-// 这些 id 与指纹**本来就在 mmap 里**，复制一遍等于同一份数据在磁盘
-// 映射区和堆里各存一份。实测（2026-12-09）pprof：readLenStrings
-// 占堆 25 MB，是 vecindex 里最大的一块。
-//
-// 安全性靠一条纪律：**基座映射永不 unmap**（见 vecBase.close 的注释）。
-// 这条纪律是可验证的——vecindex.Index.Close 因此不释放映射，
-// 而进程退出时操作系统会回收地址空间。
+// ID 和指纹会随命中结果、指纹表逃逸，必须独立于映射区。
 func readLenStrings(buf []byte, off, blobLen, want int) ([]string, bool) {
+	if off < 0 || blobLen < 0 || blobLen > len(buf)-off || want < 0 || want > blobLen/4 {
+		return nil, false
+	}
 	end := off + blobLen
 	if end > len(buf) {
 		return nil, false
@@ -206,39 +198,32 @@ func readLenStrings(buf []byte, off, blobLen, want int) ([]string, bool) {
 		}
 		l := int(binary.LittleEndian.Uint32(buf[p:]))
 		p += 4
-		if l < 0 || p+l > end {
+		if l < 0 || l > end-p {
 			return nil, false
 		}
 		if l == 0 {
 			out = append(out, "")
 		} else {
-			out = append(out, unsafeString(&buf[p], l))
+			out = append(out, string(buf[p:p+l]))
 		}
 		p += l
 	}
 	return out, len(out) == want
 }
 
-// close 只清引用，**不 unmap**。
-//
-// # 为什么不能 unmap
-//
-// ids 与 prints 是 unsafe.String 指向映射区的零拷贝视图（见
-// readLenStrings）。一旦 unmap，那些字符串全部变成悬空指针——
-// 读它们不是 panic，是读到别的映射的内容或者访问违例。
-//
-// 而 unmap 的收益是「进程活着时回收几百 MB 地址空间」。地址空间
-// 在 64 位上是无限资源，进程退出时操作系统统一回收。用一次悬空
-// 崩溃的风险去换一个不需要回收的东西，不划算。
+// 显式关闭与 GC 清理共用一次 unmap。
 func (b *vecBase) close() {
-	b.vecs = nil
-	b.ids = nil
-	b.prints = nil
+	if b.unmap != nil {
+		b.unmap()
+	}
 }
 
 // writeBase 把全量向量拼成基座文件（临时文件 + 原子替换）。
 func writeBase(dir string, ids []string, vecs []float32, dim int, model, rev string, prints map[string]string) error {
 	n := len(ids)
+	if n == 0 || dim <= 0 || len(vecs)/dim != n || len(vecs)%dim != 0 {
+		return fmt.Errorf("invalid base dimensions %d x %d for %d elements", n, dim, len(vecs))
+	}
 	idsLen, printsLen := 0, 0
 	for _, id := range ids {
 		idsLen += 4 + len(id)
@@ -306,10 +291,3 @@ func writeBase(dir string, ids []string, vecs []float32, dim int, model, rev str
 	}
 	return os.Rename(tmp, basePathOf(dir))
 }
-
-// dropBase 删掉基座文件（保存分片之后调用：分片一变，基座就旧了）。
-func dropBase(dir string) {
-	os.Remove(basePathOf(dir))
-}
-
-var _ = fmt.Sprintf

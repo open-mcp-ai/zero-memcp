@@ -112,7 +112,11 @@ type Repo struct {
 	// 存的是「整份锁表」而不是单个分支：首次访问走一次目录，之后全部
 	// 命中内存；只缓存单个分支的话，没被锁的分支（绝大多数）每查一次
 	// 仍要回一次盘——而那恰好是最常见的情形。
-	lockCache atomic.Pointer[map[string]string]
+	// lockTokPtr 是一槽 channel 令牌，串行化「读锁表 / 改锁表 / 失效缓存」。
+	// 项目门禁禁止 sync.Mutex（internal/guard/nomutex_test.go），且令牌带
+	// 超时上界，不会像 Lock() 那样无限等。
+	lockTokPtr atomic.Pointer[chan struct{}]
+	lockCache  atomic.Pointer[map[string]string]
 
 	// reap 保护「回收删工作层文件」与「读者读文件」不重叠（见 dirty.go）。
 	reap reapGate
@@ -149,6 +153,36 @@ func (r *Repo) writerTok() chan struct{} {
 		return ch
 	}
 	return *r.writerTokPtr.Load()
+}
+
+// lockTok 返回锁表令牌（懒创建）。零值 Repo 也能用。
+func (r *Repo) lockTok() chan struct{} {
+	if p := r.lockTokPtr.Load(); p != nil {
+		return *p
+	}
+	ch := make(chan struct{}, 1)
+	if r.lockTokPtr.CompareAndSwap(nil, &ch) {
+		return ch
+	}
+	return *r.lockTokPtr.Load()
+}
+
+// lockTableToken 取锁表令牌，返回释放函数。超时返回错误而不是无限等待。
+func (r *Repo) lockTableToken(what string) (func(), error) {
+	ch := r.lockTok()
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	default:
+	}
+	t := time.NewTimer(5 * time.Second)
+	defer t.Stop()
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-t.C:
+		return nil, fmt.Errorf("%s: 等锁表令牌超时（5s）", what)
+	}
 }
 
 // lockWriter 取写者令牌，返回释放函数。超时后返回错误而不是无限等待。
@@ -195,20 +229,30 @@ func (r *Repo) SyncDirtyNow() error {
 		return nil
 	}
 	var firstErr error
-	syncedDirs := map[string]struct{}{}
+	syncedDirs := map[string][]string{}
 	for _, p := range paths {
+		// 先认领，刷盘期间新登记的同一路径留给下一批。
+		if _, ok := r.dirtySyncPending.LoadAndDelete(p); !ok {
+			continue
+		}
 		if err := syncFile(p); err != nil {
+			r.markDirtyForSync(p)
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
-		r.dirtySyncPending.Delete(p)
-		syncedDirs[filepath.Dir(p)] = struct{}{}
+		dir := filepath.Dir(p)
+		syncedDirs[dir] = append(syncedDirs[dir], p)
 	}
-	for d := range syncedDirs {
-		if err := syncDir(d); err != nil && firstErr == nil {
-			firstErr = err
+	for d, files := range syncedDirs {
+		if err := syncDir(d); err != nil {
+			for _, p := range files {
+				r.markDirtyForSync(p)
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 	return firstErr
@@ -724,6 +768,10 @@ func (r *Repo) List(ref string) ([]Entry, error) {
 		return nil, rerr
 	}
 	defer release()
+	nodes, err := r.unsealedNodes(ref)
+	if err != nil {
+		return nil, err
+	}
 	c, err := r.commitOf(ref)
 	if err != nil {
 		return nil, err
@@ -742,10 +790,6 @@ func (r *Repo) List(ref string) ([]Entry, error) {
 	//
 	// 只在目录粒度做覆盖，不展开成路径 map：工作层文件里存的是
 	// 「这个目录下的哪些名字被换成了什么」，与历史层一一对应。
-	nodes, err := r.listDirtyNodes(ref)
-	if err != nil {
-		return nil, err
-	}
 	for _, dir := range sortedDirNames(nodes) {
 		n := nodes[dir]
 		prefix := ""
@@ -799,6 +843,7 @@ func (r *Repo) Read(ref, path string) ([]byte, error) {
 		return nil, rerr
 	}
 	defer release()
+	path = filepath.ToSlash(path)
 	normRef := normalizeRef(ref)
 	dir, name := splitDirName(path)
 
@@ -832,7 +877,8 @@ func (r *Repo) Read(ref, path string) ([]byte, error) {
 	if c.Tree == "" {
 		return nil, fmt.Errorf("%s is still empty", ref)
 	}
-	sha, err := r.findInTree(c.Tree, "", path)
+	item, err := r.findInTree(c.Tree, path)
+	sha := item.sha
 	if err != nil {
 		return nil, err
 	}
@@ -866,6 +912,7 @@ func (r *Repo) Stat(ref, path string) (Entry, bool, error) {
 		return Entry{}, false, rerr
 	}
 	defer release()
+	path = filepath.ToSlash(path)
 	normRef := normalizeRef(ref)
 	dir, name := splitDirName(path)
 
@@ -899,7 +946,8 @@ func (r *Repo) Stat(ref, path string) (Entry, bool, error) {
 	if c.Tree == "" {
 		return Entry{}, false, nil
 	}
-	sha, err := r.findInTree(c.Tree, "", e.Path)
+	item, err := r.findInTree(c.Tree, e.Path)
+	sha := item.sha
 	if err != nil {
 		return Entry{}, false, err
 	}
@@ -911,7 +959,7 @@ func (r *Repo) Stat(ref, path string) (Entry, bool, error) {
 		e.Size = int64(len(body))
 	}
 	e.Time = r.objectTime(sha)
-	e.Mode = ModeContent
+	e.Mode = Mode(item.mode)
 	return e, true, nil
 }
 
@@ -925,10 +973,10 @@ func splitDirName(path string) (string, string) {
 }
 
 // findInTree 在树里按路径找 blob 的 SHA。
-func (r *Repo) findInTree(treeSHA, prefix, want string) (string, error) {
+func (r *Repo) findInTree(treeSHA, want string) (treeItem, error) {
 	items, err := r.treeItems(treeSHA)
 	if err != nil {
-		return "", err
+		return treeItem{}, err
 	}
 	head, rest, hasSlash := strings.Cut(want, "/")
 	for _, it := range items {
@@ -937,16 +985,16 @@ func (r *Repo) findInTree(treeSHA, prefix, want string) (string, error) {
 		}
 		if !hasSlash {
 			if it.mode == "40000" {
-				return "", fmt.Errorf("%s is a directory", want)
+				return treeItem{}, fmt.Errorf("%s is a directory", want)
 			}
-			return it.sha, nil
+			return it, nil
 		}
 		if it.mode != "40000" {
-			return "", fmt.Errorf("%s is not a directory", head)
+			return treeItem{}, fmt.Errorf("%s is not a directory", head)
 		}
-		return r.findInTree(it.sha, prefix+head+"/", rest)
+		return r.findInTree(it.sha, rest)
 	}
-	return "", nil
+	return treeItem{}, nil
 }
 
 // ReadMany 批量读取。
@@ -1090,6 +1138,10 @@ func (r *Repo) Write(ref, path string, data []byte, mode Mode) error {
 	if mode == "" {
 		mode = ModeContent
 	}
+	if mode != ModeContent && mode != ModeRule {
+		return fmt.Errorf("invalid file mode %q", mode)
+	}
+	path = filepath.ToSlash(path)
 
 	size := int64(len(data))
 	cp := make([]byte, len(data))
@@ -1306,6 +1358,11 @@ func (r *Repo) Commit(ref, message string) (string, error) {
 	}
 	defer release()
 
+	leave, err := r.beginWorkLayerRead()
+	if err != nil {
+		return "", err
+	}
+	defer leave()
 	// 用磁盘内容折叠，不信缓存。
 	//
 	// 这里丢掉该分支的节点缓存有两条理由：
@@ -1319,7 +1376,8 @@ func (r *Repo) Commit(ref, message string) (string, error) {
 
 	// 只折叠「还没折叠」的目录：内容与水位一致的目录已经进了 base，
 	// 再折一次结果相同，但会把水位算乱、把提交时间浪费在没变的东西上。
-	dirs, err := r.unsealedDirs(normRef)
+	nodes, err := r.unsealedNodes(normRef)
+	dirs := sortedDirNames(nodes)
 	if err != nil {
 		return "", err
 	}
@@ -1372,17 +1430,17 @@ func (r *Repo) Commit(ref, message string) (string, error) {
 		if cerr != nil {
 			return "", cerr
 		}
-		n, lerr := r.loadDirtyNode(normRef, dir)
-		if lerr != nil {
-			return "", lerr
-		}
+		n := nodes[dir]
 		if n != nil && n.count() > 0 {
 			folded[dir] = n
 		}
 		items = applyDirty(items, n)
 		// 子目录已经算出新 SHA，最后叠上：新内容不能被子目录里的
-		// 旧指针盖回去。同名冲突（文件/目录重名）时保留已有项。
-		items = patchChildDirs(items, dir, patched)
+		// 旧指针盖回去。非空子目录与文件同名时报错，保留待提交改动。
+		items, err = patchChildDirs(items, dir, patched)
+		if err != nil {
+			return "", err
+		}
 
 		sha, werr := r.writeTreeItems(items)
 		if werr != nil {
@@ -1427,6 +1485,7 @@ func (r *Repo) Commit(ref, message string) (string, error) {
 		return "", err
 	}
 
+	wasUnborn := r.headUnborn()
 	// ④ 唯一的提交点
 	if err := r.updateRef("refs/heads/"+normRef, commitSHA); err != nil {
 		return "", fmt.Errorf("update ref: %w", err)
@@ -1439,7 +1498,7 @@ func (r *Repo) Commit(ref, message string) (string, error) {
 	//
 	// 只在 unborn 时才改：已经有 HEAD 的库不该因为往另一条分支上提交
 	// 就静默改掉自己的 HEAD。
-	if r.headUnborn() {
+	if wasUnborn {
 		_ = r.SetHeadBranch(normRef)
 	}
 
@@ -1469,7 +1528,7 @@ func sortDirtyDirsDeepFirst(dirs []string) {
 //
 // 空 tree 不挂：内容树按定义只含文件，把删空的目录固化成空 tree
 // 会让提交树永远带着一串空目录（实测 zero@record 攒了 15,117 个）。
-func patchChildDirs(items []treeItem, dir string, patched map[string]string) []treeItem {
+func patchChildDirs(items []treeItem, dir string, patched map[string]string) ([]treeItem, error) {
 	byName := make(map[string]treeItem, len(items))
 	for _, it := range items {
 		byName[it.name] = it
@@ -1486,11 +1545,14 @@ func patchChildDirs(items []treeItem, dir string, patched map[string]string) []t
 		if strings.Contains(rest, "/") {
 			continue
 		}
-		if sha == EmptyTreeSHA {
-			delete(byName, rest) // 子目录已空：从父层摘掉，不留空 tree
+		if old, ok := byName[rest]; ok && old.mode != "40000" {
+			if sha != EmptyTreeSHA {
+				return nil, fmt.Errorf("file and directory conflict at %s", child)
+			}
 			continue
 		}
-		if old, ok := byName[rest]; ok && old.mode != "40000" {
+		if sha == EmptyTreeSHA {
+			delete(byName, rest)
 			continue
 		}
 		byName[rest] = treeItem{mode: "40000", name: rest, sha: sha}
@@ -1499,7 +1561,7 @@ func patchChildDirs(items []treeItem, dir string, patched map[string]string) []t
 	for _, it := range byName {
 		out = append(out, it)
 	}
-	return out
+	return out, nil
 }
 
 // writeTreeItems 把一组条目写成一个 tree 对象。
@@ -1622,7 +1684,9 @@ func (r *Repo) fileTimes(ref string) (map[string]int64, error) {
 		// 锚点里的时间对它记录的那个 commit 永久成立，所以可以放心用。
 		if cp != nil && curSHA == cp.Commit {
 			cp.pick(wanted, out)
-			break
+			if len(out) >= len(wanted) {
+				break
+			}
 		}
 
 		parentTree := ""
@@ -1921,7 +1985,7 @@ func (r *Repo) Deleted(ref string) []string {
 	}
 	defer release()
 	normRef := normalizeRef(ref)
-	nodes, err := r.listDirtyNodes(normRef)
+	nodes, err := r.unsealedNodes(normRef)
 	if err != nil {
 		return nil
 	}
@@ -2327,6 +2391,11 @@ func (r *Repo) Branches() []string {
 // 先等写入队列排空，确保看到最新状态。
 func (r *Repo) PendingRefs() []string {
 	_ = r.syncDirtyWriter()
+	leave, err := r.beginWorkLayerRead()
+	if err != nil {
+		return nil
+	}
+	defer leave()
 	refs, _ := r.unsealedRefs()
 	return refs
 }

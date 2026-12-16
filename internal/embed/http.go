@@ -21,6 +21,7 @@ import (
 // 主进程因此可以完全不带 CGO：交叉编译、容器化、Windows 原生
 // 都不再需要对应平台的 onnxruntime 动态库。
 type HTTPEmbedder struct {
+	rev      string
 	endpoint string // 已规范化，不含尾斜杠
 	model    string
 	dim      int
@@ -92,6 +93,7 @@ func OpenHTTP(cfg HTTPConfig) (*HTTPEmbedder, error) {
 	}
 	e := &HTTPEmbedder{
 		endpoint: ep,
+		rev:      cfg.ModelRev,
 		model:    cfg.Model,
 		dim:      cfg.Dim,
 		apiKey:   cfg.APIKey,
@@ -100,6 +102,7 @@ func OpenHTTP(cfg HTTPConfig) (*HTTPEmbedder, error) {
 	// 探测：一次真实的小请求，确认服务在、模型对、维度对得上。
 	probe, err := e.Embed("ping")
 	if err != nil {
+		_ = e.Close()
 		return nil, fmt.Errorf("probe %s: %w", ep, err)
 	}
 	if e.dim == 0 {
@@ -113,6 +116,8 @@ func OpenHTTP(cfg HTTPConfig) (*HTTPEmbedder, error) {
 }
 
 // Dim 返回向量维度。
+func (e *HTTPEmbedder) Rev() string { return e.rev }
+
 func (e *HTTPEmbedder) Dim() int { return e.dim }
 
 // Name 返回模型标识，写进向量缓存 manifest。
@@ -183,6 +188,9 @@ func (e *HTTPEmbedder) EmbedBatch(texts []string) ([][]float32, error) {
 	if err != nil {
 		return nil, err
 	}
+	if resp.StatusCode == http.StatusRequestEntityTooLarge {
+		return nil, fmt.Errorf("%s returned 413: %w: %s", e.endpoint, ErrInputTooLarge, truncate(string(raw), 300))
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("%s returned %d: %s", e.endpoint, resp.StatusCode, truncate(string(raw), 300))
 	}
@@ -206,7 +214,7 @@ func (e *HTTPEmbedder) EmbedBatch(texts []string) ([][]float32, error) {
 		if d.Index < 0 || d.Index >= len(vs) {
 			return nil, fmt.Errorf("response index %d out of range (want < %d)", d.Index, len(vs))
 		}
-		if len(d.Embedding) != e.dim {
+		if len(d.Embedding) == 0 || (e.dim != 0 && len(d.Embedding) != e.dim) {
 			return nil, fmt.Errorf("embedding %d has dim %d, want %d", d.Index, len(d.Embedding), e.dim)
 		}
 		vs[d.Index] = d.Embedding

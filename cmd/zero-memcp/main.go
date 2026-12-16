@@ -7,6 +7,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"os"
 
@@ -20,6 +21,17 @@ import (
 // 回落到同一处判断（构建注入 > git revision > 说不清），
 // 而不是一个说 "dev"、另一个说 "0.1.0-dev"，两个都在假装。
 var version = ""
+
+// All three commands accept flags only. flag.Parse stops at the first operand.
+func parseFlags(fs *flag.FlagSet, args []string) {
+	if err := fs.Parse(args); err != nil {
+		os.Exit(2)
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(os.Stderr, "%s: unexpected positional argument(s)\n", fs.Name())
+		os.Exit(2)
+	}
+}
 
 func main() {
 	args := os.Args[1:]

@@ -32,6 +32,9 @@ type Embedder interface {
 	Close() error
 }
 
+// ErrInputTooLarge 表示需要拆分请求，服务本身仍然可用。
+var ErrInputTooLarge = errors.New("embedding input too large")
+
 // ErrAllProvidersDown 表示降级链上所有后端都不可用。
 var ErrAllProvidersDown = errors.New("all embedding providers are unavailable")
 
@@ -64,7 +67,7 @@ type Chain struct {
 	//
 	// 只在切换时调用，不是每次失败都调——真正的迁移才是值得记的事件，
 	// 每周期刷一行会把恢复日志淹掉。
-	onTransition func(msg string)
+	onTransition atomic.Pointer[func(string)]
 
 	// active 是当前生效的后端下标（atomic，热路径读）。
 	active atomic.Int32
@@ -154,22 +157,28 @@ func OpenChain(cfg ChainConfig) (*Chain, error) {
 			c.name = emb.Name()
 		} else if emb.Dim() != c.dim {
 			_ = emb.Close()
+			for _, p := range built {
+				_ = p.emb.Close()
+			}
 			return nil, fmt.Errorf(
 				"provider %q: dim %d != %d (a chain requires ONE model across all providers; "+
 					"vectors from different models are not comparable)",
 				label, emb.Dim(), c.dim)
-		} else if emb.Name() != c.name {
+		} else if emb.Name() != c.name || Revision(emb) != Revision(built[0].emb) {
 			_ = emb.Close()
+			for _, p := range built {
+				_ = p.emb.Close()
+			}
 			return nil, fmt.Errorf(
-				"provider %q: model %q != %q (a chain requires ONE model across all providers)",
-				label, emb.Name(), c.name)
+				"provider %q: model %q revision %q does not match %q revision %q",
+				label, emb.Name(), Revision(emb), c.name, Revision(built[0].emb))
 		}
 		built = append(built, namedEmbedder{label: label, emb: emb})
 	}
 	c.providers.Store(&built)
 	if len(built) == 0 {
 		if firstErr != nil {
-			return nil, fmt.Errorf("%w: %v", ErrAllProvidersDown, firstErr)
+			return nil, fmt.Errorf("%w: %w", ErrAllProvidersDown, firstErr)
 		}
 		return nil, ErrAllProvidersDown
 	}
@@ -269,13 +278,13 @@ func (c *Chain) Degraded() bool { return c.active.Load() != 0 }
 // 回调是可选的：Chain 单独使用（测试、嵌入方只要能力不要日志）时
 // 保持安静，不给它强加一个 logger。
 func (c *Chain) transition(msg string) {
-	if c.onTransition != nil {
-		c.onTransition(msg)
+	if fn := c.onTransition.Load(); fn != nil && *fn != nil {
+		(*fn)(msg)
 	}
 }
 
-// OnTransition 注入切换回调。必须在 Chain 开始被并发使用之前调用。
-func (c *Chain) OnTransition(fn func(string)) { c.onTransition = fn }
+// OnTransition 原子替换切换回调。
+func (c *Chain) OnTransition(fn func(string)) { c.onTransition.Store(&fn) }
 
 // markRecovered 在链首成功时清掉历史错误。
 //
@@ -332,6 +341,9 @@ func (c *Chain) Embed(text string) ([]float32, error) {
 			c.markRecovered(i == 0)
 			return v, nil
 		}
+		if errors.Is(err, ErrInputTooLarge) {
+			return nil, err
+		}
 		lastErr = err
 	}
 	// 链尾也失败了：重置到链首，让下次请求重试最优后端
@@ -339,7 +351,7 @@ func (c *Chain) Embed(text string) ([]float32, error) {
 	c.active.Store(0)
 	c.note.Store(chainNote{msg: msg, at: time.Now()})
 	c.transition("semantic: " + msg)
-	return nil, fmt.Errorf("%w: %v", ErrAllProvidersDown, lastErr)
+	return nil, fmt.Errorf("%w: %w", ErrAllProvidersDown, lastErr)
 }
 
 // EmbedBatch 批量向量化，带降级。
@@ -365,11 +377,14 @@ func (c *Chain) EmbedBatch(texts []string) ([][]float32, error) {
 			c.markRecovered(i == 0)
 			return vs, nil
 		}
+		if errors.Is(err, ErrInputTooLarge) {
+			return nil, err
+		}
 		lastErr = err
 	}
 	c.active.Store(0)
 	c.note.Store(chainNote{msg: fmt.Sprintf("all providers failed: %v", lastErr), at: time.Now()})
-	return nil, fmt.Errorf("%w: %v", ErrAllProvidersDown, lastErr)
+	return nil, fmt.Errorf("%w: %w", ErrAllProvidersDown, lastErr)
 }
 
 // Close 关闭链上所有后端。
@@ -399,7 +414,11 @@ func (c *Chain) Close() error {
 // 只探链首：链尾降级本来就该一直生效，没必要探。探测用一条极短文本，
 // 代价是一次本地/局域网往返。失败不影响当前后端——继续用备用就好。
 func (c *Chain) HealthCheck() (recovered bool, err error) {
-	ps := c.snapshot()
+	original := c.providers.Load()
+	if original == nil {
+		return false, nil
+	}
+	ps := *original
 	// 已经在链首且链上没有任何缺失的后端 → 无事可做。
 	if len(ps) == 0 {
 		return false, nil
@@ -451,7 +470,7 @@ func (c *Chain) HealthCheck() (recovered bool, err error) {
 		return false, oerr
 	}
 	// 维度/模型必须与现有链一致，否则插进去会污染索引。
-	if emb.Dim() != c.dim || emb.Name() != c.name {
+	if emb.Dim() != c.dim || emb.Name() != c.name || Revision(emb) != Revision(ps[0].emb) {
 		_ = emb.Close()
 		return false, fmt.Errorf(
 			"recovered provider %q does not match chain (%d/%s vs %d/%s)",
@@ -459,14 +478,10 @@ func (c *Chain) HealthCheck() (recovered bool, err error) {
 	}
 
 	// 拷贝-修改-交换：读侧永不阻塞，也不需要再复制。
-	for {
-		cur := c.snapshot()
-		next := make([]namedEmbedder, 0, len(cur)+1)
-		next = append(next, namedEmbedder{label: label, emb: emb})
-		next = append(next, cur...)
-		if c.providers.CompareAndSwap(c.providers.Load(), &next) {
-			break
-		}
+	next := append([]namedEmbedder{{label: label, emb: emb}}, ps...)
+	if !c.providers.CompareAndSwap(original, &next) {
+		_ = emb.Close()
+		return false, nil
 	}
 	c.active.Store(0)
 	c.note.Store(chainNote{})

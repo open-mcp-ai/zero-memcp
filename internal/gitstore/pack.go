@@ -196,12 +196,12 @@ func parseIdxBytes(path string, b []byte) (*packIdx, error) {
 	shaEnd := shaStart + count*20
 	crcEnd := shaEnd + count*4
 	offEnd := crcEnd + count*4
-	if len(b) < offEnd {
+	if len(b) < offEnd+40 {
 		return nil, fmt.Errorf("%s is truncated", path)
 	}
 
 	idx := &packIdx{
-		packPath: path[:len(path)-len(".idx")] + ".pack",
+		packPath: strings.TrimSuffix(path, ".idx") + ".pack",
 		shas:     make([][20]byte, count),
 		offsets:  make([]int64, count),
 	}
@@ -210,12 +210,12 @@ func parseIdxBytes(path string, b []byte) (*packIdx, error) {
 	}
 
 	// 偏移表：最高位为 1 表示真实值在后面的 8 字节大偏移区
-	large := b[offEnd:]
+	large := b[offEnd : len(b)-40]
 	for i := 0; i < count; i++ {
 		v := binary.BigEndian.Uint32(b[crcEnd+i*4 : crcEnd+i*4+4])
 		if v&0x80000000 != 0 {
 			li := int(v & 0x7fffffff)
-			if len(large) < (li+1)*8 {
+			if li >= len(large)/8 {
 				return nil, fmt.Errorf("%s has a large-offset entry out of range", path)
 			}
 			idx.offsets[i] = int64(binary.BigEndian.Uint64(large[li*8 : li*8+8]))
@@ -238,7 +238,7 @@ func (p *packIdx) find(sha [20]byte) (int64, bool) {
 }
 
 // readPacked 在 pack 里找一个对象，必要时递归解开 delta 链。
-func (r *Repo) readPacked(sha string) (string, []byte, error) {
+func (r *Repo) readPacked(sha string, depth int) (string, []byte, error) {
 	raw, err := decodeSHA(sha)
 	if err != nil {
 		return "", nil, err
@@ -252,7 +252,7 @@ func (r *Repo) readPacked(sha string) (string, []byte, error) {
 		if !ok {
 			continue
 		}
-		return r.readAt(idx, off, 0)
+		return r.readAt(idx, off, depth)
 	}
 
 	// 找不到时的自愈：**只在指纹真的变了**才重载一次。
@@ -275,7 +275,7 @@ func (r *Repo) readPacked(sha string) (string, []byte, error) {
 				if !ok {
 					continue
 				}
-				return r.readAt(idx, off, 0)
+				return r.readAt(idx, off, depth)
 			}
 		}
 	}
@@ -317,7 +317,7 @@ func (r *Repo) readAt(idx *packIdx, off int64, depth int) (string, []byte, error
 			return "", nil, err
 		}
 		baseOff := off - rel
-		_, base, err := r.readAt(idx, baseOff, depth+1)
+		bt, base, err := r.readAt(idx, baseOff, depth+1)
 		if err != nil {
 			return "", nil, fmt.Errorf("read delta base object: %w", err)
 		}
@@ -329,11 +329,6 @@ func (r *Repo) readAt(idx *packIdx, off int64, depth int) (string, []byte, error
 		if err != nil {
 			return "", nil, err
 		}
-		// delta 的基对象类型决定了结果类型
-		bt, _, err := r.readAtType(idx, baseOff)
-		if err != nil {
-			return "", nil, err
-		}
 		return bt, out, nil
 
 	case 7: // REF_DELTA
@@ -342,7 +337,7 @@ func (r *Repo) readAt(idx *packIdx, off int64, depth int) (string, []byte, error
 			return "", nil, err
 		}
 		baseSHA := fmt.Sprintf("%x", baseRaw)
-		bt, base, err := r.readObject(baseSHA)
+		bt, base, err := r.readObjectDepth(baseSHA, depth+1)
 		if err != nil {
 			return "", nil, fmt.Errorf("read delta base object %s: %w", baseSHA, err)
 		}
@@ -357,59 +352,6 @@ func (r *Repo) readAt(idx *packIdx, off int64, depth int) (string, []byte, error
 		return bt, out, nil
 	}
 	return "", nil, fmt.Errorf("unknown pack object type %d", typ)
-}
-
-// readAtType 只求类型，用于让 OFS_DELTA 的结果继承基对象类型。
-func (r *Repo) readAtType(idx *packIdx, off int64) (string, int64, error) {
-	f, err := r.FS().Open(idx.packPath)
-	if err != nil {
-		return "", 0, err
-	}
-	defer f.Close()
-	if _, err := f.Seek(off, io.SeekStart); err != nil {
-		return "", 0, err
-	}
-	typ, size, err := readObjHeader(newByteReader(f))
-	if err != nil {
-		return "", 0, err
-	}
-	if typ >= 1 && typ <= 4 {
-		return objTypeName(typ), size, nil
-	}
-	// delta 的基对象也是 delta：继续往上找
-	//
-	// 先 seek 再造 reader：byteReader 不读任何东西，但它必须从 off 开始。
-	// 这里曾经在 seek 之前先造一个又立刻覆盖掉——无害，只是那行对谁都没用。
-	if _, err := f.Seek(off, io.SeekStart); err != nil {
-		return "", 0, err
-	}
-	br := newByteReader(f)
-	_, _, _ = readObjHeader(br)
-	if typ == 6 {
-		rel, err := br.readVarintOffset()
-		if err != nil {
-			return "", 0, err
-		}
-		return r.readAtType(idx, off-rel)
-	}
-	if typ == 7 {
-		var baseRaw [20]byte
-		if _, err := io.ReadFull(br, baseRaw[:]); err != nil {
-			return "", 0, err
-		}
-		baseSHA := fmt.Sprintf("%x", baseRaw)
-		idxs, err := r.loadPacks()
-		if err != nil {
-			return "", 0, err
-		}
-		for _, i2 := range idxs {
-			if o, ok := i2.find(baseRaw); ok {
-				return r.readAtType(i2, o)
-			}
-		}
-		_ = baseSHA
-	}
-	return "", 0, fmt.Errorf("cannot determine object type")
 }
 
 func objTypeName(t int) string {
@@ -507,9 +449,15 @@ func readZlib(r io.Reader, size int64) ([]byte, error) {
 		return nil, err
 	}
 	defer zr.Close()
-	out := make([]byte, size)
-	if _, err := io.ReadFull(zr, out); err != nil {
+	if size < 0 || size > maxRepackBytes {
+		return nil, fmt.Errorf("invalid packed object size %d", size)
+	}
+	out, err := io.ReadAll(io.LimitReader(zr, size+1))
+	if err != nil {
 		return nil, err
+	}
+	if int64(len(out)) != size {
+		return nil, fmt.Errorf("packed object length mismatch")
 	}
 	return out, nil
 }
@@ -529,6 +477,9 @@ func applyDelta(base, delta []byte) ([]byte, error) {
 			}
 			c := delta[pos]
 			pos++
+			if shift > 28 || int(c&0x7f) > (maxRepackBytes>>shift) {
+				return 0, fmt.Errorf("delta length overflow")
+			}
 			v |= int(c&0x7f) << shift
 			shift += 7
 			if c&0x80 == 0 {
@@ -549,7 +500,10 @@ func applyDelta(base, delta []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	out := make([]byte, 0, outSize)
+	if outSize > maxRepackBytes {
+		return nil, fmt.Errorf("delta result too large")
+	}
+	out := make([]byte, 0, min(outSize, len(delta)))
 	for pos < len(delta) {
 		op := delta[pos]
 		pos++
@@ -577,7 +531,7 @@ func applyDelta(base, delta []byte) ([]byte, error) {
 			if cpLen == 0 {
 				cpLen = 0x10000
 			}
-			if cpOff < 0 || cpOff+cpLen > len(base) {
+			if cpOff < 0 || cpOff > len(base)-cpLen || cpLen > outSize-len(out) {
 				return nil, fmt.Errorf("delta copy range out of range")
 			}
 			out = append(out, base[cpOff:cpOff+cpLen]...)
@@ -588,7 +542,7 @@ func applyDelta(base, delta []byte) ([]byte, error) {
 		}
 		// 插入字面量
 		n := int(op)
-		if pos+n > len(delta) {
+		if n > len(delta)-pos || n > outSize-len(out) {
 			return nil, fmt.Errorf("delta insert out of range")
 		}
 		out = append(out, delta[pos:pos+n]...)

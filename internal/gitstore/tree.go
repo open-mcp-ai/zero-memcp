@@ -134,6 +134,10 @@ func (r *Repo) ListUnder(ref, dir string) ([]string, error) {
 	dir = strings.Trim(dir, "/")
 	set := map[string]bool{}
 
+	nodes, err := r.unsealedNodes(normalizeRef(ref))
+	if err != nil {
+		return nil, err
+	}
 	sha, err := r.TreeAt(ref, dir)
 	if err != nil {
 		return nil, err
@@ -150,10 +154,6 @@ func (r *Repo) ListUnder(ref, dir string) ([]string, error) {
 
 	// 工作层：刚写入、还没折叠的内容也要读得到（「写一条马上读回来」
 	// 是记忆服务最常见的动作）。
-	nodes, err := r.listDirtyNodes(normalizeRef(ref))
-	if err != nil {
-		return nil, err
-	}
 	prefix := dir
 	if prefix != "" {
 		prefix += "/"
@@ -422,6 +422,14 @@ func (r *Repo) CommitInfoAt(sha string) (tree string, parents []string, err erro
 		return "", nil, fmt.Errorf("object %s is not a commit but %s", sha, typ)
 	}
 	c := parseCommit(body)
+	if validSHA(c.Tree) != nil || c.Tree == zeroOID {
+		return "", nil, fmt.Errorf("invalid commit tree in %s", sha)
+	}
+	for _, parent := range c.Parents {
+		if validSHA(parent) != nil || parent == zeroOID {
+			return "", nil, fmt.Errorf("invalid parent in %s", sha)
+		}
+	}
 	return c.Tree, c.Parents, nil
 }
 

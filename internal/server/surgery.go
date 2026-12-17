@@ -402,6 +402,16 @@ func (s *Server) execCrossBranch(rest string, c Caller, isMove bool) (string, er
 		if srcProj != dstProj {
 			return "", fmt.Errorf("cross-project transfers are not supported (%s -> %s)", srcProj, dstProj)
 		}
+		// 路径级 role 判定：cp/mv 在载荷里自己写路径，是 role 子树边界
+		// 最该防的那种动作。只判分支级会让「随笔区 rw、落盘区只读」
+		// 的 role 能把落盘区的文件搬进随笔区（读到全部内容），
+		// 也能把内容写进落盘区（目标侧写位）。
+		if !s.roleAllowsPath(c, srcProj, srcBranch, srcPath, configBitRead) {
+			return "", s.roleDenyError(c, srcProj, srcBranch, srcPath)
+		}
+		if isMove && !s.roleAllowsPath(c, srcProj, srcBranch, srcPath, configBitWrite) {
+			return "", s.roleDenyError(c, srcProj, srcBranch, srcPath)
+		}
 
 		repo, err := s.projects.Get(srcProj)
 		if err != nil {
@@ -411,6 +421,9 @@ func (s *Server) execCrossBranch(rest string, c Caller, isMove bool) (string, er
 		target := dstPath
 		if dstIsDir {
 			target = srcPath
+		}
+		if !s.roleAllowsPath(c, dstProj, dstBranch, target, configBitWrite) {
+			return "", s.roleDenyError(c, dstProj, dstBranch, target)
 		}
 
 		if isMove {
@@ -860,6 +873,12 @@ func (s *Server) execDelete(rest string, c Caller, defaultBranch string) (string
 			hit := 0
 			for _, e := range entries {
 				if strings.HasPrefix(e.Path, p) {
+					// 目录展开也不能把 role 的子树边界拓开：一个 `delete sessions/`
+					// 会按前缀把整棵树删光，而这正是「随笔区 rw、落盘区只读」
+					// 要挡的那个动作。逐个路径判，和单文件同一条规则。
+					if !s.roleAllowsPath(c, proj, branch, e.Path, configBitWrite) {
+						return "", s.roleDenyError(c, proj, branch, e.Path)
+					}
 					if derr := repo.Delete(branch, e.Path); derr != nil {
 						return "", derr
 					}
@@ -879,6 +898,11 @@ func (s *Server) execDelete(rest string, c Caller, defaultBranch string) (string
 		// 删除是少数几个不能沉默的操作。
 		if _, rerr := repo.Read(branch, p); rerr != nil {
 			return "", fmt.Errorf("%s does not exist (%s@%s)", p, proj, branch)
+		}
+		// 路径级 role 判定：delete 只判到分支级的话，一条「某分支只给某子树 w」
+		// 的 role 能靠 delete 把子树之外的东西删掉。
+		if !s.roleAllowsPath(c, proj, branch, p, configBitWrite) {
+			return "", s.roleDenyError(c, proj, branch, p)
 		}
 		if err := repo.Delete(branch, p); err != nil {
 			return "", err

@@ -101,6 +101,16 @@ func (s *Server) execApply(rest string, c Caller, defaultBranch string) (string,
 			return "", fmt.Errorf("patch #%d: %q appears more than once in this batch", i+1, pid)
 		}
 		seen[pid] = true
+		// 路径级 role 判定必须在第一阶段做。
+		//
+		// apply 一次改一批文件，落点由调用方在载荷里指定——这正是
+		// role 的子树边界要防的那种「自己挑落点」。只判分支级的话，
+		// 一条「随笔区 rw、自动落盘区只读」的 role 能被 apply 一句
+		// 就写到自动落盘区里，而随笔与落盘的分离恰恰要求这两条路
+		// 各判各的位（见 writenote.go 里 put 的同类判定）。
+		if !s.roleAllowsPath(c, proj, branch, pid, configBitWrite) {
+			return "", fmt.Errorf("patch #%d: %w", i+1, s.roleDenyError(c, proj, branch, pid))
+		}
 	}
 
 	repo, err := s.projects.Ensure(proj)

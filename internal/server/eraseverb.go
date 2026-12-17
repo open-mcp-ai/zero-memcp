@@ -89,6 +89,12 @@ func (s *Server) execErase(rest string, c Caller, defaultBranch string, withRepl
 	if !s.allowed(c, project, branch, configBitWrite) {
 		return TermResult{}, fmt.Errorf("%s", s.denyReason(c, project, branch, configBitWrite))
 	}
+	// 路径级 role 判定：erase/replace 改的是一条具名路径的历史，
+	// 而 allowed() 只到分支级。没有这一条，一条「随笔 rw、落盘 rx」
+	// 的 role 能靠 erase 把落盘区的内容抹掉（它有 x 位就能过封套门禁）。
+	if !s.roleAllowsPath(c, project, branch, path, configBitWrite) {
+		return TermResult{}, s.roleDenyError(c, project, branch, path)
+	}
 
 	repo, err := s.projects.Get(project)
 	if err != nil {

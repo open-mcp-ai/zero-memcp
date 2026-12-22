@@ -10,7 +10,7 @@ const memToolDescription = `Persistent memory. Writes are queued and immediately
   put <tree> --ref <addr>  append a reference to existing memory in a tree
   recall <text> [--scope]  semantic search (returns addresses and excerpts)
   read <addr> [<addr>...]  read full text; accepts multiple addresses
-  grep <regex> [--scope]   search full text with a regular expression (better than recall for symbols, numbers, and names)
+  grep <regex> --in A,B     regular expression inside entries you already have (get the addresses from recall; never a tree)
   log [N]                  most recent N entries
   ls [date]                list entries for a date
   trees <project>[@<br>]   view the tree directory
@@ -24,8 +24,7 @@ Pass content through vars / args; each reference must occupy a whole word:
 Multiple branches are the foundation for collaboration across endpoints:
   commit / branch / diff / cp / mv / tag / delete / archive / reset / lock / unlock / batch
 
-When to use each: ask "what did I think about X?" -> recall;
-search for exact strings (IP, port, function name) -> grep; ask "what was I working on recently?" -> log.`
+When to use each: ask "what did I think about X?" -> recall; which entry mentions an exact string (IP, port, function name) -> recall <q> --has <literal>; ask "what was I working on recently?" -> log.`
 
 // memInputSchema 是 mem 工具的参数表。
 func memInputSchema() map[string]any {

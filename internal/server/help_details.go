@@ -332,36 +332,51 @@ grep [-i] [-c | -l] <pattern> --in <addr>[,<addr>...]
 
 Search full text with a regular expression and surrounding lines.
 
+--in is required and takes specific entries, never a tree: reading a body costs
+about 1.6 ms, and a tree's size is not under the caller's control (one branch
+measured 59k entries = 94 s, the whole store 26 s to timeout). There is no
+--scope on grep. The addresses come from recall (or ls):
+
+    recall <text> --scope <proj>@<branch>[:<tree>]   candidate addresses
+    grep <pattern> --in A,B                 match inside just those entries
+
+Pass the addresses exactly as recall printed them, comma-separated. Three
+spellings are accepted: the address recall printed (main/notes/ports.md),
+the block id (proj@branch:path), and its slash form (proj/branch/path).
+A tree or a directory is not an address and is rejected.
+
+For "which entry mentions this literal" in one call, prefer
+recall <text> --has <literal>: it ranks by relevance and then checks the
+literal exactly. Use grep when you need a regular expression, line context,
+-c or -l, or the entries are already in hand.
+
 Flags:
   -i, --ignore-case   case-insensitive match (default is case-sensitive, like shell grep)
-  -c, --count         count matching lines and blocks only
+  -c, --count         print only "N matching line(s) in M block(s)"
   -l, --files-only    list matching entry addresses only (one per line, ready for read)
-  --scope <tree>      narrow to project, project@branch, or project@branch/subtree
 
 BM25 is not good at pure symbols or proper nouns (QQ numbers, IPs, function names, variable names),
 where grep is much more accurate than recall. This is the main reason models switch to bash and rg:
 provide native grep and there is no need to switch tools.
 
---scope narrows the search; use project, project@branch, or project@branch/subtree:
-As the memory tree grows, an unscoped search can return matches from projects unrelated to the current task.
+**A pattern containing '|' must be quoted or passed through vars/args.** An
+unquoted '|' is the output-pipe operator ('| head [N]' / '| tail [N]' / '| less'),
+so the line is split before the pattern is read:
 
-**A pattern containing '|' must be passed through vars or args.** The '|' character
-is the output-pipe operator ('| head [N]' / '| tail [N]' / '| less'), so an inline
-pattern with alternation is parsed as a pipeline and rejected:
+    grep 'a|b' --in A,B   -> works (quotes keep '|' inside the pattern)
+    grep a|b --in A,B     -> error: '|' read as a pipe stage
+    grep $RE --in A,B  vars={"RE":"a|b"}  -> works
+    grep $1 --in A,B   args=["a|b"]        -> works
 
-    grep 'a|b'            -> error: unsupported pipe stage
-    grep $RE  vars={"RE":"a|b"}          -> works
-    grep $1   args=["a|b"]               -> works
-
-The DSL line is split into pipe stages *before* variables are substituted, so a
-reference in the command is opaque to the parser and the real pattern only appears
-after it has already been tokenised. This is also why payloads go through vars:
+The pipe split happens *before* variables are substituted, so a $NAME / $1
+reference is opaque to the parser. This is also why payloads go through vars:
 data never becomes syntax.
 
-Example: grep 1729
-    grep 1729 --scope proj/memories
-    grep func.*Server --scope proj/notes@main/rules
-    grep $RE --scope proj/notes@main/rules    vars={"RE":"职责|巡逻"}
+Example (recall first, then grep the addresses it returned):
+    recall 1729 --scope proj/memories@main:notes
+    grep 1729 --in main/notes/ports.md,main/notes/decisions.md
+    grep func.*Server --in main/rules/routing.md
+    grep $RE --in main/rules/routing.md    vars={"RE":"职责|巡逻"}
 `
 
 const detail_log = `

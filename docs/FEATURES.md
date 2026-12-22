@@ -129,7 +129,7 @@ B 端：hello.md 与 third.md 可读，second.md 已被删除
 | `recall` | `recall <q> [--scope T] [--bare] [--all] [--json]` | 已实现，BM25 覆盖全部可索引块 |
 | `srecall` | `srecall <q> [--scope T] [--json]` | 已实现，需配置嵌入后端；未配置时返回明确错误 |
 | `read` | `read <addr> [<addr>...]` | 已实现 |
-| `grep` | `grep <pat> [--scope T] [--all] [--bare]` | 已实现，正文缓存命中后为毫秒级 |
+| `grep` | `grep [-i] [-c|-l] <pat> --in <addr>[,<addr>...]` | 已实现；只接受具体条目，树/全库一律拒绝 |
 | `log` / `ls` | `log [N]` / `ls [date] [--scope T]` | 已实现 |
 | `trees` | `trees <project>[@<branch>]` | 已实现 |
 | `status` | `status` | 已实现；含索引规模、工作层冲突、同步水位、正文缓存占用 |

@@ -55,7 +55,7 @@ put [<tree>] $TEXT           写入记忆（正文是一个变量引用，走 va
 ref <tree> <addr>            在树里追加已有记忆的引用，不复制正文
 recall <text> [--scope T]    语义回想
 read <addr> [<addr>...]      读全文
-grep <pattern> [--scope T]   正则扫全文
+grep <pattern> --in <addr>[,...] 正则扫全文（只搜给定条目，地址来自 recall）
 log [N]                      时间线
 ls [date]                    按天列
 trees <project>[@<branch>]   看树目录

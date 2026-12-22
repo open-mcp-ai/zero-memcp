@@ -99,7 +99,7 @@ zero-memcp -data ~/.zero-memcp/data -listen 127.0.0.1:1729
 | `ref` | `ref <tree> <addr>` | 追加已有记忆的引用，不复制正文 |
 | `recall` | `recall <q> [--scope T] [--json]` | BM25 检索；配置嵌入后端后可用 `srecall` |
 | `read` | `read <addr> [...]` | 细读具体切片 |
-| `grep` | `grep <pat> [--scope T]` | 全文正则，符号/IP/代码名精确命中 |
+| `grep` | `grep [-i] [-c|-l] <pat> --in <addr>[,<addr>...]` | 全文正则，只搜给定条目（地址来自 recall），全局字面量用 `recall --has` |
 | `log` / `ls` | `log [N]` / `ls [date]` | 时间线与按日期列举 |
 | `trees` | `trees <project>[@<branch>]` | 查看树结构 |
 | `remind` / `since` | `remind <tree>` / `since <tree> <commit>` | 关注某棵树并取回差量 |

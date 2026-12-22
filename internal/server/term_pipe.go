@@ -73,9 +73,9 @@ func parseCommandPipes(cmd string) (stmts []pipedStmt, ops []string, hasPipe boo
 				// 内联正则无论长什么样都已经被切开了，没有正确的补法。
 				if v := firstWord(left); freeTextVerbs[v] {
 					return nil, nil, false, invalidf(map[string]any{"verb": v, "pipe": r},
-						"%s takes free text as its argument, so '|' here reads as a regex alternation and is not "+
-							"supported inline: the line is split into pipe stages before variables are substituted. "+
-							"Pass the pattern through vars or args instead - %s $RE with vars={\"RE\":%q}, "+
+						"%s takes free text as its argument, so an unquoted '|' here reads as a pipe stage, not a regex "+
+							"alternation: the line is split into pipe stages before variables are substituted. "+
+							"Wrap the pattern in quotes, or pass it through vars or args - %s $RE with vars={\"RE\":%q}, "+
 							"or %s $1 with args=[%q]", v, v, strings.TrimSpace(raw), v, strings.TrimSpace(raw))
 				}
 				return nil, nil, false, perr

@@ -13,9 +13,9 @@ import "github.com/open-mcp-ai/termcp/mcp"
 func memTool() mcp.Tool {
 	return mcp.NewTool("mem",
 		mcp.WithDescription("This agent's persistent memory. Accepts one line of DSL:\n"+
-			"  recall <text> [--scope T] [--role q,a,t] [--has L] [--older-than 2h|3d]  search; --has keeps only entries whose text contains that literal (exact string lookup in one call)\n"+
+			"  recall <text> [--scope proj@branch[:tree]] [--role q,a,t] [--has L] [--older-than 2h|3d]  search; --has keeps only entries whose text contains that literal (exact string lookup in one call)\n"+
 			"  read <addr> [<addr>...] [--around N]  read full text; a turn's directory gives the whole turn\n"+
-			"  grep [-i] [-c|-l] <regex> --in A,B  find a literal in the given entries (-i ignore case, -c count matching lines, -l files only); get the addresses from recall\n"+
+			"  grep [-i] [-c|-l] <regex> --in A,B  regex search inside the given entries (-i ignore case, -c count matching lines, -l files only); pass the addresses exactly as recall printed them\n"+
 			"  put [<tree>] $TEXT       append an entry (queued in the dirty layer; commit folds it into history)\n"+
 			"  put <tree> --at <RFC3339> --as q.md $TEXT   write one piece of a turn (a.md, t/001.md, …)\n"+
 			"  ref <tree> <addr>        append a reference to existing memory without copying its content\n"+
@@ -32,12 +32,13 @@ func memTool() mcp.Tool {
 			"(srecall, cp, mv, delete, write, commit, diff, branch, role, config, …); help --all lists every verb with details.\n"+
 			"Chain statements with ';' (always), '&&' (only if the previous found something), '||' (only if it found nothing); post-process with '| head N' / '| tail N' / '| less'.\n"+
 			"When to use each: ask \"what did I think about X?\" -> recall;\n"+
-			"search for exact strings (IP, port, QQ number, function name) -> grep;\n"+
+			"which entry mentions an exact string (IP, port, QQ number, function name) -> recall <q> --has <literal>;\n"+
+			"grep only searches entries you already have addresses for (--in is required, never a tree), so call recall first;\n"+
 			"ask \"what was I working on recently?\" -> log.\n"+
 			"If the first word is the name of a downstream MCP, pass the rest through unchanged."),
 		mcp.WithString("cmd", mcp.Description("DSL command line, e.g. 'recall napcat' or 'put $TEXT'. Pass content in vars/args and reference it with $NAME / $1; a reference must occupy a whole word.\n"+
-			"A pattern containing '|' MUST go through vars/args: '|' is a pipeline separator, so `grep a|b` is split before substitution. "+
-			"Write `grep $RE` with vars={\"RE\":\"a|b\"}, never `grep a|b` inline.")),
+			"An unquoted '|' is a pipeline separator, so a regex alternation must be quoted or passed through vars/args: "+
+			"`grep 'a|b' --in A,B` works, `grep a|b --in A,B` is read as a pipe, and `grep $RE --in A,B` with vars={\"RE\":\"a|b\"} works too.")),
 		mcp.WithArray("args",
 			mcp.Description("Arguments referenced as $1, $2, etc. in cmd. A reference must occupy a whole word. Values are not escaped or concatenated; pass content here instead of embedding it in cmd."),
 			mcp.Items(map[string]any{"type": "string"})),

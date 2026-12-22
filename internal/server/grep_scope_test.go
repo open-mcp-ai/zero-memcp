@@ -372,3 +372,87 @@ func TestGrepInAcceptsRecallAddressForm(t *testing.T) {
 		}
 	}
 }
+
+// 正则里的 `|` 引号包住就能用，不必绕 vars。
+//
+// 文案曾经写着「`grep 'a|b'` -> error: unsupported pipe stage」，
+// 而实测（2026-12-22）引号内的 `|` 不切管道：
+// `grep -c '1729|hello' --in f` 命中。手册说不能用、实际能用，
+// 与之前 --scope 那次相反，同样会让模型走弯路（狗粮测试报的）。
+func TestGrepAlternationWorksWhenQuoted(t *testing.T) {
+	srv, dataDir := setupMountServer(t)
+	tok := mintRestricted(t, dataDir, auth.Claims{Sub: "zero", Name: "test", Cap: "rwx"})
+
+	if _, err := callMCP(t, srv, tok, "put blackegg/me@fact -- 端口 1729 就在这里"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callMCP(t, srv, tok, "commit blackegg/me@fact -m seed"); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := callMCP(t, srv, tok, "recall 1729")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ""
+	for _, line := range strings.Split(rec, "\n") {
+		if strings.Contains(line, "blackegg/me") && strings.Contains(line, ".md") {
+			addr = strings.Fields(line)[0]
+			break
+		}
+	}
+	if addr == "" {
+		t.Fatalf("recall 没给出地址:\n%s", rec)
+	}
+
+	// 引号包住：`|` 不切管道，整个串当正则编译。（1729|nope）命中 1729。
+	out, err := callMCP(t, srv, tok, "grep -c '1729|nope' --in "+addr)
+	if err != nil {
+		t.Fatalf("带引号的 `|` 应当能用: %v", err)
+	}
+	if !strings.Contains(out, "1 matching line") {
+		t.Fatalf("引号内的 `|` 没当正则用:\n%s", out)
+	}
+
+	// 不包引号：仍然拒，而且报错要把路指对（引号或 vars/args）。
+	_, e := rawTerm(t, srv, tok, "grep 1729|nope --in "+addr, nil)
+	if e == "" {
+		t.Fatal("裸的 `|` 必须被拒（它会被当管道）")
+	}
+	if !strings.Contains(e, "vars") && !strings.Contains(e, "quote") {
+		t.Errorf("报错要指出路（引号 / vars / args）: %s", e)
+	}
+}
+
+// help grep 不得再出现 --scope，也不得再把 grep 说成全局搜索。
+//
+// 2026-12-22：服务端从 0994df0 起就只接受 --in（树一律拒绝），但 help
+// 词条、tools/list 提示、README、SKILL 都还写着 `grep <pat> [--scope T]`。
+// 后果是模型先按手册写 `grep x --scope 树`，撞一次错才知道规矩——
+// 手册与行为不一致时，模型信手册。
+func TestHelpGrepDoesNotAdvertiseScope(t *testing.T) {
+	detail, ok := helpVerb("grep")
+	if !ok || strings.TrimSpace(detail) == "" {
+		t.Fatal("grep 没有 help 词条")
+	}
+	// 只钉「grep 的一行里带 --scope」：detail 里的 recall 示例合法地用了它。
+	for _, line := range strings.Split(detail, "\n") {
+		if strings.Contains(line, "grep ") && strings.Contains(line, "--scope") {
+			t.Errorf("help grep 不得把 --scope 写成 grep 的用法（服务端会拒绝它）:%s", line)
+		}
+	}
+	for _, want := range []string{"--in", "recall"} {
+		if !strings.Contains(detail, want) {
+			t.Errorf("help grep 缺少 %q：必须说清地址从 recall 来、--in 是必填", want)
+		}
+	}
+	if strings.Contains(memTool().Description, "grep <regex> [--scope") ||
+		strings.Contains(memTool().Description, "-> grep;") {
+		t.Error("tools/list 提示不得把 grep 说成全局精确搜索（它只接受 --in 的几篇）")
+	}
+	// grep 是正则，不是字面量：说成 literal 会把 callers 送去 --has 与 grep 之间的错误选择（狗粮实测发现的矛盾）。
+	for _, text := range []string{memTool().Description, helpOverview(), detail} {
+		if strings.Contains(text, "find a literal") {
+			t.Error("grep 的文案不得写成「找字面量」：字面量 lookup 是 recall --has，grep 走正则")
+		}
+	}
+}

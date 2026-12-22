@@ -423,11 +423,29 @@ func permBitOf(perm string) uint8 {
 	return bit
 }
 
+// permBitWords 把权限位写成一句人话。错误文案里光有字母 `x` 不够：
+// 调用方得知道那个字母管的是哪类动词，才能判断换路还是补权限。
+func permBitWords(perm uint8) string {
+	switch perm {
+	case configBitRead:
+		return "r, read"
+	case configBitWrite:
+		return "w, write to a path you name"
+	case configBitExecute:
+		return "x, auto-land (put/ref/ledger pick the path)"
+	}
+	return "unknown permission"
+}
+
 // roleDenyError 生成「被收窄档案拒绝」的明确错误。
 //
 // 必须说清是 role 挡的、以及它允许什么：否则调用方会以为自己没权限、
 // 去改 ACL 或换凭证——而真相只是它声明了一个更窄的档案。
-func (s *Server) roleDenyError(c Caller, project, branch, path string) error {
+//
+// perm 是动词要的那一位，它必须进到文案里：put/ref 判 x（服务端挑落点），
+// write 判 w（调用方指名路径）。role 在同一路径上写着 rw 时，put 被拒、
+// write 一次就通——拒绝里不写出这个区别，调用方只会反复换凭证（issue #23）。
+func (s *Server) roleDenyError(c Caller, project, branch, path string, perm uint8) error {
 	role, ok := s.activeRole(c)
 	allowed := "(role store unavailable)"
 	if ok {
@@ -448,7 +466,18 @@ func (s *Server) roleDenyError(c Caller, project, branch, path string) error {
 			allowed = "(denies everything)"
 		}
 	}
+	need := string(capBit(perm))
+	hint := ""
+	// 另一位允许、这一位不允许：说清换个动词就能过。只在这时给——
+	// 两位都不给时，换动词解决不了，说了反而误导。
+	switch {
+	case perm == configBitExecute && s.roleAllowsPath(c, project, branch, path, configBitWrite):
+		hint = fmt.Sprintf("; add x to that entry, or use `write %s@%s/%s -- <body>` which needs w", project, branch, path)
+	case perm == configBitWrite && s.roleAllowsPath(c, project, branch, path, configBitExecute):
+		hint = "; add w to that entry, or use `put` which needs x"
+	}
 	return forbiddenf(map[string]any{
-		"role": c.Role, "project": project, "branch": branch, "path": path, "reason": "outside_role_scope",
-	}, "%s@%s/%s is outside role %q (this role allows: %s)", project, branch, path, c.Role, allowed)
+		"role": c.Role, "project": project, "branch": branch, "path": path, "reason": "outside_role_scope", "need": need,
+	}, "%s@%s/%s is outside role %q for %s (%s; this role allows: %s)%s",
+		project, branch, path, c.Role, need, permBitWords(perm), allowed, hint)
 }

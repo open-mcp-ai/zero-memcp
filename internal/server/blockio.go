@@ -161,7 +161,7 @@ func (s *Server) resolveAddrBit(addr string, c Caller, bit uint8) (project, bran
 			// 放在这里而不是各个动词里：read / write / grep / delete / cp…
 			// 全都经过 resolveAddr，一处收口就不可能漏掉某个动词。
 			if !s.roleAllowsPath(c, proj, br, p, bit) {
-				return "", "", "", s.roleDenyError(c, proj, br, p)
+				return "", "", "", s.roleDenyError(c, proj, br, p, bit)
 			}
 			return proj, br, p, nil
 		}
@@ -181,7 +181,7 @@ func (s *Server) resolveAddrBit(addr string, c Caller, bit uint8) (project, bran
 				"path %q is outside this mount's subtree", addr)
 		}
 		if !s.roleAllowsPath(c, proj, br, p, bit) {
-			return "", "", "", s.roleDenyError(c, proj, br, p)
+			return "", "", "", s.roleDenyError(c, proj, br, p, bit)
 		}
 		return proj, br, p, nil
 	}
@@ -194,7 +194,7 @@ func (s *Server) resolveAddrBit(addr string, c Caller, bit uint8) (project, bran
 	// 这一条尤其重要——没有它，一张全量凭证声明 role 之后，
 	// 子树收窄只对「有挂载表」的凭证生效，等于默认放行。
 	if !s.roleAllowsPath(c, proj, br, p, bit) {
-		return "", "", "", s.roleDenyError(c, proj, br, p)
+		return "", "", "", s.roleDenyError(c, proj, br, p, bit)
 	}
 	return proj, br, p, nil
 }

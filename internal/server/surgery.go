@@ -407,10 +407,10 @@ func (s *Server) execCrossBranch(rest string, c Caller, isMove bool) (string, er
 		// 的 role 能把落盘区的文件搬进随笔区（读到全部内容），
 		// 也能把内容写进落盘区（目标侧写位）。
 		if !s.roleAllowsPath(c, srcProj, srcBranch, srcPath, configBitRead) {
-			return "", s.roleDenyError(c, srcProj, srcBranch, srcPath)
+			return "", s.roleDenyError(c, srcProj, srcBranch, srcPath, configBitRead)
 		}
 		if isMove && !s.roleAllowsPath(c, srcProj, srcBranch, srcPath, configBitWrite) {
-			return "", s.roleDenyError(c, srcProj, srcBranch, srcPath)
+			return "", s.roleDenyError(c, srcProj, srcBranch, srcPath, configBitWrite)
 		}
 
 		repo, err := s.projects.Get(srcProj)
@@ -423,7 +423,7 @@ func (s *Server) execCrossBranch(rest string, c Caller, isMove bool) (string, er
 			target = srcPath
 		}
 		if !s.roleAllowsPath(c, dstProj, dstBranch, target, configBitWrite) {
-			return "", s.roleDenyError(c, dstProj, dstBranch, target)
+			return "", s.roleDenyError(c, dstProj, dstBranch, target, configBitWrite)
 		}
 
 		if isMove {
@@ -877,7 +877,7 @@ func (s *Server) execDelete(rest string, c Caller, defaultBranch string) (string
 					// 会按前缀把整棵树删光，而这正是「随笔区 rw、落盘区只读」
 					// 要挡的那个动作。逐个路径判，和单文件同一条规则。
 					if !s.roleAllowsPath(c, proj, branch, e.Path, configBitWrite) {
-						return "", s.roleDenyError(c, proj, branch, e.Path)
+						return "", s.roleDenyError(c, proj, branch, e.Path, configBitWrite)
 					}
 					if derr := repo.Delete(branch, e.Path); derr != nil {
 						return "", derr
@@ -902,7 +902,7 @@ func (s *Server) execDelete(rest string, c Caller, defaultBranch string) (string
 		// 路径级 role 判定：delete 只判到分支级的话，一条「某分支只给某子树 w」
 		// 的 role 能靠 delete 把子树之外的东西删掉。
 		if !s.roleAllowsPath(c, proj, branch, p, configBitWrite) {
-			return "", s.roleDenyError(c, proj, branch, p)
+			return "", s.roleDenyError(c, proj, branch, p, configBitWrite)
 		}
 		if err := repo.Delete(branch, p); err != nil {
 			return "", err

@@ -93,7 +93,7 @@ func (s *Server) execErase(rest string, c Caller, defaultBranch string, withRepl
 	// 而 allowed() 只到分支级。没有这一条，一条「随笔 rw、落盘 rx」
 	// 的 role 能靠 erase 把落盘区的内容抹掉（它有 x 位就能过封套门禁）。
 	if !s.roleAllowsPath(c, project, branch, path, configBitWrite) {
-		return TermResult{}, s.roleDenyError(c, project, branch, path)
+		return TermResult{}, s.roleDenyError(c, project, branch, path, configBitWrite)
 	}
 
 	repo, err := s.projects.Get(project)

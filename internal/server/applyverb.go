@@ -109,7 +109,7 @@ func (s *Server) execApply(rest string, c Caller, defaultBranch string) (string,
 		// 就写到自动落盘区里，而随笔与落盘的分离恰恰要求这两条路
 		// 各判各的位（见 writenote.go 里 put 的同类判定）。
 		if !s.roleAllowsPath(c, proj, branch, pid, configBitWrite) {
-			return "", fmt.Errorf("patch #%d: %w", i+1, s.roleDenyError(c, proj, branch, pid))
+			return "", fmt.Errorf("patch #%d: %w", i+1, s.roleDenyError(c, proj, branch, pid, configBitWrite))
 		}
 	}
 

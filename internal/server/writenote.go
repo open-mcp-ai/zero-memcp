@@ -210,7 +210,7 @@ func (s *Server) writeNoteGitAt(kind, text, source string, c Caller, explicit, t
 	// q.md 就在 chat 树上，15 秒后随批提交进了库。
 	// 「拒绝」如果发生在写之后，它就只是一句台词。
 	if !s.roleAllowsPath(c, targetProject, writeBranch, path, configBitExecute) {
-		return "", "", "", false, s.roleDenyError(c, targetProject, writeBranch, path)
+		return "", "", "", false, s.roleDenyError(c, targetProject, writeBranch, path, configBitExecute)
 	}
 	// 进程内判重：同一段正文刚刚已经写过，就别再写第二个路径了。
 	//

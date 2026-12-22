@@ -58,6 +58,51 @@ func TestRoleWAndXAreIndependent(t *testing.T) {
 	}
 }
 
+// 被拒时文案必须自己把出路说了（issue #23）。
+//
+// 同一 role 同一路径，put 判 x、write 判 w：role 写着 rw 时 put 被拒、
+// write 一次就通。早先的拒绝只说「is outside role ... (this role allows: rw)」，
+// 读起来像是压根没权限，于是调用方反复换凭证、查 ACL。
+func TestRoleDenyNamesTheMissingBitAndTheWayOut(t *testing.T) {
+	srv, dataDir, rootTok := setupRoleServer(t)
+	const who = "rw-bot"
+	tok := mintRestricted(t, dataDir, auth.Claims{
+		Sub: "zero", Name: who, Cap: "rwx",
+		Mount: []auth.MountPoint{{Project: "BlackEggAI/zero", Branch: "main.record", At: "/", Cap: "rwx"}},
+	})
+	if err := auth.SaveTokenRecord(dataDir, auth.TokenRecord{JTI: "jti-" + who, Name: who, Sub: "zero"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, e := rawTerm(t, srv, rootTok,
+		`role put `+who+` "BlackEggAI/zero@main.record:forum" rw "BlackEggAI/zero@main.record:chat" rx`+
+			` --land "BlackEggAI/zero@main.record:chat"`, nil); e != "" {
+		t.Fatalf("role put: %s", e)
+	}
+	if _, e := rawTerm(t, srv, rootTok, "role bind "+who+" "+who, nil); e != "" {
+		t.Fatalf("role bind: %s", e)
+	}
+
+	// 随笔区（role 写着 rw）：put 判 x 所以被拒，write 判 w 一次就通。
+	_, e := rawTermWithRole(t, srv, tok, "put forum $B", who, map[string]string{"B": "自动落盘"})
+	if e == "" {
+		t.Fatal("role 只有 rw，put 必须被拒")
+	}
+	// 缺的是 x，不是「没权限」。
+	if !strings.Contains(e, "x") || !strings.Contains(e, "auto-land") {
+		t.Errorf("拒绝要说清缺的是 x 以及 x 管什么: %s", e)
+	}
+	// 而且必须指出换 write 就能过（w 有）。
+	if !strings.Contains(e, "write ") {
+		t.Errorf("拒绝要给出路：改用 write（判 w）: %s", e)
+	}
+
+	// 同一条 role 同一路径，write 确实一次就通。
+	if _, e := rawTermWithRole(t, srv, tok, "write forum/note.md -- $B", who,
+		map[string]string{"B": "指定路径"}); e != "" {
+		t.Fatalf("write 该放行: %s", e)
+	}
+}
+
 // 随笔区（write 动词）与自动落盘区（put/x 位）的权限必须分开，
 // 而「分开」不能只写在 write/put 两条路上。
 //

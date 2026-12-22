@@ -227,7 +227,14 @@ func (s *Server) denyReason(c Caller, project, branch string, perm uint8) string
 	}
 	bit := capBit(perm)
 	if !hasCap(effective, bit) {
-		return fmt.Sprintf("credential or mount capability denied (missing %s permission)", string(bit))
+		// 与 roleDenyError 同一件事：光说「缺 x」不提它管哪类动词，
+		// 调用方只会去查 ACL、换凭证（issue #23）。
+		hint := ""
+		if perm == configBitExecute && hasCap(effective, 'w') {
+			hint = "; this credential has w but not x — `write <project>@<branch>/<path>` needs w instead"
+		}
+		return fmt.Sprintf("credential or mount capability denied (missing %s permission: %s)%s",
+			string(bit), permBitWords(perm), hint)
 	}
 	if gatedHas(c.Gated, bit) && !s.grantAllows(c, project, branch, bit) {
 		return fmt.Sprintf("%s access to %s@%s is not active (this credential holds that bit until the admin panel grants it)", string(bit), project, branch)
@@ -256,8 +263,8 @@ func (s *Server) denyReason(c Caller, project, branch string, perm uint8) string
 				allowed = strings.Join(parts, ", ")
 			}
 		}
-		return fmt.Sprintf("%s@%s: role %q allows %s (a role can only narrow, never widen)",
-			project, branch, c.Role, allowed)
+		return fmt.Sprintf("%s@%s: role %q allows %s for %s (a role can only narrow, never widen)",
+			project, branch, c.Role, allowed, permBitWords(perm))
 	}
 	if s.cfgIndex() == nil {
 		return "access denied"

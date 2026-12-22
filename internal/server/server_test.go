@@ -59,6 +59,10 @@ mode = "rwxr-xr-x"
 	// 继续往仓库目录写文件，撞上 RemoveAll。Close 幂等，测试里
 	// 显式再关一次也无害。
 	t.Cleanup(func() { _ = srv.Close() })
+	// 配置驱动的实例默认异步建索引：夹具返回时索引必须已经建好。
+	// 不等就把「索引还没建完」当成「库里没有」——测试要断言的是功能，
+	// 不是竞态。
+	waitIndexReady(t, srv)
 	return srv, dataDir
 }
 
@@ -79,7 +83,7 @@ func osWrite(path, content string) error {
 	return os.WriteFile(path, []byte(content), 0o644)
 }
 
-// withIndex 给测试配置补上 [index] enabled = true。
+// withIndex 给测试配置补上 [index] enabled = true 与 async = false。
 //
 // 索引现在是「配置才生效」：没有 [index] 节的实例按冷备份运行，
 // 不建倒排表、不预热正文缓存，recall/grep 直接报错。
@@ -87,11 +91,18 @@ func osWrite(path, content string) error {
 // 绝大多数测试要的是一个**可搜索**的节点（那才是生产形态），
 // 所以在这里统一声明，而不是让每个测试各自记着写一节。
 // 需要冷备份形态的测试自己构造配置、不要走这个 helper。
+//
+// async = false 是夹具的事，不是产品默认值的事：配置驱动的实例
+// 默认异步建索引（New() 先返回、后台建），那样夹具返回时索引还没好，
+// 测试必须先等一个状态才能断言——而「异步默认值」本身由
+// internal/config 的用例钉住，不需要每个用到服务器的测试都去跳一遍
+// 异步舞。「等状态」的正确形式之一就是让状态在夹具返回前就成立：
+// 同步建索引，New() 返回 = 索引可用。
 func withIndex(cfg string) string {
 	if strings.Contains(cfg, "[index]") {
 		return cfg
 	}
-	return cfg + "\n[index]\nenabled = true\n"
+	return cfg + "\n[index]\nenabled = true\nasync = false\n"
 }
 
 // waitIndexReady 等后台索引构建结束。
@@ -501,7 +512,9 @@ mode  = "rwx------"
 
 	go func() { _ = srv.Start() }()
 	defer srv.Close()
-	time.Sleep(100 * time.Millisecond) // 等维护循环起来
+	// 等「服务在监听了」这个状态：Start 先起维护循环再绑端口，
+	// 端口能连上就说明维护循环已经在跑。
+	waitForServerAddr(t, srv)
 
 	tok := mintToken(t, dataDir, "zero")
 

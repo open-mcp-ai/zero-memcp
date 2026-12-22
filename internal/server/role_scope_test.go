@@ -66,6 +66,9 @@ mode  = "rwxrwxrwx"
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = srv.Close() })
+	// 索引是后台建的（[index] async 默认开）：不等就断言 recall，
+	// 测到的是「索引还没建完」而不是权限边界。
+	waitIndexReady(t, srv)
 
 	rootTok := mintRestricted(t, dataDir, auth.Claims{Sub: "zero", Cap: "rwx"})
 	return srv, dataDir, rootTok

@@ -92,14 +92,10 @@ func TestReadReinforcesRecall(t *testing.T) {
 		t.Errorf("b.md 被读过 3 次却排在 a.md 之后:\n%s", out.Text)
 	}
 
-	// 等防抖落盘，验证状态持久化。新结构按项目分片：
-	// notes@zero 分支的键落在 notes 分片里，键名是 notes@zero:a.md。
-	time.Sleep(900 * time.Millisecond)
+	// 等防抖落盘：等的是「分片文件里已经有 3 次命中」这个状态，
+	// 不是一段时间。新结构按项目分片：notes@zero 分支的键落在 notes 分片里，
+	// 键名是 notes@zero:a.md。
 	shardPath := filepath.Join(stateDir, "notes.json")
-	raw, err := os.ReadFile(shardPath)
-	if err != nil {
-		t.Fatalf("分片文件没生成 %s: %v", shardPath, err)
-	}
 	var w struct {
 		Version int `json:"version"`
 		Entries map[string]struct {
@@ -107,11 +103,21 @@ func TestReadReinforcesRecall(t *testing.T) {
 			Last int64 `json:"last"`
 		} `json:"entries"`
 	}
-	if err := json.Unmarshal(raw, &w); err != nil {
-		t.Fatalf("解析分片文件: %v", err)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		raw, rerr := os.ReadFile(shardPath)
+		if rerr == nil {
+			if jerr := json.Unmarshal(raw, &w); jerr == nil && w.Entries["notes@zero:b.md"].Hits >= 3 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("分片文件 10s 内没落盘到 3 次命中的状态: %s (读: %v)", shardPath, rerr)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	if got := w.Entries["notes@zero:b.md"].Hits; got != 3 {
-		t.Errorf("期望 notes@zero:b.md 记 3 次，得到 %d（内容: %s）", got, string(raw))
+		t.Errorf("期望 notes@zero:b.md 记 3 次，得到 %d", got)
 	}
 	if got := w.Entries["notes@zero:a.md"].Hits; got != 0 {
 		t.Errorf("a.md 没被读过，计数应为 0，得到 %d", got)

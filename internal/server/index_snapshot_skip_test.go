@@ -3,7 +3,6 @@ package server
 import (
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/open-mcp-ai/zero-memcp/internal/auth"
 	"github.com/open-mcp-ai/zero-memcp/internal/index"
@@ -37,8 +36,6 @@ func TestIndexSnapshotSkippedWhenUnchanged(t *testing.T) {
 	// 而要看头部指向的文件名有没有变——它变了就说明真的写了一份新的。
 	name1 := currentDataName(t, dataDir)
 
-	time.Sleep(20 * time.Millisecond)
-
 	if err := srv.saveIndexSnapshot(); err != nil {
 		t.Fatalf("second save: %v", err)
 	}
@@ -69,7 +66,6 @@ func TestIndexSnapshotWrittenWhenChanged(t *testing.T) {
 	if _, err := callMCP(t, srv, tok, "commit blackegg/me@fact -m more"); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	time.Sleep(20 * time.Millisecond)
 
 	if err := srv.saveIndexSnapshot(); err != nil {
 		t.Fatalf("second save: %v", err)
@@ -95,7 +91,6 @@ func TestIndexSnapshotForcedOnShutdown(t *testing.T) {
 		t.Fatalf("first save: %v", err)
 	}
 	name1 := currentDataName(t, dataDir)
-	time.Sleep(20 * time.Millisecond)
 
 	if err := srv.saveIndexSnapshotForced(true); err != nil {
 		t.Fatalf("forced save: %v", err)

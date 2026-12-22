@@ -50,9 +50,13 @@ func TestSessionExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(2 * time.Millisecond)
-	if ss.Valid(tok) {
-		t.Fatal("过期会话必须无效")
+	// 等「已经过期」这个状态，不是等一段时间：Valid 变 false 就是它。
+	deadline := time.Now().Add(time.Second)
+	for ss.Valid(tok) {
+		if time.Now().After(deadline) {
+			t.Fatal("过期会话必须无效")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 

@@ -57,7 +57,6 @@ func TestSnapshotStartupIsFasterThanRebuild(t *testing.T) {
 	if err := srv.saveIndexSnapshot(); err != nil {
 		t.Fatalf("save snapshot: %v", err)
 	}
-	time.Sleep(300 * time.Millisecond)
 
 	// 热启（必须放掉实例锁）
 	if err := srv.Close(); err != nil {

@@ -94,6 +94,9 @@ mode  = "rwx------"
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = srv.Close() })
+	// 配置驱动的实例默认异步建索引（[index] async 默认开）：夹具
+	// 返回时索引必须已经建好，否则先断言的用例测到的是竞态。
+	waitIndexReady(t, srv)
 	return srv, dataDir
 }
 

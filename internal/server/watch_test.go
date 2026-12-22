@@ -51,6 +51,9 @@ mode  = "rwx------"
 	if _, err := repo.Commit("zero", "seed"); err != nil {
 		t.Fatal(err)
 	}
+	// 后台初始建索引得先跑完：不等就去 Reload，两份全量重建会在
+	// 同一个进程里同时动快照文件（Windows CI 上撞成 ENOENT）。
+	waitIndexReady(t, srv)
 	if err := srv.Reload(); err != nil {
 		t.Fatal(err)
 	}

@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 // 两次分别构建的同步客户端必须复用同一条 TCP 连接。
@@ -54,10 +53,8 @@ func TestSyncClientsShareTransportPool(t *testing.T) {
 		resp.Body.Close()
 	}
 
-	// 连接归还到池是异步的，给一点时间让复用真正发生，但断言的是
-	// 「连接数」而不是「多快」——慢不会让这个测试变绿或变红。
-	time.Sleep(100 * time.Millisecond)
-
+	// 两次请求都读完并 Close 之后，连接已经回到池里了（net/http 在
+	// body 读完时同步归还），所以断言不需要等一段时间：数到的就是结果。
 	if got := atomic.LoadInt32(&conns); got != 1 {
 		t.Fatalf("两次同步客户端应复用同一条连接，服务端实际接受了 %d 条——"+
 			"Transport 又变成每次新建了？", got)

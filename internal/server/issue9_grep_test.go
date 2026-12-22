@@ -25,6 +25,7 @@ default_branch = "zero"
 
 [index]
 enabled = true
+async = false
 
 [[user]]
 name = "zero"

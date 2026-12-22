@@ -171,8 +171,16 @@ func TestSemanticSelfHealsAfterOutage(t *testing.T) {
 		t.Fatalf("put during outage: %v", perr)
 	}
 
-	// 等一两个巡检周期：索引不该变多（服务不可用）
-	time.Sleep(500 * time.Millisecond)
+	// 等的是「一轮追平已经真的跑过并且失败了」这个状态：服务不可用时
+	// getErr 会被写上，它就是那一轮的痕迹。等时间（以前是 500ms）只能
+	// 赌它跑到了，机器一忙就赌输。
+	deadline := time.Now().Add(5 * time.Second)
+	for srv.semantic.getErr() == "" {
+		if time.Now().After(deadline) {
+			t.Fatal("5s 内没有一轮语义追平尝试过（getErr 一直为空）")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	// 必须在锁内读：后台 catchUpSemantic 会并发替换 s.semantic.getActive().idx，
 	// 裸读是数据竞争（-race 会抓到，而且抓到的位置看起来像业务代码）。
 	nDuringOutage := 0
@@ -189,7 +197,7 @@ func TestSemanticSelfHealsAfterOutage(t *testing.T) {
 	// 早先这里必须放宽到 20 秒才能偶发通过，根因是 noteSemanticFailure
 	// 给每条都记了 1 分钟退避；修好之后恢复原来的严格值。
 	// 这个数字本身就是那个 bug 的探针：退避一旦退回来，这里立刻红。
-	deadline := time.Now().Add(6 * time.Second)
+	deadline = time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) {
 		snap := srv.semantic.getActive()
 		var ix *vecindex.Index

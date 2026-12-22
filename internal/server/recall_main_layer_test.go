@@ -56,6 +56,7 @@ default_branch = "zero"
 
 [index]
 enabled = true
+async = false
 
 # 知识层：main 分支的全部内容，单独一榜。
 # 顺序即优先级——窄的写前面，宽的（all）写后面。

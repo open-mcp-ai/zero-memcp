@@ -248,11 +248,15 @@ func LoadSnapshotData(dir string) (*SnapshotData, error) {
 // 这种高度重复的字符串压缩比通常十几倍——不压就是每次退出写 660MB。
 // 压缩的 CPU 代价远小于磁盘 I/O。
 func writeGobAtomic(path string, v any) error {
-	tmp := path + ".tmp"
-	f, err := os.Create(tmp)
+	// 临时名必须唯一：同一进程里两个 Reload 并发写快照时（后台初始建索引
+	// + 一次显式/配置变更触发的 Reload）会落到同一个 .tmp 上，Windows 上
+	// 一个 rename 另一个还在写→
+	//	rename ...index-trees.gob.tmp ...index-trees.gob: The process cannot access the file because it is being used by another process.
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
 	zw, _ := gzip.NewWriterLevel(f, gzip.BestSpeed)
 	if err := gob.NewEncoder(zw).Encode(v); err != nil {
 		zw.Close()

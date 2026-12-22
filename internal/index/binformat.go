@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 )
 
@@ -346,8 +347,23 @@ func SnapshotPathFor(dir, name string) string {
 // 用纳秒时间戳而不是自增序号：序号要持久化（重启后从 0 开始会撞旧名），
 // 而时间戳本身就是单调的。时钟倒退时撞名的后果是覆盖一个正被映射的
 // 文件——那会失败并报错，不会静默出错。
+//
+// 同进程内再加一道 strictly-increasing：两次保存（维护环与退出、或两个
+// 并发 Reload）完全可能落在同一纳秒里（Windows 时钟粒度粗，CI 上尤其），
+// 撞同一个名字就是覆盖一个刚被映射的文件。
+var lastDataNameNano atomic.Int64
+
 func NextDataFileName() string {
-	return fmt.Sprintf("index-data.%d.bin", time.Now().UnixNano())
+	for {
+		prev := lastDataNameNano.Load()
+		now := time.Now().UnixNano()
+		if now <= prev {
+			now = prev + 1
+		}
+		if lastDataNameNano.CompareAndSwap(prev, now) {
+			return fmt.Sprintf("index-data.%d.bin", now)
+		}
+	}
 }
 
 // Snapshot 复制一份索引的只读切片数据，用于在锁外安全写盘。

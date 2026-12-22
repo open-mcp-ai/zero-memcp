@@ -76,6 +76,16 @@ type DiskBuilder struct {
 	vocab  []Token          // 临时编号 → 词
 	nposts uint64
 
+	// buckets 是 partition 建的分桶文件名。
+	//
+	// 名字必须每次 builder 唯一：同一进程里两个 Reload 会并发冷建
+	// （配置驱动实例的启动是后台建索引，期间一次 config put / 显式
+	// reload 就是第二个 builder）。早先名字按 pid 固定
+	// （zmb2-b<pid>-<i>.spill），于是第二个 builder 的 Abort 删掉了
+	// 第一个正在写的桶——Windows CI 实测：
+	//	open ...\system\indexsnap\zmb2-b1716-46.spill: The system cannot find the file specified.
+	buckets []string
+
 	// 文档表。只保留「有词的文档」——内存路径里空文档被 skipped，
 	// 既没有 docLen 也不进倒排，这里保持一致。
 	addrs   []string
@@ -192,13 +202,10 @@ func (b *DiskBuilder) Abort() {
 	b.postF.Close()
 	os.Remove(b.tokFile.Name())
 	os.Remove(b.postF.Name())
-	for i := 0; i < nbuckets; i++ {
-		os.Remove(b.bucketPath(i))
+	for _, name := range b.buckets {
+		os.Remove(name)
 	}
-}
-
-func (b *DiskBuilder) bucketPath(i int) string {
-	return filepath.Join(b.tmpDir, fmt.Sprintf("zmb2-b%d-%d.spill", os.Getpid(), i))
+	b.buckets = nil
 }
 
 // Finish 合成 zmb2 并写到 path。
@@ -424,7 +431,7 @@ func (b *DiskBuilder) partition(remap []uint32, nterms int) ([]uint32, error) {
 	files := make([]*os.File, nbuckets)
 	bufs := make([]*bufio.Writer, nbuckets)
 	for i := range files {
-		f, err := os.Create(b.bucketPath(i))
+		f, err := os.CreateTemp(b.tmpDir, "zmb2-b-*.spill")
 		if err != nil {
 			for j := 0; j < i; j++ {
 				files[j].Close()
@@ -432,6 +439,7 @@ func (b *DiskBuilder) partition(remap []uint32, nterms int) ([]uint32, error) {
 			return nil, err
 		}
 		files[i] = f
+		b.buckets = append(b.buckets, f.Name())
 		bufs[i] = bufio.NewWriterSize(f, 1<<20)
 	}
 	defer func() {
@@ -492,8 +500,7 @@ func (b *DiskBuilder) writePosts(out *os.File, postsBlob uint64, remap []uint32,
 	// 聚合用的是一张「词 → 待写切片」的表，其总量不超过一个桶的大小。
 	pending := make(map[uint32][]byte)
 	for i := 0; i < nbuckets; i++ {
-		path := b.bucketPath(i)
-		f, err := os.Open(path)
+		f, err := os.Open(b.buckets[i])
 		if err != nil {
 			return err
 		}
@@ -530,7 +537,7 @@ func (b *DiskBuilder) writePosts(out *os.File, postsBlob uint64, remap []uint32,
 			cursor[id] += uint64(len(chunk) / 8)
 			delete(pending, id)
 		}
-		os.Remove(path)
+		os.Remove(b.buckets[i])
 	}
 	return nil
 }
